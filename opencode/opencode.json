@@ -11,10 +11,10 @@
     "build": {
       "disable": true
     },
-    "explore": {
+    "plan": {
       "disable": true
     },
-    "plan": {
+    "explore": {
       "disable": true
     }
   },
@@ -97,16 +97,6 @@
         "url": "http://localhost:5000/mcp",
         "headers": {
           "Authorization": "Bearer pTFiIIPmN0usToWT4UAan5aB7hBJKH47Yyk4AltFR6o"
-        }
-      },
-      "mansa-wallet": {
-        "type": "remote",
-        "url": "http://localhost:8080/wallet/mcp",
-        "oauth": {
-          "client_id": "opencode",
-          "client_secret": "beb076742a3c4ff38eac6f4fb7acc525",
-          "callback_port": 19876,
-          "redirect_uri": "http://localhost:19876/callback"
         }
       }
     }

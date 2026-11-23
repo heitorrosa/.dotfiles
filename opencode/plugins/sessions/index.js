@@ -14,6 +14,7 @@ import { createPointerStore, forksFallbackPath, isForkTarget } from "./lib/point
 import { renderSessionRead, unwrapSession, unwrapList, snippet } from "./lib/read.js";
 import { sessionMetrics, formatMetrics } from "./lib/metrics.js";
 import { createBoardBridge, defaultBoardDir, sanitize } from "./lib/board.js";
+import { createIdleWatch } from "./lib/idle.js";
 
 const PLUGIN_ID = "sessions";
 const PROMOTE_AGENT = "build";
@@ -280,7 +281,7 @@ function renderListRow(row) {
   return bits.join("  ");
 }
 
-function makeTools({ ctx, pointers, config, spawnFn }) {
+function makeTools({ ctx, pointers, config, spawnFn, watchIdle, unwatchIdle }) {
   const tools = [];
 
   tools.push({
@@ -427,11 +428,12 @@ function makeTools({ ctx, pointers, config, spawnFn }) {
         sessionID: { type: "string", description: "Session id (fork ids resolve)" },
         text: { type: "string", description: "Prompt text" },
         delivery: { type: "string", description: "Optional host delivery mode" },
+        notify: { type: "boolean", description: "Wake this session when the target goes idle (default true)" },
       },
       required: ["sessionID", "text"],
       additionalProperties: false,
     },
-    async execute(args = {}) {
+    async execute(args = {}, context = {}) {
       const api = ctx.session || {};
       const wanted = str(args.sessionID).trim();
       const text = str(args.text).trim();
@@ -449,11 +451,17 @@ function makeTools({ ctx, pointers, config, spawnFn }) {
       if (target.parentID || target.parent_id) {
         return ok(errContent("session_prompt is for external agents only; use subagent(sessionID=...) for a subagent"));
       }
+      const callerID = str(context.sessionID);
+      const notified = args.notify !== false && callerID
+        && resolved.sessionID !== callerID
+        && typeof watchIdle === "function"
+        && watchIdle(resolved.sessionID, callerID, target.title) === true;
       const input = { sessionID: resolved.sessionID, text };
       if (args.delivery) input.delivery = String(args.delivery);
       try {
         await api.prompt(input);
       } catch (err) {
+        if (notified && typeof unwatchIdle === "function") unwatchIdle(resolved.sessionID);
         return ok(errContent(`session.prompt failed: ${err && err.message ? err.message : err}`));
       }
       return ok(JSON.stringify({
@@ -461,6 +469,7 @@ function makeTools({ ctx, pointers, config, spawnFn }) {
         ...(resolved.changed ? { requested: wanted } : {}),
         delivered: true,
         delivery: args.delivery || null,
+        notified,
       }));
     },
   });
@@ -629,11 +638,61 @@ export async function setupSessions(ctx, deps = {}) {
   // promoteFork needs the bridge without threading it through every call.
   ctx.__sessionsBoard = board;
 
-  const tools = makeTools({ ctx, pointers, config, spawnFn: deps.spawnFn });
+  const cleanups = [];
+  // External sessions are owned by another process: their session.idle never
+  // reaches this host's event stream, so poll session state while any watch exists.
+  const checkIdle = typeof ctx.session?.get === "function"
+    ? async (sessionID) => {
+      const s = unwrapSession(await ctx.session.get({ sessionID }));
+      const busy = s.busy !== undefined ? Boolean(s.busy) : (s.running !== undefined ? Boolean(s.running) : null);
+      const outcome = s.outcome ?? s.status ?? null;
+      return busy === false || ["succeeded", "failed", "cancelled", "error"].includes(outcome);
+    }
+    : null;
+  const idle = createIdleWatch({
+    now: deps.now || nowMs,
+    ...(checkIdle ? { check: checkIdle } : {}),
+    notify: async (sessionID, entry) => {
+      const text = `[sessions] ${sessionID} is idle${entry && entry.label ? ` (${entry.label})` : ""}`;
+      const api = ctx.session || {};
+      if (typeof api.synthetic === "function") {
+        try {
+          await api.synthetic({ sessionID: entry.callerID, text });
+          return;
+        } catch { /* fall back to a queued prompt */ }
+      }
+      if (typeof api.prompt === "function") {
+        await api.prompt({ sessionID: entry.callerID, text, delivery: "queue" });
+      }
+    },
+  });
+  cleanups.push(() => idle.stop());
+
+  if (typeof ctx.event?.subscribe === "function") {
+    const ac = new AbortController();
+    cleanups.push(() => ac.abort());
+    (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({ signal: ac.signal })) {
+          try { await idle.ingest(event); } catch { /* fail-open: one event never breaks the stream */ }
+        }
+      } catch (err) {
+        if (!err || err.name !== "AbortError") { /* stream ended; nothing to do */ }
+      }
+    })();
+  }
+
+  const tools = makeTools({
+    ctx,
+    pointers,
+    config,
+    spawnFn: deps.spawnFn,
+    watchIdle: idle.watch,
+    unwatchIdle: idle.unwatch,
+  });
   const names = await registerTools(ctx, tools);
 
   const seenForks = new Set();
-  const cleanups = [];
 
   if (typeof ctx.session?.hook === "function") {
     const onFork = async (event) => {
