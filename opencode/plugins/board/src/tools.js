@@ -370,7 +370,35 @@ function briefTask(task) {
     attempts: task.attempts || 0,
     session_id: task.session_id || null,
     worktree: task.worktree ? task.worktree.path || task.worktree.id : null,
+    parent_task_id: task.parent_task_id == null ? null : String(task.parent_task_id),
   };
+}
+
+function treeRows(tasks) {
+  const rows = (tasks || []).map(briefTask);
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const children = new Map();
+  const roots = [];
+  for (const r of rows) {
+    const parent = r.parent_task_id && byId.has(r.parent_task_id) ? r.parent_task_id : null;
+    if (parent) {
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(r);
+    } else {
+      roots.push(r);
+    }
+  }
+  const out = [];
+  const seen = new Set();
+  const walk = (row, depth) => {
+    if (seen.has(row.id)) return;
+    seen.add(row.id);
+    out.push({ ...row, title: "  ".repeat(depth) + row.title });
+    for (const child of children.get(row.id) || []) walk(child, depth + 1);
+  };
+  for (const r of roots) walk(r, 0);
+  for (const r of rows) if (!seen.has(r.id)) walk(r, 0); // cycles / orphans
+  return out;
 }
 
 /**
@@ -715,6 +743,7 @@ export function registerTools(editor, deps) {
           description: "Workspace mode: git (default), read, direct, or shadow",
         },
         shell: { type: "boolean", description: "Allow shell in direct mode (default false)" },
+        parent_task_id: { type: "string", description: "Optional parent task id (metadata only)" },
       },
       required: ["title"],
       additionalProperties: false,
@@ -735,6 +764,7 @@ export function registerTools(editor, deps) {
         files_touched: files,
         workspace: String((args && args.workspace) || "git"),
         shell: (args && args.shell) === true,
+        parent_task_id: args && args.parent_task_id ? String(args.parent_task_id) : null,
       });
       if (!task) return { content: errJson("Task creation failed.") };
       const briefText = String((args && args.brief_text) || "").trim();
@@ -889,6 +919,7 @@ export function registerTools(editor, deps) {
         status: { type: "string", description: "Filter by task status" },
         agent: { type: "string", description: "Filter by agent" },
         task_id: { type: "string", description: "One task id" },
+        tree: { type: "boolean", description: "Group children under parent_task_id and indent (metadata only)" },
       },
       additionalProperties: false,
     },
@@ -899,6 +930,7 @@ export function registerTools(editor, deps) {
       if (args && args.agent) filter.agent = String(args.agent);
       if (args && args.task_id) filter.id = String(args.task_id);
       const list = deps.tasks.list(root, filter);
+      if (args && args.tree === true) return { content: renderTaskTable(treeRows(list), deps) };
       const rows = list.map(briefTask);
       return { content: renderTaskTable(rows, deps) };
     },
@@ -1101,12 +1133,20 @@ export function registerTools(editor, deps) {
       const running = list.filter((t) => t.status === "dispatching" || t.status === "running");
       const ready = list.filter((t) => t.status === "ready");
       const stalled = list.filter((t) => t.status === "stalled");
-      const free = Math.max(0, Number(config.max_workers || 5) - running.length);
+      const perCaller = Number.isFinite(Number(config.max_workers))
+        ? Math.max(0, Math.floor(Number(config.max_workers)))
+        : 5;
+      const me = sessionID ? String(sessionID) : null;
+      const mine = running.filter(
+        (t) => (t.dispatched_by == null ? null : String(t.dispatched_by)) === me,
+      ).length;
       const lines = [
         "BOARD ROOT: " + root,
         "ready: " + (ready.length ? ready.map((t) => t.id).join(", ") : "(none)"),
         "running: " + (running.length ? running.map((t) => t.id + ":" + t.status).join(", ") : "(none)"),
-        "free slots: " + free + "/" + (config.max_workers || 5),
+        "mine: " + mine + "/" + perCaller + " (caller " + (me || "?") + ")",
+        "total: " + running.length + " running",
+        "free slots: " + Math.max(0, perCaller - mine) + "/" + perCaller + " (caller " + (me || "?") + ")",
         "stalled: " + (stalled.length ? stalled.map((t) => t.id).join(", ") : "(none)"),
         "queue: " + (byStatus.queued || 0) + "  running: " + running.length + "  review: " + (byStatus.review || 0),
       ];
@@ -1138,6 +1178,8 @@ function taskPayload(task) {
     brief: task.brief || null,
     session_id: task.session_id || null,
     attempts: task.attempts || 0,
+    dispatched_by: task.dispatched_by == null ? null : String(task.dispatched_by),
+    parent_task_id: task.parent_task_id == null ? null : String(task.parent_task_id),
   };
 }
 
@@ -1159,7 +1201,7 @@ function fallbackBoardMetrics(list, config) {
     ready: byStatus.ready || 0,
     running,
     stalled: byStatus.stalled || 0,
-    free: Math.max(0, Number(config.max_workers || 5) - running),
+    free_slots: null,
   };
 }
 

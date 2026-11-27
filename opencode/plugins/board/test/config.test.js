@@ -5,9 +5,10 @@ import path from "node:path";
 
 import { DEFAULT_CONFIG, loadConfig } from "../src/config.js";
 
-test("defaults come from config.json with 5 workers", () => {
+test("defaults come from config.json with a single per-caller budget", () => {
   assert.equal(DEFAULT_CONFIG.max_workers, 5);
-  assert.equal(loadConfig({}).max_workers, 5);
+  const config = loadConfig({});
+  assert.equal(config.max_workers, 5);
 });
 
 test("state board dir defaults under ~/.local/share/opencode/board", () => {
@@ -25,8 +26,10 @@ test("state board dir defaults under ~/.local/share/opencode/board", () => {
   }
 });
 
-test("ctx.options override and invalid numerics fall back", () => {
-  const config = loadConfig({ options: { max_workers: "2", stall_idle_ms: "nope" } });
+test("ctx.options override max_workers and invalid numerics fall back", () => {
+  const config = loadConfig({
+    options: { max_workers: "2", stall_idle_ms: "nope" },
+  });
   assert.equal(config.max_workers, 2);
   assert.equal(config.stall_idle_ms, DEFAULT_CONFIG.stall_idle_ms);
 });
