@@ -1,23 +1,20 @@
 // sessions plugin — session lifecycle for the swarm.
 //
 // Tools: session_list, session_read, session_metrics, session_prompt,
-// session_fork. session_prompt is external-only: a subagent (a session with a
-// parent) must be prompted through subagent(sessionID=...), never here. Fork
-// pointers live in plugin storage ("sessions/forks") or a
-// JSON sidecar; promotion re-binds the fork to the swarm board without ever
-// touching opencode.db.
+// session_promote. session_prompt is an upsert: prompt an existing session, or
+// create a child bound to the caller's board root. session_promote changes
+// agent/title/directory in place and keeps parentID. No forks, no pointer map,
+// no CLI fallback, no opencode.db writes.
 
-import fs from "node:fs";
 import path from "node:path";
-import { spawn } from "node:child_process";
-import { createPointerStore, forksFallbackPath, isForkTarget } from "./lib/pointer.js";
 import { renderSessionRead, unwrapSession, unwrapList, snippet } from "./lib/read.js";
 import { sessionMetrics, formatMetrics } from "./lib/metrics.js";
-import { createBoardBridge, defaultBoardDir, sanitize } from "./lib/board.js";
+import { createBoardBridge, defaultBoardDir, sanitize, readJson } from "./lib/board.js";
 import { createIdleWatch } from "./lib/idle.js";
 
 const PLUGIN_ID = "sessions";
-const PROMOTE_AGENT = "build";
+const PROMOTED_KEY = "sessions/promoted";
+const DEPTH_LIMIT = "depth 2 is the limit: a worker may not spawn another orchestrator";
 
 let PluginApi = null;
 try {
@@ -55,142 +52,68 @@ function idOf(value) {
   return str(inner.id || inner.sessionID || inner.session?.id) || null;
 }
 
-// ── fork via CLI ────────────────────────────────────────────────────────────
+// ── promoted store ──────────────────────────────────────────────────────────
 
-export function forkArgs(sessionID, before = null) {
-  return [
-    "api",
-    "post",
-    `/api/session/${sessionID}/fork`,
-    "--data",
-    JSON.stringify({ before: before ?? null }),
-  ];
-}
+// Plugin storage key "sessions/promoted": { "<sessionID>": {agent, at, by} }.
+// No sidecar: a host without storage keeps promotions in memory for the life of
+// the plugin. shortcut: promotions do not survive a restart there, upgrade if a
+// host ships without ctx.storage.
+function createPromotedStore(storage) {
+  const hasStorage = Boolean(
+    storage && typeof storage.get === "function" && typeof storage.set === "function",
+  );
+  let cache = null;
 
-export function parseForkOutput(text) {
-  const raw = str(text).trim();
-  if (!raw) return null;
-  const tryParse = (value) => {
+  async function load() {
+    if (cache) return cache;
+    cache = {};
+    if (!hasStorage) return cache;
     try {
-      const parsed = JSON.parse(value);
-      if (!parsed || typeof parsed !== "object") return null;
-      const id = parsed.id
-        || (parsed.data && (parsed.data.id || parsed.data.sessionID))
-        || parsed.sessionID
-        || (parsed.session && parsed.session.id);
-      return typeof id === "string" && id ? id : null;
+      const got = await storage.get(PROMOTED_KEY);
+      const value = typeof got === "string" ? JSON.parse(got) : got;
+      if (value && typeof value === "object" && !Array.isArray(value)) cache = { ...value };
+    } catch { /* fail-open: an unreadable map starts empty */ }
+    return cache;
+  }
+
+  async function mark(sessionID, entry) {
+    const map = await load();
+    map[sanitize(sessionID)] = entry;
+    if (!hasStorage) return "memory";
+    try {
+      await storage.set(PROMOTED_KEY, map);
+      return "storage";
     } catch {
-      return null;
-    }
-  };
-  const direct = tryParse(raw);
-  if (direct) return direct;
-  const start = raw.indexOf("{");
-  const end = raw.lastIndexOf("}");
-  if (start >= 0 && end > start) {
-    const inner = tryParse(raw.slice(start, end + 1));
-    if (inner) return inner;
-  }
-  const m = raw.match(/"id"\s*:\s*"([^"]+)"/);
-  return m ? m[1] : null;
-}
-
-function findOnPath(names) {
-  const dirs = String(process.env.PATH || "").split(path.delimiter).filter(Boolean);
-  for (const dir of dirs) {
-    for (const name of names) {
-      const full = path.join(dir, name);
-      try {
-        if (fs.statSync(full).isFile()) return full;
-      } catch { /* not here */ }
+      return "memory";
     }
   }
-  return null;
+
+  return { load, mark, mode: hasStorage ? "storage" : "memory" };
 }
 
-/**
- * Resolve the opencode CLI to an executable Node can spawn with shell:false.
- * A `.cmd`/`.bat` shim needs `cmd.exe /c`; a `.exe` runs directly. Only the
- * command path is quoted by cmd — argv stays separate.
- * @returns {{file:string, prefix:string[], via:string}}
- */
-export function resolveCliCommand(cli, platform = process.platform) {
-  const explicit = str(cli).trim();
-  if (explicit) {
-    if (platform === "win32" && /\.(cmd|bat)$/i.test(explicit)) {
-      return { file: process.env.ComSpec || "cmd.exe", prefix: ["/c", explicit], via: "cmd" };
-    }
-    return { file: explicit, prefix: [], via: "direct" };
+// ── depth ───────────────────────────────────────────────────────────────────
+
+/** Depth from parentID links: root 0, a child of root 1, and so on. */
+export async function depthOf(api, sessionID) {
+  if (!sessionID || typeof api.get !== "function") return 0;
+  const seen = new Set([sessionID]);
+  let depth = 0;
+  let cur;
+  try {
+    cur = unwrapSession(await api.get({ sessionID }));
+  } catch {
+    return 0;
   }
-  if (platform !== "win32") return { file: "opencode", prefix: [], via: "direct" };
-
-  const exe = findOnPath(["opencode.exe", "opencode"]);
-  if (exe && /\.exe$/i.test(exe)) return { file: exe, prefix: [], via: "exe" };
-
-  const cmd = findOnPath(["opencode.cmd", "opencode.bat"]) || "opencode.cmd";
-  return { file: process.env.ComSpec || "cmd.exe", prefix: ["/c", cmd], via: "cmd" };
-}
-
-/**
- * Fallback fork path: one CLI subprocess, no DB writes.
- * @param {string} sessionID
- * @param {null|string} before
- * @param {{spawnFn?:Function, cli?:string, timeoutMs?:number, platform?:string}} [opts]
- * @returns {Promise<string>} new session id
- */
-export function forkViaCli(sessionID, before = null, opts = {}) {
-  const spawnFn = typeof opts.spawnFn === "function" ? opts.spawnFn : spawn;
-  const resolved = resolveCliCommand(opts.cli, opts.platform);
-  const timeoutMs = Number(opts.timeoutMs) || 60_000;
-  const args = [...resolved.prefix, ...forkArgs(sessionID, before)];
-
-  return new Promise((resolve, reject) => {
-    let child;
+  while (cur && cur.parentID && !seen.has(cur.parentID)) {
+    seen.add(cur.parentID);
+    depth += 1;
     try {
-      child = spawnFn(resolved.file, args, { shell: false, windowsHide: true });
-    } catch (err) {
-      reject(new Error(`fork spawn failed: ${err && err.message ? err.message : err}`));
-      return;
+      cur = unwrapSession(await api.get({ sessionID: cur.parentID }));
+    } catch {
+      break;
     }
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    const finish = (fn, value) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      fn(value);
-    };
-    const timer = timeoutMs > 0
-      ? setTimeout(() => {
-        try { child && child.kill && child.kill(); } catch { /* ignore */ }
-        finish(reject, new Error(`fork timed out after ${timeoutMs}ms`));
-      }, timeoutMs)
-      : null;
-    if (timer && typeof timer.unref === "function") timer.unref();
-
-    if (child.stdout && typeof child.stdout.on === "function") {
-      child.stdout.on("data", (chunk) => {
-        if (stdout.length < 1_000_000) stdout += String(chunk);
-      });
-    }
-    if (child.stderr && typeof child.stderr.on === "function") {
-      child.stderr.on("data", (chunk) => {
-        if (stderr.length < 100_000) stderr += String(chunk);
-      });
-    }
-    if (typeof child.on === "function") {
-      child.on("error", (err) => finish(reject, err));
-      child.on("close", (code) => {
-        const id = parseForkOutput(stdout);
-        if (id) return finish(resolve, id);
-        const detail = snippet(stderr || stdout, 300);
-        finish(reject, new Error(`fork failed (exit ${code})${detail ? `: ${detail}` : ""}`));
-      });
-    } else {
-      finish(reject, new Error("fork spawn returned no child process handle"));
-    }
-  });
+  }
+  return depth;
 }
 
 // ── promotion ───────────────────────────────────────────────────────────────
@@ -210,43 +133,97 @@ async function switchAgent(ctx, sessionID, agent) {
   return false;
 }
 
-export async function promoteFork(ctx, { sourceID, newID, directory, title, agent, rebind = true } = {}) {
-  const result = { updated: false, moved: false, agent: null, rebind: null };
+export async function promoteSession(ctx, { sessionID, agent, title, directory, promotedStore, callerID } = {}) {
   const api = ctx.session || {};
+  if (typeof api.get !== "function") return { error: "session.get is unavailable in this host" };
+  let session;
+  try {
+    session = unwrapSession(await api.get({ sessionID }));
+  } catch (err) {
+    return { error: `session.get failed: ${err && err.message ? err.message : err}` };
+  }
+  if (!session || !idOf(session)) return { error: `session not found: ${sessionID}` };
 
-  if (typeof api.update === "function") {
+  const parentBefore = session.parentID ?? null;
+  const wantedAgent = str(agent).trim() || "asuka";
+  const switched = await switchAgent(ctx, sessionID, wantedAgent);
+
+  let retitled = false;
+  if (title && typeof api.update === "function") {
     try {
-      const patch = { sessionID: newID };
-      if (title) patch.title = String(title);
-      await api.update(patch);
-      result.updated = true;
+      await api.update({ sessionID, title: String(title) });
+      retitled = true;
     } catch { /* fail-open */ }
   }
 
-  const wantedAgent = agent || PROMOTE_AGENT;
-  if (await switchAgent(ctx, newID, wantedAgent)) result.agent = wantedAgent;
-
+  let moved = false;
   if (directory && typeof api.move === "function") {
-    try {
-      await api.move({ sessionID: newID, directory: path.resolve(String(directory)) });
-      result.moved = true;
-    } catch { /* fail-open */ }
-  }
-
-  if (rebind) {
-    try {
-      const bridge = ctx.__sessionsBoard;
-      result.rebind = bridge ? bridge.rebind({ sourceID, newID }) : null;
-    } catch (err) {
-      result.rebind = { ok: false, reason: str(err && err.message) };
+    const dir = path.resolve(String(directory));
+    const current = session.directory ? path.resolve(String(session.directory)) : null;
+    if (dir !== current) {
+      try {
+        await api.move({ sessionID, directory: dir });
+        moved = true;
+      } catch { /* fail-open */ }
     }
   }
-  return result;
+
+  let promotedMode = null;
+  try {
+    if (promotedStore) {
+      promotedMode = await promotedStore.mark(sessionID, {
+        agent: wantedAgent,
+        at: nowMs(),
+        by: null,
+      });
+    }
+  } catch { /* fail-open */ }
+
+  let board = { ok: false, reason: "caller unbound" };
+  try {
+    const bridge = ctx.__sessionsBoard;
+    if (bridge) {
+      const bind = bridge.readBind();
+      const root = bind[sanitize(sessionID)]
+        || (callerID ? bind[sanitize(callerID)] : null)
+        || null;
+      board = root ? bridge.bindRoot(sessionID, root) : { ok: false, reason: "session unbound" };
+      if (board.ok) {
+        try {
+          bridge.postInfo(board.root || root, "sessions", `[session] promoted ${sessionID} to ${wantedAgent}`);
+        } catch { /* fail-open */ }
+      }
+    }
+  } catch (err) {
+    board = { ok: false, reason: str(err && err.message) };
+  }
+
+  let parentAfter = parentBefore;
+  try {
+    const again = unwrapSession(await api.get({ sessionID }));
+    parentAfter = again.parentID ?? null;
+  } catch { /* fail-open: report the value read before promotion */ }
+
+  return {
+    sessionID,
+    agent: switched ? wantedAgent : null,
+    title: title ? String(title) : null,
+    retitled,
+    directory: directory ? path.resolve(String(directory)) : null,
+    moved,
+    parentID: parentAfter,
+    parentIDUnchanged: parentAfter === parentBefore,
+    promoted: true,
+    promotedMode,
+    board,
+  };
 }
 
 // ── tools ───────────────────────────────────────────────────────────────────
 
-function listRow(session, pointerMap) {
+const TERMINAL = new Set(["done", "failed", "dropped", "cancelled"]);
+
+function listRow(session, promotedMap) {
   const s = unwrapSession(session);
   const id = str(s.id || s.sessionID);
   const tokens = s.tokens && typeof s.tokens === "object" ? s.tokens : {};
@@ -261,8 +238,7 @@ function listRow(session, pointerMap) {
     updated: ts,
     tokens: Number(tokens.input || 0) + Number(tokens.output || 0),
     cost: Number(s.cost || 0),
-    // A fork target is a promoted primary session, not a child lane.
-    promoted: isForkTarget(pointerMap, id),
+    promoted: Boolean(promotedMap && promotedMap[sanitize(id)]),
   };
 }
 
@@ -281,14 +257,28 @@ function renderListRow(row) {
   return bits.join("  ");
 }
 
-function makeTools({ ctx, pointers, config, spawnFn, watchIdle, unwatchIdle }) {
+function renderTreeRow(node, depth) {
+  const bits = [
+    `${"  ".repeat(depth)}${node.id}`,
+    node.agent || "?",
+    node.parentID || "-",
+    `d=${depth}`,
+    node.promoted ? "promoted" : "",
+    node.busy ? "busy" : "",
+    node.task ? `[${node.task}]` : "",
+    node.title ? `"${snippet(node.title, 60)}"` : "",
+  ].filter(Boolean);
+  return bits.join("  ");
+}
+
+function makeTools({ ctx, config, promotedStore, watchIdle, unwatchIdle }) {
   const tools = [];
 
   tools.push({
     name: "session_list",
     description:
       "List sessions as compact rows (id, agent, age, title, directory, tokens, cost)." +
-      " Promoted forks are reported as primary sessions, not children." +
+      " With tree:true, render the parentID tree with agent, promoted, busy and task." +
       " Read-only.",
     input: {
       type: "object",
@@ -298,6 +288,7 @@ function makeTools({ ctx, pointers, config, spawnFn, watchIdle, unwatchIdle }) {
         search: { type: "string", description: "Substring match on title/id" },
         limit: { type: "number", description: "Rows to return (default 20, max 50)" },
         cursor: { type: "string", description: "Opaque pagination cursor from a previous call" },
+        tree: { type: "boolean", description: "Render the parentID tree instead of flat rows" },
       },
       additionalProperties: false,
     },
@@ -305,6 +296,87 @@ function makeTools({ ctx, pointers, config, spawnFn, watchIdle, unwatchIdle }) {
       const api = ctx.session || {};
       if (typeof api.list !== "function") return ok(errContent("session.list is unavailable in this host"));
       const limit = Math.max(1, Math.min(Number(args.limit) || 20, 50));
+      const promotedMap = await promotedStore.load();
+
+      if (args.tree) {
+        const query = {
+          parentID: args.parentID || undefined,
+          directory: args.directory || undefined,
+          search: args.search || undefined,
+          limit: Math.max(limit, 200),
+        };
+        const raw = await api.list(query);
+        let sessions = unwrapList(raw).map((s) => unwrapSession(s));
+        if (args.parentID) sessions = sessions.filter((s) => str(s.parentID) === str(args.parentID));
+        if (query.directory) sessions = sessions.filter((s) => s.directory === query.directory);
+        if (query.search) {
+          const needle = str(query.search).toLowerCase();
+          sessions = sessions.filter((s) => str(s.title || s.id).toLowerCase().includes(needle));
+        }
+
+        const bridge = ctx.__sessionsBoard;
+        const bind = bridge ? bridge.readBind() : {};
+        const tasksByRoot = new Map();
+        const taskFor = (sessionID) => {
+          const root = bind[sanitize(sessionID)];
+          if (!root) return null;
+          let tasks = tasksByRoot.get(root);
+          if (tasks === undefined) {
+            const state = readJson(bridge.paths.tasks(root), null);
+            tasks = state && state.tasks && typeof state.tasks === "object"
+              ? Object.values(state.tasks)
+              : [];
+            tasksByRoot.set(root, tasks);
+          }
+          const hit = tasks.find(
+            (t) => t && str(t.session_id) === sessionID && !TERMINAL.has(str(t.status)),
+          );
+          return hit ? str(hit.id) : null;
+        };
+
+        const nodes = [];
+        const ids = new Set();
+        for (const s of sessions) {
+          const id = str(s.id || s.sessionID);
+          if (!id || ids.has(id)) continue;
+          ids.add(id);
+          nodes.push({
+            id,
+            parentID: str(s.parentID) || null,
+            agent: s.agent || null,
+            title: s.title ? String(s.title) : null,
+            promoted: Boolean(promotedMap[sanitize(id)]),
+            busy: s.busy !== undefined ? Boolean(s.busy) : Boolean(s.running),
+            task: taskFor(id),
+          });
+        }
+
+        const children = new Map();
+        for (const node of nodes) {
+          if (!node.parentID) continue;
+          if (!children.has(node.parentID)) children.set(node.parentID, []);
+          children.get(node.parentID).push(node);
+        }
+        const roots = nodes.filter((n) => !n.parentID || !ids.has(n.parentID));
+
+        const lines = [];
+        const visited = new Set();
+        const walk = (node, depth) => {
+          if (visited.has(node.id)) {
+            lines.push(`${"  ".repeat(depth)}${node.id}  cycle`);
+            return;
+          }
+          visited.add(node.id);
+          lines.push(renderTreeRow(node, depth));
+          if (depth >= 4) return;
+          for (const child of children.get(node.id) || []) walk(child, depth + 1);
+        };
+        for (const root of roots) walk(root, 0);
+
+        const head = `tree ${lines.length} (limit ${limit})`;
+        return ok([head, ...lines].join("\n"));
+      }
+
       const query = {
         parentID: args.parentID || undefined,
         directory: args.directory || undefined,
@@ -313,13 +385,8 @@ function makeTools({ ctx, pointers, config, spawnFn, watchIdle, unwatchIdle }) {
         cursor: args.cursor || undefined,
       };
       const raw = await api.list(query);
-      const pointerMap = await pointers.load();
-      let rows = unwrapList(raw).map((s) => listRow(s, pointerMap));
-      if (query.parentID) {
-        // Promoted forks do not belong in a child listing; neither does the
-        // parent itself if a host ignores the filter.
-        rows = rows.filter((r) => r.parentID === query.parentID && !isForkTarget(pointerMap, r.sessionID));
-      }
+      let rows = unwrapList(raw).map((s) => listRow(s, promotedMap));
+      if (query.parentID) rows = rows.filter((r) => r.parentID === query.parentID);
       if (query.directory) rows = rows.filter((r) => r.directory === query.directory);
       rows = rows.slice(0, limit);
       const head = `sessions ${rows.length}${query.parentID ? ` (parent ${query.parentID})` : ""}`;
@@ -331,12 +398,11 @@ function makeTools({ ctx, pointers, config, spawnFn, watchIdle, unwatchIdle }) {
     name: "session_read",
     description:
       "Summarize a session: message roles, text snippets, tool names and key args." +
-      " File bodies are elided unless include_body is true (byte-capped)." +
-      " Fork ids resolve to the promoted session.",
+      " File bodies are elided unless include_body is true (byte-capped).",
     input: {
       type: "object",
       properties: {
-        sessionID: { type: "string", description: "Session id (fork ids resolve through the pointer map)" },
+        sessionID: { type: "string", description: "Session id" },
         limit: { type: "number", description: "Messages to show from the tail (default 20, max 100)" },
         include_tools: { type: "boolean", description: "Include tool call rows (default true)" },
         include_body: { type: "boolean", description: "Include full text/file bodies (byte-capped)" },
@@ -346,10 +412,8 @@ function makeTools({ ctx, pointers, config, spawnFn, watchIdle, unwatchIdle }) {
     },
     async execute(args = {}) {
       const api = ctx.session || {};
-      const wanted = str(args.sessionID).trim();
-      if (!wanted) return ok(errContent("sessionID is required"));
-      const resolved = await pointers.resolve(wanted);
-      const sessionID = resolved.sessionID;
+      const sessionID = str(args.sessionID).trim();
+      if (!sessionID) return ok(errContent("sessionID is required"));
       let session = null;
       try {
         if (typeof api.get === "function") session = await api.get({ sessionID });
@@ -374,16 +438,14 @@ function makeTools({ ctx, pointers, config, spawnFn, watchIdle, unwatchIdle }) {
           includeBody: Boolean(args.include_body),
         },
       );
-      const head = resolved.changed ? `resolved ${wanted} -> ${sessionID}\n` : "";
-      return ok(head + out.content);
+      return ok(out.content);
     },
   });
 
   tools.push({
     name: "session_metrics",
     description:
-      "Token, cost, timing, busy/idle and outcome metrics for one session." +
-      " Fork ids resolve through the pointer map. Read-only.",
+      "Token, cost, timing, busy/idle and outcome metrics for one session. Read-only.",
     input: {
       type: "object",
       properties: { sessionID: { type: "string", description: "Session id" } },
@@ -392,158 +454,178 @@ function makeTools({ ctx, pointers, config, spawnFn, watchIdle, unwatchIdle }) {
     },
     async execute(args = {}) {
       const api = ctx.session || {};
-      const wanted = str(args.sessionID).trim();
-      if (!wanted) return ok(errContent("sessionID is required"));
+      const sessionID = str(args.sessionID).trim();
+      if (!sessionID) return ok(errContent("sessionID is required"));
       if (typeof api.get !== "function") return ok(errContent("session.get is unavailable in this host"));
-      const resolved = await pointers.resolve(wanted);
       let session = null;
       try {
-        session = await api.get({ sessionID: resolved.sessionID });
+        session = await api.get({ sessionID });
       } catch (err) {
         return ok(errContent(`session.get failed: ${err && err.message ? err.message : err}`));
       }
-      if (!session) return ok(errContent(`session not found: ${resolved.sessionID}`));
+      if (!session) return ok(errContent(`session not found: ${sessionID}`));
       let messages = null;
       if (typeof api.context === "function") {
         try {
-          const c = unwrapSession(await api.context({ sessionID: resolved.sessionID }));
+          const c = unwrapSession(await api.context({ sessionID }));
           if (Array.isArray(c.messages)) messages = c.messages;
         } catch { /* optional */ }
       }
-      const metrics = sessionMetrics(session, { sessionID: resolved.sessionID, messages });
-      const head = resolved.changed ? `resolved ${wanted} -> ${resolved.sessionID}\n` : "";
-      return ok(head + formatMetrics(metrics) + "\n" + JSON.stringify(metrics));
+      const metrics = sessionMetrics(session, { sessionID, messages });
+      return ok(formatMetrics(metrics) + "\n" + JSON.stringify(metrics));
     },
   });
 
   tools.push({
     name: "session_prompt",
     description:
-      "Send one prompt to an external session. Never use for a subagent; use" +
-      " subagent(sessionID=...) instead. Fork ids resolve to the promoted session." +
-      " delivery is passed through to the host.",
+      "Upsert: prompt an existing session, or create a child when sessionID is" +
+      " absent or unknown. A created child is bound to the caller's board root." +
+      " allowChild:false (and depth 2) refuse creation.",
     input: {
       type: "object",
       properties: {
-        sessionID: { type: "string", description: "Session id (fork ids resolve)" },
+        sessionID: { type: "string", description: "Existing session id; omit to create a child" },
         text: { type: "string", description: "Prompt text" },
+        agent: { type: "string", description: "Agent for a created child (default asuka)" },
+        title: { type: "string", description: "Title for a created child (default: text head)" },
+        directory: { type: "string", description: "Working directory for a created child" },
+        parentID: { type: "string", description: "Parent for a created child (default: caller)" },
         delivery: { type: "string", description: "Optional host delivery mode" },
         notify: { type: "boolean", description: "Wake this session when the target goes idle (default true)" },
+        allowChild: { type: "boolean", description: "Set false to refuse child creation (default true)" },
       },
-      required: ["sessionID", "text"],
+      required: ["text"],
       additionalProperties: false,
     },
     async execute(args = {}, context = {}) {
       const api = ctx.session || {};
-      const wanted = str(args.sessionID).trim();
       const text = str(args.text).trim();
-      if (!wanted) return ok(errContent("sessionID is required"));
       if (!text) return ok(errContent("text is required"));
-      if (typeof api.prompt !== "function") return ok(errContent("session.prompt is unavailable in this host"));
-      const resolved = await pointers.resolve(wanted);
-      if (typeof api.get !== "function") return ok(errContent("session.get failed: session.get is unavailable in this host"));
-      let target;
-      try {
-        target = unwrapSession(await api.get({ sessionID: resolved.sessionID }));
-      } catch (err) {
-        return ok(errContent(`session.get failed: ${err && err.message ? err.message : err}`));
-      }
-      if (target.parentID || target.parent_id) {
-        return ok(errContent("session_prompt is for external agents only; use subagent(sessionID=...) for a subagent"));
-      }
+      const wanted = str(args.sessionID).trim();
       const callerID = str(context.sessionID);
-      const notified = args.notify !== false && callerID
-        && resolved.sessionID !== callerID
-        && typeof watchIdle === "function"
-        && watchIdle(resolved.sessionID, callerID, target.title) === true;
-      const input = { sessionID: resolved.sessionID, text };
-      if (args.delivery) input.delivery = String(args.delivery);
-      try {
-        await api.prompt(input);
-      } catch (err) {
-        if (notified && typeof unwatchIdle === "function") unwatchIdle(resolved.sessionID);
-        return ok(errContent(`session.prompt failed: ${err && err.message ? err.message : err}`));
+
+      let target = null;
+      if (wanted && typeof api.get === "function") {
+        try {
+          const got = unwrapSession(await api.get({ sessionID: wanted }));
+          if (idOf(got)) target = got;
+        } catch { target = null; }
       }
+
+      if (target) {
+        const targetID = idOf(target);
+        const notified = args.notify !== false && callerID
+          && targetID !== callerID
+          && typeof watchIdle === "function"
+          && watchIdle(targetID, callerID, target.title) === true;
+        const input = { sessionID: targetID, text };
+        if (args.delivery) input.delivery = String(args.delivery);
+        if (typeof api.prompt !== "function") return ok(errContent("session.prompt is unavailable in this host"));
+        try {
+          await api.prompt(input);
+        } catch (err) {
+          if (notified && typeof unwatchIdle === "function") unwatchIdle(targetID);
+          return ok(errContent(`session.prompt failed: ${err && err.message ? err.message : err}`));
+        }
+        return ok(JSON.stringify({
+          sessionID: targetID,
+          delivered: true,
+          created: false,
+          delivery: args.delivery || null,
+          notified,
+        }));
+      }
+
+      if (typeof api.create !== "function") return ok(errContent("session.create is unavailable in this host"));
+      if (typeof api.prompt !== "function") return ok(errContent("session.prompt is unavailable in this host"));
+
+      const effectiveParent = str(args.parentID).trim() || callerID || null;
+      const depth = callerID ? await depthOf(api, callerID) : 0;
+      if (depth >= 2 || (args.allowChild === false && depth > 0)) {
+        return ok(errContent(DEPTH_LIMIT, { depth, caller: callerID }));
+      }
+
+      const agent = str(args.agent).trim() || "asuka";
+      const title = args.title ? String(args.title) : text.slice(0, 60);
+      const directory = args.directory ? path.resolve(String(args.directory)) : process.cwd();
+
+      let created;
+      try {
+        created = await api.create({
+          parentID: effectiveParent,
+          agent,
+          title,
+          location: { directory },
+        });
+      } catch (err) {
+        return ok(errContent(`session.create failed: ${err && err.message ? err.message : err}`));
+      }
+      const newID = idOf(created);
+      if (!newID) return ok(errContent("session.create returned no session id"));
+
+      let board = { ok: false, reason: "caller unbound" };
+      try {
+        const bridge = ctx.__sessionsBoard;
+        const root = bridge && callerID ? bridge.readBind()[sanitize(callerID)] : null;
+        if (bridge && root) board = bridge.bindRoot(newID, root);
+      } catch (err) {
+        board = { ok: false, reason: str(err && err.message) };
+      }
+
+      const notified = args.notify !== false && callerID
+        && newID !== callerID
+        && typeof watchIdle === "function"
+        && watchIdle(newID, callerID, title) === true;
+
+      try {
+        await api.prompt({ sessionID: newID, text });
+      } catch (err) {
+        if (notified && typeof unwatchIdle === "function") unwatchIdle(newID);
+        return ok(errContent(`session.prompt failed: ${err && err.message ? err.message : err}`, { sessionID: newID }));
+      }
+
       return ok(JSON.stringify({
-        sessionID: resolved.sessionID,
-        ...(resolved.changed ? { requested: wanted } : {}),
+        sessionID: newID,
+        created: true,
+        parentID: effectiveParent,
         delivered: true,
-        delivery: args.delivery || null,
         notified,
+        board,
       }));
     },
   });
 
   tools.push({
-    name: "session_fork",
+    name: "session_promote",
     description:
-      "Fork a session at a point (before=null means now). Registers the fork pointer" +
-      " both ways so the old id keeps working. With promote=true it also retitles," +
-      " switches to the build agent, optionally moves directory, and re-binds the" +
-      " fork to the swarm board (bind entry, cursor/ack seed, task session_id, INFO)." +
-      " Never writes opencode.db: uses ctx.session.fork when present, else the CLI.",
+      "Promote an existing session in place: switch agent, optionally retitle and" +
+      " move, mark promoted, re-bind the board and post one INFO. parentID never" +
+      " changes; this is not a fork.",
     input: {
       type: "object",
       properties: {
-        sessionID: { type: "string", description: "Source session id" },
-        before: { type: ["string", "null"], description: "Message id to fork before, or null for now" },
-        promote: { type: "boolean", description: "Promote the fork to a primary session (default false)" },
-        directory: { type: "string", description: "Move the fork to this directory (promotion only)" },
-        title: { type: "string", description: "Title for the fork (promotion only)" },
-        agent: { type: "string", description: `Agent after promotion (default ${PROMOTE_AGENT})` },
+        sessionID: { type: "string", description: "Existing session id" },
+        agent: { type: "string", description: "Agent to switch to (default asuka)" },
+        title: { type: "string", description: "New title" },
+        directory: { type: "string", description: "Move the session here" },
       },
       required: ["sessionID"],
       additionalProperties: false,
     },
-    async execute(args = {}) {
-      const api = ctx.session || {};
-      const wanted = str(args.sessionID).trim();
-      if (!wanted) return ok(errContent("sessionID is required"));
-      const resolved = await pointers.resolve(wanted);
-      const sourceID = resolved.sessionID;
-      const before = args.before === undefined ? null : args.before;
-      const promote = Boolean(args.promote);
-
-      let newID = null;
-      let via = "api";
-      if (typeof api.fork === "function") {
-        try {
-          newID = idOf(await api.fork({ sessionID: sourceID, before }));
-        } catch (err) {
-          return ok(errContent(`session.fork failed: ${err && err.message ? err.message : err}`));
-        }
-      } else {
-        via = "cli";
-        try {
-          newID = await forkViaCli(sourceID, before, { spawnFn, cli: config.cli, timeoutMs: config.fork_timeout_ms });
-        } catch (err) {
-          return ok(errContent(`fork failed: ${err && err.message ? err.message : err}`));
-        }
-      }
-      if (!newID) return ok(errContent("fork returned no session id"));
-
-      await pointers.register(sourceID, newID);
-
-      let promotion = null;
-      if (promote) {
-        promotion = await promoteFork(ctx, {
-          sourceID,
-          newID,
-          directory: args.directory,
-          title: args.title,
-          agent: args.agent,
-          rebind: config.rebind_on_fork !== false,
-        });
-      }
-
-      return ok(JSON.stringify({
-        source: sourceID,
-        id: newID,
-        via,
-        ...(resolved.changed ? { requested: wanted } : {}),
-        ...(promotion ? { promotion } : {}),
-        pointer: pointers.mode,
-      }, null, 2));
+    async execute(args = {}, context = {}) {
+      const sessionID = str(args.sessionID).trim();
+      if (!sessionID) return ok(errContent("sessionID is required"));
+      const result = await promoteSession(ctx, {
+        sessionID,
+        agent: args.agent,
+        title: args.title,
+        directory: args.directory,
+        promotedStore,
+        callerID: str(context.sessionID),
+      });
+      if (result.error) return ok(errContent(result.error));
+      return ok(JSON.stringify(result, null, 2));
     },
   });
 
@@ -560,33 +642,6 @@ export async function wake(ctx, sessionID, text) {
   } catch (err) {
     return { ok: false, reason: str(err && err.message) };
   }
-}
-
-/**
- * Normalize the host "fork" hook payload. The hook runs for the NEW session:
- * `sessionID` is the fork's id, and the source arrives as a sibling field or
- * as the parent on the session record. Returns `{ sourceID: null }` when the
- * source cannot be established, so callers skip instead of guessing.
- */
-export async function forkEventIds(ctx, event) {
-  if (!event || typeof event !== "object") return { sourceID: null, newID: null };
-  const newID = str(
-    event.newSessionID || event.forkSessionID || event.forkID || event.session?.id
-      || event.data?.id || event.sessionID,
-  ) || null;
-  let sourceID = str(
-    event.sourceSessionID || event.source || event.parentID
-      || event.data?.parentID || event.data?.sourceSessionID,
-  ) || null;
-
-  if (!sourceID && newID && typeof ctx?.session?.get === "function") {
-    try {
-      const inner = unwrapSession(await ctx.session.get({ sessionID: newID }));
-      sourceID = str(inner.parentID || inner.parent?.id || inner.sourceID) || null;
-    } catch { sourceID = null; }
-  }
-  if (!sourceID || sourceID === newID) return { sourceID: null, newID };
-  return { sourceID, newID };
 }
 
 async function registerTools(ctx, tools) {
@@ -618,24 +673,18 @@ async function registerTools(ctx, tools) {
 /**
  * Build the sessions plugin against a ctx. Exported for tests.
  * @param {object} ctx host context
- * @param {object} [deps] { storage, storageKey?, forksPath?, boardDir?, spawnFn?, config?, now? }
+ * @param {object} [deps] { storage?, boardDir?, config?, now? }
  */
 export async function setupSessions(ctx, deps = {}) {
   const config = {
     board_dir: deps.boardDir || defaultBoardDir(),
-    promote_agent: PROMOTE_AGENT,
-    rebind_on_fork: true,
-    cli: undefined,
-    fork_timeout_ms: 60_000,
     ...(deps.config || {}),
   };
 
-  const pointers = createPointerStore({
-    storage: deps.storage !== undefined ? deps.storage : ctx.storage,
-    file: deps.forksPath || forksFallbackPath(),
-  });
+  const promotedStore = createPromotedStore(deps.storage !== undefined ? deps.storage : ctx.storage);
   const board = createBoardBridge({ dir: config.board_dir, now: deps.now || nowMs });
-  // promoteFork needs the bridge without threading it through every call.
+  // promoteSession and session_prompt reach the bridge without threading it
+  // through every call.
   ctx.__sessionsBoard = board;
 
   const cleanups = [];
@@ -684,41 +733,18 @@ export async function setupSessions(ctx, deps = {}) {
 
   const tools = makeTools({
     ctx,
-    pointers,
     config,
-    spawnFn: deps.spawnFn,
+    promotedStore,
     watchIdle: idle.watch,
     unwatchIdle: idle.unwatch,
   });
   const names = await registerTools(ctx, tools);
 
-  const seenForks = new Set();
-
-  if (typeof ctx.session?.hook === "function") {
-    const onFork = async (event) => {
-      try {
-        const { sourceID, newID } = await forkEventIds(ctx, event);
-        if (!sourceID || !newID) return;
-        const key = `${sourceID}->${newID}`;
-        if (seenForks.has(key)) return;
-        seenForks.add(key);
-        await pointers.register(sourceID, newID);
-        if (config.rebind_on_fork === false) return;
-        const bind = board.readBind();
-        if (!bind[sanitize(sourceID)]) return;
-        board.rebind({ sourceID, newID });
-      } catch { /* fail-open: a fork event never breaks the host */ }
-    };
-    try {
-      const off = await ctx.session.hook("fork", onFork);
-      if (typeof off === "function") cleanups.push(off);
-    } catch { /* host without fork hook */ }
-  }
-
   return {
     id: PLUGIN_ID,
     tools: names,
-    pointers,
+    promoted: promotedStore,
+    idle,
     board,
     config,
     async cleanup() {

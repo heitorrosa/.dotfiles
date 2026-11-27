@@ -28,7 +28,8 @@ function refusal(reason, hint) {
   const why = String(reason || "not admitted").trim();
   const help =
     hint ||
-    "Every subagent prompt must start with [<task-id>;<worktree-id>]. Create the task first with board_task_create, then dispatch again.";
+    "Every subagent prompt must start with [<task-id>;<worktree-id>]. Create the task first with board_task_create, then dispatch again." +
+      " If this session is an unbound child, call board_attach(root) with the parent's board root first.";
   return { block: true, content: `[board] ADMISSION REFUSED: ${why}. ${help}` };
 }
 
@@ -210,7 +211,13 @@ export function createAdmission({ ctx, store, tasks, config = {}, wake, digestCa
       return refusal("admission error", err && err.message ? err.message : String(err));
     }
     if (!admitted || !admitted.ok) {
-      return refusal((admitted && admitted.reason) || "not admitted");
+      const reason = (admitted && admitted.reason) || "not admitted";
+      const hint = /caller not allowed/.test(reason)
+        ? "This session is not bound to the board root. Call board_attach(root=\"" +
+          root +
+          "\") in this session, then dispatch again."
+        : undefined;
+      return refusal(reason, hint);
     }
 
     const taskId = (admitted.task && admitted.task.id) || parsed.taskId;

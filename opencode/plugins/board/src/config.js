@@ -69,7 +69,10 @@ function readConfigFile() {
 
 export function loadConfig(ctx) {
   const options = ctx && ctx.options && typeof ctx.options === "object" ? ctx.options : {};
-  const merged = { ...DEFAULT_CONFIG, ...readConfigFile(), ...options };
+  const fileConfig = readConfigFile();
+  const optionConfig = { ...options };
+
+  const merged = { ...DEFAULT_CONFIG, ...fileConfig, ...optionConfig };
 
   for (const key of NUMERIC) {
     const n = Number(merged[key]);

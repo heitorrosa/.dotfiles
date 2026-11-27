@@ -55,7 +55,7 @@ export class TaskService {
 
   get maxWorkers() {
     const n = Number(this.config.max_workers);
-    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 3;
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 5;
   }
 
   async _mutate(root, fn) {
@@ -78,6 +78,7 @@ export class TaskService {
       files_touched = [],
       workspace = "git",
       shell = false,
+      parent_task_id = null,
     } = {},
   ) {
     const at = this.now();
@@ -116,6 +117,8 @@ export class TaskService {
         files_touched: files,
         workspace: mode,
         shell: Boolean(shell),
+        parent_task_id: parent_task_id ? String(parent_task_id) : null,
+        dispatched_by: null,
         worktree: null,
         header: headerFor(id, wid),
         brief: briefPath,
@@ -265,12 +268,20 @@ export class TaskService {
       if (!doneDeps(state, task.deps)) {
         return { ok: false, reason: "deps not done" };
       }
-      if (this.runningCountIn(state) >= this.maxWorkers) {
-        return { ok: false, reason: "queue full, wait for a RESULT" };
+      const caller = callerSessionId == null ? null : String(callerSessionId);
+      if (
+        this.runningCountIn(state, { dispatchedBy: caller }) >=
+        this.maxWorkers
+      ) {
+        return {
+          ok: false,
+          reason: `your ${this.maxWorkers} worker slots are full, wait for a RESULT`,
+        };
       }
 
       const at = this.now();
       task.status = "dispatching";
+      task.dispatched_by = caller;
       task.updated_at = at;
       task.metrics.last_event_at = at;
       this.store.writeTasks(root, state);
@@ -278,11 +289,22 @@ export class TaskService {
     });
   }
 
-  runningCountIn(state) {
+  runningCountIn(state, filter = null) {
+    const byCaller =
+      filter && filter.dispatchedBy !== undefined
+        ? filter.dispatchedBy == null
+          ? null
+          : String(filter.dispatchedBy)
+        : undefined;
     let count = 0;
     for (const id of state.order) {
       const task = state.tasks[id];
-      if (task && SLOT_STATUSES.has(task.status)) count += 1;
+      if (!task || !SLOT_STATUSES.has(task.status)) continue;
+      if (byCaller !== undefined) {
+        const owner = task.dispatched_by == null ? null : String(task.dispatched_by);
+        if (owner !== byCaller) continue;
+      }
+      count += 1;
     }
     return count;
   }
