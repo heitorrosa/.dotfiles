@@ -35,6 +35,15 @@ export interface BoardData {
   messages: BoardMessage[]
 }
 
+export interface ChildSession {
+  id: string
+  title?: string
+  agent?: string
+  parentID?: string
+  busy?: boolean
+  outcome?: string
+}
+
 export interface BoardPanelProps {
   session: MountedSession
   snapshot(sessionID: string): Promise<unknown>
@@ -117,6 +126,14 @@ const glyphOf = (status?: string) => {
 }
 
 const colorOf = (status?: string) => STATUS_COLOR[status ?? ""] ?? "var(--color-textMuted, rgba(127,127,127,0.9))"
+
+const sessionColor = (session: ChildSession) => {
+  const outcome = (session.outcome ?? "").toLowerCase()
+  if (session.busy) return "#3b82f6"
+  if (["failed", "error", "cancelled"].includes(outcome)) return "#ef4444"
+  if (["succeeded", "done"].includes(outcome)) return "#22c55e"
+  return "gray"
+}
 
 const asText = (value?: string[] | string) => (Array.isArray(value) ? value.join(", ") : value ?? "")
 
@@ -375,12 +392,30 @@ function Popup(props: {
 export function BoardPanel(props: BoardPanelProps) {
   const [data, setData] = createSignal<BoardData>({ tasks: [], messages: [] })
   const [error, setError] = createSignal<string>()
+  const [sessions, setSessions] = createSignal<ChildSession[]>([])
+  const [sessionsError, setSessionsError] = createSignal<string>()
   const [view, setView] = createSignal<View>("columns")
   const [selected, setSelected] = createSignal<Selected>()
   const [limit, setLimit] = createSignal(50)
   let currentID = ""
 
+  const loadSessions = async () => {
+    try {
+      const value = (await props.session.server.client.session.list({ parentID: props.session.id })) as
+        | { data?: ChildSession[] }
+        | ChildSession[]
+        | undefined
+      const list = Array.isArray(value) ? value : value?.data
+      setSessions(Array.isArray(list) ? list : [])
+      setSessionsError(undefined)
+    } catch (cause) {
+      setSessions([])
+      setSessionsError(cause instanceof Error ? cause.message : String(cause))
+    }
+  }
+
   const refresh = async (id = props.session.id, silent = false) => {
+    if (id === props.session.id) void loadSessions()
     if (!silent) setError(undefined)
     try {
       const value = await props.snapshot(id)
@@ -621,6 +656,44 @@ export function BoardPanel(props: BoardPanelProps) {
           </div>
         </Show>
       </section>
+
+      <Show when={sessions().length > 0}>
+        <section
+          style={{
+            "flex-shrink": 0,
+            "border-bottom": "1px solid rgba(127,127,127,0.2)",
+            display: "flex",
+            "flex-direction": "column",
+            "max-height": "140px",
+            "min-height": 0,
+          }}
+        >
+          <div style={{ padding: "4px 10px 2px", opacity: 0.6 }}>{`Sessions (${sessions().length})`}</div>
+          <Show when={sessionsError()}>
+            <div style={{ padding: "0 10px 4px", "font-size": "11px", color: "var(--color-danger, #c0392b)" }}>{sessionsError()}</div>
+          </Show>
+          <div style={{ flex: 1, "min-height": 0, overflow: "auto", display: "flex", "flex-direction": "column", gap: "2px", padding: "0 10px 6px" }}>
+            <For each={sessions()}>
+              {(child) => (
+                <div
+                  style={{ display: "flex", "align-items": "center", gap: "6px", padding: "2px 4px", cursor: "pointer", "min-width": 0 }}
+                  onClick={() => props.openSession(child.id)}
+                  {...hoverable({ background: true })}
+                >
+                  <span style={{ width: "7px", height: "7px", "border-radius": "50%", "flex-shrink": 0, background: sessionColor(child) }} />
+                  <span style={{ flex: "2 1 0", "min-width": 0, overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>
+                    {child.title || shortId(child.id)}
+                  </span>
+                  <span style={{ flex: "1 1 0", "min-width": 0, overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap", opacity: 0.7 }}>
+                    {child.agent ?? ""}
+                  </span>
+                  <span style={{ "font-size": "11px", opacity: 0.45, "flex-shrink": 0 }}>{shortId(child.id)}</span>
+                </div>
+              )}
+            </For>
+          </div>
+        </section>
+      </Show>
 
       <section style={{ flex: "2 1 0", "min-height": 0, display: "flex", "flex-direction": "column" }}>
         <div style={{ display: "flex", "align-items": "center", gap: "4px", padding: "4px 10px 2px", "flex-shrink": 0 }}>
