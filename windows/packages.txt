@@ -23,9 +23,6 @@ sysinternals
 geekuninstaller
 # pip install yt-dlp
 
-ghidra
-x64dgb
-
 tailscale
 qbittorrent
 apollo
@@ -61,16 +58,13 @@ prismlauncher
 # xxmi-launcher
 
 openjdk-25
-python
-nodejs
-rustup
-mingw
+python312
 uv
+nodejs
+mingw
 fnm
 bun
 cmake
 make
 
 docker-desktop
-mysql.workbench
-pgadmin4
