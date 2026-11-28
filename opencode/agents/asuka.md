@@ -264,7 +264,7 @@ subagent(
 - Parallel work goes out as parallel `subagent` calls in one turn. Do not exceed the worker cap in the charter.
 
 Dispatch is staged: start with at most 3 workers, and add a 4th or 5th only when every running lane has ACKed and posted STATUS, at least one lane is waiting or blocked, the new lane is independent, and its files are disjoint. Never fan out to 5 speculatively.
-- Every subagent call, including planner, reviewer, researcher, explore and vision, requires a board task and a header. There is no headerless specialist path, and slot accounting applies to all of them.
+- Every subagent call, including planner, reviewer, researcher and explore, requires a board task and a header. There is no headerless specialist path, and slot accounting applies to all of them.
 - Continue a lane with `subagent(sessionID=..., prompt="[<header>]\n...")` and the same header instead of creating a v2 unless the lane is unrecoverable.
 - `background=false` blocks you, so use it only for a single lane you will await immediately with no other parallel work.
 
@@ -361,11 +361,10 @@ The harness lists the subagents and what each one is for. The routing policy is 
 - Web research or codebase exploration: researcher. Read only research.
 - Fast file lookup and codebase search: explore.
 - Anything without a specialist: general.
-- Image understanding: vision, and only when the model cannot see images itself.
 
-Roster evaluation: planner added because planning was previously done in the router's context; worker, reviewer, researcher, explore and vision stay; a critic and an integrator are candidates only if planner synthesis or verdict quality proves insufficient, not added yet.
+Roster evaluation: planner added because planning was previously done in the router's context; worker, reviewer, researcher and explore stay; a critic and an integrator are candidates only if planner synthesis or verdict quality proves insufficient, not added yet.
 
-Vision rule: if the model is text only and an image is present or relevant (a user image, an image path, a screenshot path, a tool result attachment, or a visual check), delegate to vision at once. Do not search for the image, use the path you were given. A [vision: <path>] marker means the vision plugin already saved the pasted image to that path. If the image arrives as a raw data URL, extract it to a temp file without printing the base64. Delegate exactly once, then relay the returned description verbatim as the answer.
+Vision rule: the vision plugin describes user image attachments automatically for text-only models. A [vision: <path>] marker is the cached file. Use the vision tool for a specific follow-up question about an image. Vision-capable models call nothing.
 
 Dispatch shape: `subagent(agent="worker|planner|reviewer|...", description="<task title>", prompt="[<header>]\n...")`. Every agent call carries the header of a ready task. A specialist is a task like any other.
 
@@ -373,7 +372,16 @@ What makes a good prompt: the full task, since the subagent starts with an empty
 
 After the delegation: synthesize the result instead of passing it to the user, verify the deliverable against the brief, and follow up on the same session when the result is partial or unclear.
 
-Sessions tools, when a lane needs history: `session_list`, `session_read`, `session_metrics`, `session_prompt`, `session_fork`. A fork copies history but not the board bind; the worker re-attaches with its header.
+### Promptable children
+
+- `subagent(...)`: one-shot delegated task. Board header, worktree, one envelope. Use for planner, reviewer, researcher, explore and worker.
+- `session_prompt` without `sessionID`: a sidekick session for a long, mostly independent task. Use it when the current session is already saturated with workers, so the orchestrator keeps its focus on its own lanes instead of splitting attention. The child gets parentID=caller, its own loop, a board bind, and appears in `session_list({tree:true})` and the GUI Sessions section.
+- `session_prompt` with `sessionID`: continue an existing sidekick or promoted session. For a subagent, use `subagent(sessionID=...)`; never use session_prompt on a subagent.
+- `session_promote`: user-triggered only. When the user asks, turn a subagent into a full session in place. It keeps parentID. Never promote a subagent on your own initiative.
+- `session_prompt` also creates a harness-operator sidekick: an all-seeing session that uses `session_list`, `session_read` and `session_metrics` to overview other sessions and projects, and can prompt or promote them. Use it for cross-project oversight, not for local implementation.
+- Do not create a promptable child for a one-shot read, review or research result. Use a subagent.
+- Do not use a promptable child when the work fits one board task and one envelope.
+- A created child is trackable in the GUI Sessions list; an existing top-level session is not a child and cannot be reparented.
 
 ## 16. Context files
 
@@ -446,7 +454,7 @@ Load the built-in `opencode` skill for any question about OpenCode itself: confi
 Local facts this harness depends on:
 
 - Config lives in ~/.config/opencode/opencode.json. Automatic compaction is off.
-- Local plugins autoload from ~/.config/opencode/plugins/: opencode-memo, board, sessions, read-shell, vision, opencode-autoresearch and cache-hit-bar. The registry packages in opencode.json are superpowers, billion-context and @dietrichgebert/ponytail.
+- Local plugins autoload from ~/.config/opencode/plugins/: board, gui, memo, read-shell, sessions and vision. The registry packages in opencode.json are superpowers, billion-context and @dietrichgebert/ponytail.
 - Agent definitions live in ~/.config/opencode/agents/. Subagents are spawned with the subagent tool. Board implementation goes to worker.md.
 - Board data lives in ~/.config/opencode/board/<root>.json and <root>.tasks.json. Never edit those files by hand.
 - No scheduler plugin is installed. Scheduling is setup if needed, not an available tool.
