@@ -5,10 +5,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { TaskService } from "../src/tasks.js";
+import { TaskService } from "../src/tasks/index.js";
 import { BoardStore } from "../src/store.js";
 import { registerTools } from "../src/tools.js";
-import { createAdmission } from "../src/admission.js";
+import { createAdmission } from "../src/admission/index.js";
 
 function setup(config) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-nest-"));

@@ -21,7 +21,7 @@ function readJson(file, fallback = null) {
 }
 
 function makeHost({ sessions = [], bindDir = null, bind = null, storage = true, onCreate } = {}) {
-  const calls = { create: [], prompt: [], update: [], switchAgent: [], move: [], synthetic: [] };
+  const calls = { create: [], prompt: [], update: [], switchAgent: [], switchModel: [], move: [], synthetic: [], order: [] };
   const byId = new Map();
   for (const s of sessions) byId.set(s.id, { ...s });
   let createdSeq = 0;
@@ -51,6 +51,7 @@ function makeHost({ sessions = [], bindDir = null, bind = null, storage = true, 
       },
       async prompt(opts) {
         calls.prompt.push(opts);
+        calls.order.push("prompt");
         return { ok: true };
       },
       async update(opts) {
@@ -65,6 +66,12 @@ function makeHost({ sessions = [], bindDir = null, bind = null, storage = true, 
         calls.switchAgent.push(opts);
         const row = byId.get(opts.sessionID);
         if (row) row.agent = opts.agent;
+      },
+      async switchModel(opts) {
+        calls.switchModel.push(opts);
+        calls.order.push("switchModel");
+        const row = byId.get(opts.sessionID);
+        if (row) row.model = opts.model;
       },
       async move(opts) {
         calls.move.push(opts);
@@ -119,12 +126,13 @@ test("S1 session_prompt with an unknown id creates a bound child and prompts onc
     assert.equal(value.delivered, true);
     assert.equal(value.notified, true);
     assert.equal(value.sessionID, "ses_new_1");
-    assert.equal(value.parentID, "ses_root");
+    assert.equal(value.parentID, null);
     assert.equal(value.board.ok, true);
 
     assert.equal(host.calls.create.length, 1);
     const created = host.calls.create[0];
-    assert.equal(created.parentID, "ses_root");
+    assert.equal("parentID" in created, false, "no parentID without an explicit one");
+    assert.equal(host.byId.get("ses_new_1").parentID, null, "created session is top-level");
     assert.equal(created.agent, "asuka");
     assert.equal(created.title, "do the thing");
     assert.ok(created.location && created.location.directory);
@@ -161,6 +169,59 @@ test("S1b session_prompt notify:false creates without arming a watch", async () 
     assert.equal(value.created, true);
     assert.equal(value.notified, false);
     assert.equal(plugin.idle.size(), 0);
+  } finally {
+    cleanup();
+  }
+});
+
+// S1c: an explicit parentID still passes through to create.
+test("S1c session_prompt passes an explicit parentID through", async () => {
+  const dir = tempDir();
+  const host = makeHost({
+    sessions: [{ id: "ses_root", parentID: null, agent: "asuka", title: "Root" }],
+  });
+  const { run, cleanup } = await boot(host, dir, { sessionID: "ses_root" });
+  try {
+    const out = await run("session_prompt", { text: "pinned child", parentID: "ses_pinned" });
+    const value = JSON.parse(out.content);
+    assert.equal(value.created, true);
+    assert.equal(value.parentID, "ses_pinned");
+    assert.equal(host.calls.create[0].parentID, "ses_pinned");
+  } finally {
+    cleanup();
+  }
+});
+
+// S1d: the created session inherits the caller's model before the prompt.
+test("S1d session_prompt switches the new session to the caller's model", async () => {
+  const dir = tempDir();
+  const model = { id: "deepseek-v4.1-flash", providerID: "opencode-go", variant: "high" };
+  const host = makeHost({
+    sessions: [{ id: "ses_root", parentID: null, agent: "asuka", title: "Root", model }],
+  });
+  const { run, cleanup } = await boot(host, dir, { sessionID: "ses_root" });
+  try {
+    const out = await run("session_prompt", { text: "inherit me" });
+    const value = JSON.parse(out.content);
+    assert.equal(value.created, true);
+    assert.equal(host.calls.switchModel.length, 1);
+    assert.deepEqual(host.calls.switchModel[0], { sessionID: "ses_new_1", model });
+    assert.deepEqual(host.calls.order, ["switchModel", "prompt"]);
+  } finally {
+    cleanup();
+  }
+});
+
+// S1e: a caller without a model leaves the host default alone.
+test("S1e session_prompt without a caller model does not switch model", async () => {
+  const dir = tempDir();
+  const host = makeHost({
+    sessions: [{ id: "ses_root", parentID: null, agent: "asuka", title: "Root" }],
+  });
+  const { run, cleanup } = await boot(host, dir, { sessionID: "ses_root" });
+  try {
+    await run("session_prompt", { text: "default model" });
+    assert.equal(host.calls.switchModel.length, 0);
   } finally {
     cleanup();
   }

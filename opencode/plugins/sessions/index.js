@@ -490,7 +490,7 @@ function makeTools({ ctx, config, promotedStore, watchIdle, unwatchIdle }) {
         agent: { type: "string", description: "Agent for a created child (default asuka)" },
         title: { type: "string", description: "Title for a created child (default: text head)" },
         directory: { type: "string", description: "Working directory for a created child" },
-        parentID: { type: "string", description: "Parent for a created child (default: caller)" },
+        parentID: { type: "string", description: "Parent for a created session (default: none, so it is top-level)" },
         delivery: { type: "string", description: "Optional host delivery mode" },
         notify: { type: "boolean", description: "Wake this session when the target goes idle (default true)" },
         allowChild: { type: "boolean", description: "Set false to refuse child creation (default true)" },
@@ -540,7 +540,7 @@ function makeTools({ ctx, config, promotedStore, watchIdle, unwatchIdle }) {
       if (typeof api.create !== "function") return ok(errContent("session.create is unavailable in this host"));
       if (typeof api.prompt !== "function") return ok(errContent("session.prompt is unavailable in this host"));
 
-      const effectiveParent = str(args.parentID).trim() || callerID || null;
+      const explicitParent = str(args.parentID).trim();
       const depth = callerID ? await depthOf(api, callerID) : 0;
       if (depth >= 2 || (args.allowChild === false && depth > 0)) {
         return ok(errContent(DEPTH_LIMIT, { depth, caller: callerID }));
@@ -553,7 +553,7 @@ function makeTools({ ctx, config, promotedStore, watchIdle, unwatchIdle }) {
       let created;
       try {
         created = await api.create({
-          parentID: effectiveParent,
+          ...(explicitParent ? { parentID: explicitParent } : {}),
           agent,
           title,
           location: { directory },
@@ -563,6 +563,24 @@ function makeTools({ ctx, config, promotedStore, watchIdle, unwatchIdle }) {
       }
       const newID = idOf(created);
       if (!newID) return ok(errContent("session.create returned no session id"));
+
+      // Inherit the caller's model; without one the host default stays.
+      if (callerID && typeof api.get === "function") {
+        let callerModel = null;
+        try {
+          const caller = unwrapSession(await api.get({ sessionID: callerID }));
+          const m = caller && caller.model;
+          if (m && m.id && m.providerID) {
+            callerModel = { id: m.id, providerID: m.providerID };
+            if (m.variant !== undefined) callerModel.variant = m.variant;
+          }
+        } catch { callerModel = null; }
+        if (callerModel && typeof api.switchModel === "function") {
+          try {
+            await api.switchModel({ sessionID: newID, model: callerModel });
+          } catch { /* fail-open: host default */ }
+        }
+      }
 
       let board = { ok: false, reason: "caller unbound" };
       try {
@@ -588,7 +606,7 @@ function makeTools({ ctx, config, promotedStore, watchIdle, unwatchIdle }) {
       return ok(JSON.stringify({
         sessionID: newID,
         created: true,
-        parentID: effectiveParent,
+        parentID: explicitParent || null,
         delivered: true,
         notified,
         board,

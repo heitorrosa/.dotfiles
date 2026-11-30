@@ -62,6 +62,33 @@ function normalizeTasks(root, value) {
   return state;
 }
 
+/**
+ * Resolve a wake target to a session id. "ALL" and "main" are never sessions.
+ * A `ses_` id passes through. A board root is reverse-resolved through the
+ * bind map, so a root wake reaches the session bound to it. Otherwise a task
+ * id is looked up through getTask(root, id).
+ */
+export function resolveWakeTarget(target, { bind = {}, roots = [], getTask } = {}) {
+  if (!target) return null;
+  const t = String(target);
+  if (t === "ALL" || t === "main") return null;
+  if (t.startsWith("ses")) return t;
+  for (const [sessionId, value] of Object.entries(bind || {})) {
+    if (value === t || (value && typeof value === "object" && value.root === t)) return sessionId;
+  }
+  if (typeof getTask === "function") {
+    for (const root of roots || []) {
+      try {
+        const task = getTask(root, t);
+        if (task && task.session_id) return task.session_id;
+      } catch {
+        /* next root */
+      }
+    }
+  }
+  return null;
+}
+
 export class BoardStore {
   constructor({ dir } = {}) {
     this.dir =

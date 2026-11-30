@@ -1,49 +1,18 @@
-// Task records, admission, slots and transitions.
+// TaskService: task records, admission, slots and transitions.
 // ESM, Node built-ins only. No plugin imports.
 
-import { headerFor, parseHeader, sanitize, taskId, worktreeIdFor } from "./ids.js";
-
-export const STATUSES = [
-  "queued",
-  "ready",
-  "dispatching",
-  "running",
-  "idle",
-  "waiting",
-  "blocked",
-  "review",
-  "done",
-  "failed",
-  "stalled",
-  "dropped",
-  "cancelled",
-];
-
-export const WORKSPACES = ["git", "read", "direct", "shadow"];
-
-const TERMINAL = new Set(["done", "failed", "dropped", "cancelled"]);
-const SLOT_STATUSES = new Set(["dispatching", "running"]);
-const MSG_TYPES = ["INFO", "ASK", "RESULT", "HOLD", "VETO"];
-
-function zeroMetrics(now) {
-  return {
-    msgs: { INFO: 0, ASK: 0, RESULT: 0, HOLD: 0, VETO: 0 },
-    steps: 0,
-    tool_calls: 0,
-    tokens: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
-    cost: 0,
-    stalls: 0,
-    rounds: 0,
-    last_event_at: now,
-  };
-}
-
-function doneDeps(state, deps) {
-  return (deps || []).every((id) => {
-    const dep = state.tasks[id];
-    return Boolean(dep) && dep.status === "done";
-  });
-}
+import { headerFor, parseHeader, sanitize, taskId, worktreeIdFor } from "../ids.js";
+import { normalizeReview } from "../gates/review-policy.js";
+import {
+  STATUSES,
+  WORKSPACES,
+  TERMINAL,
+  SLOT_STATUSES,
+  MSG_TYPES,
+  zeroMetrics,
+  rememberSession,
+  doneDeps,
+} from "./rules.js";
 
 export class TaskService {
   constructor({ store, config = {}, worktrees, now = Date.now } = {}) {
@@ -79,6 +48,10 @@ export class TaskService {
       workspace = "git",
       shell = false,
       parent_task_id = null,
+      created_by = null,
+      kind = null,
+      review_of = null,
+      review_mode = null,
     } = {},
   ) {
     const at = this.now();
@@ -107,6 +80,13 @@ export class TaskService {
           ? brief
           : `.opencode/swarm/briefs/${sanitize(root)}/${id}.md`;
 
+      const targetId = parent_task_id ? String(parent_task_id) : review_of ? String(review_of) : null;
+      const parentTask = targetId ? state.tasks[targetId] || null : null;
+      if (parentTask && parentTask.kind === "review") {
+        throw new Error(`REVIEW DEPTH: ${parentTask.id} is already a review task.`);
+      }
+      const review = normalizeReview({ kind, review_of, parent_task_id, review_mode }, parentTask);
+
       const task = {
         id,
         root,
@@ -117,12 +97,17 @@ export class TaskService {
         files_touched: files,
         workspace: mode,
         shell: Boolean(shell),
-        parent_task_id: parent_task_id ? String(parent_task_id) : null,
+        kind: review.kind,
+        review_of: review.review_of,
+        parent_task_id: review.parent_task_id,
+        review_mode: review.review_mode,
         dispatched_by: null,
+        created_by: created_by ? String(created_by) : null,
         worktree: null,
         header: headerFor(id, wid),
         brief: briefPath,
         session_id: null,
+        session_ids: [],
         attached: false,
         attempts: 0,
         max_attempts: maxAttempts,
@@ -316,6 +301,7 @@ export class TaskService {
       if (!task) return null;
       if (TERMINAL.has(task.status)) return task;
       if (!SLOT_STATUSES.has(task.status)) return task;
+      rememberSession(task, sessionId);
       task.session_id = String(sessionId);
       task.status = "running";
       if (!task.started_at) task.started_at = this.now();
@@ -337,6 +323,7 @@ export class TaskService {
       if (TERMINAL.has(task.status)) return task;
 
       const at = this.now();
+      rememberSession(task, sessionId);
       task.session_id = String(sessionId);
       task.status = "running";
       task.attached = true;

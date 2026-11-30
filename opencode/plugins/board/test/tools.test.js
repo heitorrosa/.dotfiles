@@ -4,7 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { registerTools, worktreePermissions } from "../src/tools.js";
+import { registerTools, worktreePermissions, autoAttachSession } from "../src/tools.js";
+import { createStatusGate } from "../src/gates/status-gate.js";
 
 test("worktreePermissions has no blanket edit/write/patch deny", () => {
   for (const mode of ["git", "direct", "shadow"]) {
@@ -138,6 +139,185 @@ test("board_post rate-limits a sender and returns normal error JSON", async () =
   assert.equal(board.messages.length, 3);
 });
 
+function fakeAttachDeps(dir, { task, board }) {
+  let current = { ...task };
+  const calls = { move: 0, update: 0, seed: 0 };
+  const tasks = {
+    get: () => current,
+    list: () => [current],
+    async claim() {
+      return current;
+    },
+    async bindSession(_root, _id, sessionID) {
+      current = { ...current, session_id: sessionID };
+      return current;
+    },
+    async attach(_root, _id, sessionID) {
+      current = { ...current, session_id: sessionID, attached: true, status: "running" };
+      return current;
+    },
+    addPost: async () => {},
+  };
+  const ctx = {
+    session: {
+      get: async () => ({ directory: dir }),
+      move: async () => {
+        calls.move += 1;
+      },
+      update: async () => {
+        calls.update += 1;
+      },
+    },
+  };
+  return {
+    deps: {
+      ctx,
+      store: fakePostStore(dir, board),
+      tasks,
+      config: { canonical_dir: dir },
+      liveness: {
+        seed: () => {
+          calls.seed += 1;
+        },
+      },
+    },
+    calls,
+    setTask: (next) => {
+      current = { ...next };
+    },
+  };
+}
+
+test("autoAttachSession no-ops when the task is already attached", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-attach-"));
+  const board = { messages: [], next_seq: 1, participants: [], dedupe: {} };
+  const h = fakeAttachDeps(dir, {
+    board,
+    task: {
+      id: "t1",
+      header: "[t1;wt-t1]",
+      status: "running",
+      attached: true,
+      session_id: "ses_a",
+      workspace: "direct",
+      worktree: { id: "wt-t1", path: dir },
+    },
+  });
+  const res = await autoAttachSession(h.deps, { root: "root", taskId: "t1", sessionID: "ses_a" });
+  assert.equal(res.ok, true);
+  assert.equal(res.already, true);
+  assert.equal(h.calls.move, 0);
+  assert.equal(h.calls.update, 0);
+  assert.equal(board.messages.length, 0);
+});
+
+test("autoAttachSession refuses the board root session without side effects", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-root-"));
+  const board = { messages: [], next_seq: 1, participants: [], dedupe: {} };
+  const h = fakeAttachDeps(dir, {
+    board,
+    task: {
+      id: "t1",
+      header: "[t1;wt-t1]",
+      status: "ready",
+      attached: false,
+      session_id: null,
+      workspace: "direct",
+      worktree: { id: "wt-t1", path: dir },
+    },
+  });
+  const res = await autoAttachSession(h.deps, { root: "root", taskId: "t1", sessionID: "root" });
+  assert.equal(res.ok, false);
+  assert.equal(
+    res.error,
+    "refusing to attach the board root session: attaching would apply worktree permissions (including subagent deny) to the router. Dispatch a worker session instead.",
+  );
+  assert.equal(h.calls.update, 0);
+  assert.equal(h.calls.move, 0);
+  assert.equal(h.calls.seed, 0);
+  assert.equal(board.messages.length, 0);
+});
+
+test("autoAttachSession posts one ACK and never duplicates it", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-ack-"));
+  const board = { messages: [], next_seq: 1, participants: [], dedupe: {} };
+  const task = {
+    id: "t1",
+    header: "[t1;wt-t1]",
+    status: "ready",
+    attached: false,
+    session_id: null,
+    workspace: "direct",
+    worktree: { id: "wt-t1", path: dir },
+  };
+  const h = fakeAttachDeps(dir, { board, task });
+
+  const first = await autoAttachSession(h.deps, { root: "root", taskId: "t1", sessionID: "ses_a" });
+  assert.equal(first.ok, true);
+  assert.equal(first.ackPosted, true);
+  assert.equal(board.messages.length, 1);
+  assert.equal(board.messages[0].type, "INFO");
+  assert.match(board.messages[0].body, /^\[t1;wt-t1\] ACK: brief received$/);
+
+  // Same session, task re-marked unattached: attach runs again, ACK must not.
+  h.setTask({ ...task, session_id: "ses_a", attached: false });
+  const second = await autoAttachSession(h.deps, { root: "root", taskId: "t1", sessionID: "ses_a" });
+  assert.equal(second.ok, true);
+  assert.equal(second.ackPosted, false);
+  assert.equal(board.messages.length, 1);
+});
+
+test("autoAttachSession links the session even when session.update throws", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-update-throw-"));
+  const board = { messages: [], next_seq: 1, participants: [], dedupe: {} };
+  const h = fakeAttachDeps(dir, {
+    board,
+    task: {
+      id: "t1",
+      header: "[t1;wt-t1]",
+      status: "ready",
+      attached: false,
+      session_id: null,
+      workspace: "direct",
+      worktree: { id: "wt-t1", path: dir },
+    },
+  });
+  h.deps.ctx.session.update = async () => {
+    throw new Error("update denied");
+  };
+  const res = await autoAttachSession(h.deps, { root: "root", taskId: "t1", sessionID: "ses_child" });
+  assert.equal(res.ok, false);
+  assert.equal(res.linked, true);
+  assert.match(res.error, /update denied/);
+  assert.equal(res.task.session_id, "ses_child");
+  assert.equal(h.deps.tasks.get("root", "t1").session_id, "ses_child");
+});
+
+test("autoAttachSession links the session even when claim throws", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-claim-throw-"));
+  const board = { messages: [], next_seq: 1, participants: [], dedupe: {} };
+  const h = fakeAttachDeps(dir, {
+    board,
+    task: {
+      id: "t1",
+      header: "[t1;wt-t1]",
+      status: "ready",
+      attached: false,
+      session_id: null,
+      workspace: "direct",
+      worktree: { id: "wt-t1", path: dir },
+    },
+  });
+  h.deps.tasks.claim = async () => {
+    throw new Error("claim denied");
+  };
+  const res = await autoAttachSession(h.deps, { root: "root", taskId: "t1", sessionID: "ses_child" });
+  assert.equal(res.ok, false);
+  assert.equal(res.linked, true);
+  assert.match(res.error, /claim denied/);
+  assert.equal(h.deps.tasks.get("root", "t1").session_id, "ses_child");
+});
+
 test("board_post wakes a direct ASK target but not ALL", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-wake-"));
   const board = { messages: [], next_seq: 1, participants: ["ses_target"], dedupe: {} };
@@ -169,3 +349,84 @@ test("board_post wakes a direct ASK target but not ALL", async () => {
   );
   assert.deepEqual(woken, [["ses_target", "[board] direct ASK for your task"]]);
 });
+
+test("real board_post to ALL with no task_id resets the status gate", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-post-gate-"));
+  const board = { messages: [], next_seq: 1, participants: [], dedupe: {} };
+  let current = {
+    id: "t1",
+    header: "[t1;wt-t1]",
+    status: "running",
+    session_id: "ses_worker",
+    last_post_at: 0,
+    started_at: 2000,
+    created_at: 1000,
+    worktree: null,
+  };
+  const posts = [];
+  const tasks = {
+    list: () => [current],
+    get: () => current,
+    async addPost(_root, id, opts = {}) {
+      posts.push([id, opts]);
+      current = { ...current, last_post_at: Number.isFinite(opts.at) ? opts.at : Date.now() };
+      return current;
+    },
+    async transition() {
+      return current;
+    },
+  };
+  const tools = new Map();
+  registerTools(
+    { add: (def) => tools.set(def.name, def) },
+    {
+      ctx: { session: { get: async () => ({}) } },
+      store: fakePostStore(dir, board),
+      tasks,
+      config: { rate_limit_per_min: 0 },
+    },
+  );
+  const post = tools.get("board_post");
+  const gate = createStatusGate({
+    config: {
+      cadence_every_calls: 2,
+      cadence_every_ms: 0,
+      cadence_block_calls: 2,
+      cadence_block_ms: 0,
+      cadence_repeat_ms: 60000,
+    },
+    log: () => {},
+  });
+
+  gate.afterTool({ sessionID: "ses_worker", tool: "shell", status: "completed" }, current);
+  gate.afterTool({ sessionID: "ses_worker", tool: "shell", status: "completed" }, current);
+  assert.equal(
+    gate.beforeTool({ sessionID: "ses_worker", tool: "edit", input: {} }, current).block,
+    true,
+  );
+
+  const res = await post.execute(
+    { to: "ALL", type: "INFO", body: "[t1;wt-t1] STATUS: done=1 next=2 blocker=none" },
+    { sessionID: "ses_worker", messageID: "status-1" },
+  );
+  assert.equal(JSON.parse(res.content).error, undefined);
+  // No explicit task_id: the board inferred the caller's task from the session.
+  assert.deepEqual(
+    posts.map(([id]) => id),
+    ["t1"],
+  );
+  assert.ok(current.last_post_at > 0);
+
+  // Feeding the real post result to the gate resets the count and lifts the block.
+  const nudge = gate.afterTool(
+    { sessionID: "ses_worker", tool: "board_post", status: "completed" },
+    tasks.list()[0],
+  );
+  assert.equal(nudge, false);
+  assert.equal(gate._state.get("ses_worker").calls, 0);
+  assert.equal(
+    gate.beforeTool({ sessionID: "ses_worker", tool: "edit", input: {} }, tasks.list()[0]),
+    undefined,
+  );
+});
+

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { createAdmission } from "../src/admission.js";
+import { createAdmission } from "../src/admission/index.js";
 
 function tmp() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "board-admission-"));
@@ -79,6 +79,7 @@ test("manual admission uses the existing worktree and skips claim", async () => 
 test("afterTool treats event.status completed as review even without a session id", async () => {
   const transitions = [];
   const tasks = {
+    get: () => ({ id: "t1", status: "dispatching" }),
     async bindSession() {
       throw new Error("should not bind without a session id");
     },
@@ -98,4 +99,53 @@ test("afterTool treats event.status completed as review even without a session i
   });
   assert.equal(result, undefined);
   assert.deepEqual(transitions, [["root1", "t1", "review"]]);
+});
+
+test("afterTool binds the session before transitioning to review", async () => {
+  const order = [];
+  const tasks = {
+    get: () => ({ id: "t1", status: "running", review_mode: "self" }),
+    async bindSession() {
+      order.push("bind");
+    },
+    async transition() {
+      order.push("transition");
+    },
+    async release() {},
+  };
+  const admission = createAdmission({ config: { root: "root1" }, tasks });
+
+  await admission.afterTool({
+    tool: "subagent",
+    root: "root1",
+    status: "completed",
+    result: { state: "completed", sessionID: "ses_x" },
+    input: { prompt: "[t1;wt-t1] x" },
+  });
+
+  assert.deepEqual(order, ["bind", "transition"]);
+});
+
+test("afterTool never reopens a done task", async () => {
+  const transitions = [];
+  const tasks = {
+    get: () => ({ id: "t1", status: "done" }),
+    async bindSession() {},
+    async transition(root, id, status) {
+      transitions.push([root, id, status]);
+    },
+    async release() {},
+  };
+  const admission = createAdmission({ config: { root: "root1" }, tasks });
+
+  const result = await admission.afterTool({
+    tool: "subagent",
+    root: "root1",
+    status: "completed",
+    result: { state: "completed", sessionID: "ses_x" },
+    input: { prompt: "[t1;wt-t1] x" },
+  });
+
+  assert.deepEqual(transitions, []);
+  assert.equal(result.status, "running");
 });
