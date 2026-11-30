@@ -1,0 +1,33 @@
+{
+  "name": "gui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Experimental read-only board panel for OpenCode Desktop (GUI plugin probe).",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./gui-experimental": "./dist/gui-experimental.cjs",
+    "./tui": "./tui.js"
+  },
+  "files": [
+    "dist",
+    "src",
+    "tui.js"
+  ],
+  "scripts": {
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@opencode/plugin": "latest",
+    "@opentui/solid": "^0.4.5"
+  },
+  "peerDependencies": {
+    "solid-js": "^1.9.0"
+  },
+  "devDependencies": {
+    "solid-js": "^1.9.0",
+    "vite": "^7.0.0",
+    "vite-plugin-solid": "^2.11.0"
+  }
+}

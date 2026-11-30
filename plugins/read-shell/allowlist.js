@@ -418,7 +418,7 @@ export function buildSpawnSpec(parsed, cwd, opts = {}) {
       script,
     }
   }
-  const file = parsed.kind === "node" ? process.execPath : parsed.argv[0]
+  const file = parsed.kind === "node" ? process.env.READ_SHELL_NODE || "node" : parsed.argv[0]
   return { file, args: parsed.argv.slice(1), cwd }
 }
 

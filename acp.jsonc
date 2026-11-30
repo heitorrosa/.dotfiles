@@ -1,0 +1,22 @@
+{
+  "$schema": "https://raw.githubusercontent.com/ranxianglei/opencode-acp/master/dcp.schema.json",
+  "enabled": true,
+  "compress": {
+    "maxContextLimit": "55%",
+    "minContextLimit": "20%",
+    "minNudgeContextPercent": 15,
+    "nudgeGrowthTokens": 3000,
+    "minNudgeGrowthFloor": 1500,
+    "minNudgeGrowthRatio": 0.1,
+    "nudgeFrequency": 9,
+    "iterationNudgeThreshold": 24,
+    "nudgeForce": "soft",
+    "minCompressRange": 3000,
+    "preserveRecentMessages": 5,
+    "preserveRecentTokens": 4000,
+    "lastSegmentSoftBlock": true
+  },
+  "pruneNotification": "off",
+  "pruneNotificationType": "toast"
+}
+

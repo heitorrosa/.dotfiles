@@ -1,0 +1,409 @@
+// Task tools: create, claim, attach, list, resume, cancel, verdict.
+import fs from "node:fs";
+import path from "node:path";
+import { parseHeader, worktreeIdFor } from "../ids.js";
+import { canonicalBasis, autoAttachSession } from "../host/binding.js";
+import {
+  ctxBoard,
+  headerFor,
+  log,
+  MAX_NOTE,
+  MAX_TITLE,
+  resolveRoot,
+  sanitizeRoot,
+  TAG,
+} from "./context.js";
+import { errJson, okJson, renderTaskTable, taskPayload } from "./render.js";
+
+export { taskPayload } from "./render.js";
+
+function taskBrief(task) {
+  return task && task.brief ? String(task.brief) : null;
+}
+
+function absoluteBrief(task) {
+  const brief = taskBrief(task);
+  if (!brief) return null;
+  if (path.isAbsolute(brief)) return brief;
+  const base = task && task.worktree && task.worktree.path ? task.worktree.path : process.cwd();
+  return path.resolve(base, brief);
+}
+
+export function normalizeList(v) {
+  if (v == null || v === "") return [];
+  if (Array.isArray(v)) return v.map((x) => String(x).trim()).filter(Boolean);
+  return String(v)
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
+export function briefTask(task) {
+  if (!task) return {};
+  return {
+    id: task.id,
+    status: task.status,
+    agent: task.agent,
+    title: task.title,
+    deps: task.deps || [],
+    attempts: task.attempts || 0,
+    session_id: task.session_id || null,
+    worktree: task.worktree ? task.worktree.path || task.worktree.id : null,
+    parent_task_id: task.parent_task_id == null ? null : String(task.parent_task_id),
+  };
+}
+
+export function treeRows(tasks) {
+  const rows = (tasks || []).map(briefTask);
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const children = new Map();
+  const roots = [];
+  for (const r of rows) {
+    const parent = r.parent_task_id && byId.has(r.parent_task_id) ? r.parent_task_id : null;
+    if (parent) {
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(r);
+    } else {
+      roots.push(r);
+    }
+  }
+  const out = [];
+  const seen = new Set();
+  const walk = (row, depth) => {
+    if (seen.has(row.id)) return;
+    seen.add(row.id);
+    out.push({ ...row, title: "  ".repeat(depth) + row.title });
+    for (const child of children.get(row.id) || []) walk(child, depth + 1);
+  };
+  for (const r of roots) walk(r, 0);
+  for (const r of rows) if (!seen.has(r.id)) walk(r, 0); // cycles / orphans
+  return out;
+}
+
+export function taskCreateTool(deps, config) {
+  return {
+    name: "board_task_create",
+    description:
+      "Create a board task and return its stable header. The worktree id is derived, not created." +
+      " Use as: create task, then subagent(agent=worker, prompt='[task;wt-task]\\n...')." +
+      " brief_text is persisted by the board; a brief path alone writes nothing.",
+    input: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "One-line task title" },
+        deps: {
+          anyOf: [{ type: "array", items: { type: "string" } }, { type: "string" }],
+          description: "Task ids that must be done first (array or comma-separated)",
+        },
+        brief: { type: "string", description: "Brief path, usually .opencode/swarm/briefs/<swarm>/<task>.md" },
+        brief_text: { type: "string", maxLength: 16384, description: "Brief markdown written by the board into the canonical checkout" },
+        agent: { type: "string", description: "Worker agent name (default worker)" },
+        max_attempts: { type: "number", description: "Retry budget (default from config)" },
+        files_touched: {
+          anyOf: [{ type: "array", items: { type: "string" } }, { type: "string" }],
+          description: "Declared write scope globs",
+        },
+        workspace: {
+          type: "string",
+          enum: ["git", "read", "direct", "shadow"],
+          description: "Workspace mode: git (default), read, direct, or shadow",
+        },
+        shell: { type: "boolean", description: "Allow shell in direct mode (default false)" },
+        parent_task_id: { type: "string", description: "Optional parent task id (metadata only)" },
+        kind: { type: "string", enum: ["task", "review"], description: "Task kind: task (default) or review" },
+        review_of: { type: "string", description: "Task id under review; implies kind=review" },
+        review_mode: { type: "string", enum: ["self", "subagent"], description: "Who reviews: self or subagent" },
+      },
+      required: ["title"],
+      additionalProperties: false,
+    },
+    async execute(args, context) {
+      const title = String((args && args.title) || "").trim();
+      if (!title || title.length > MAX_TITLE) return { content: errJson("`title` must be 1-200 chars.") };
+      const { root } = await ctxBoard(deps, context);
+      const depsList = normalizeList(args && args.deps);
+      const files = normalizeList(args && args.files_touched);
+      const maxAttempts = Number(args && args.max_attempts);
+      const parentTaskId = args && args.parent_task_id ? String(args.parent_task_id) : null;
+      const reviewOf = args && args.review_of ? String(args.review_of) : null;
+      const targetId = parentTaskId || reviewOf;
+      if (targetId) {
+        const target = deps.tasks.get(root, targetId);
+        if (target && target.kind === "review") {
+          return {
+            content: errJson(`${TAG} REVIEW DEPTH: ${target.id || targetId} is already a review task.`),
+          };
+        }
+      }
+      const task = await deps.tasks.create(root, {
+        title,
+        deps: depsList,
+        brief: String((args && args.brief) || ""),
+        agent: String((args && args.agent) || config.worker_agent || "worker"),
+        max_attempts: Number.isFinite(maxAttempts) && maxAttempts > 0 ? Math.floor(maxAttempts) : config.max_attempts,
+        files_touched: files,
+        workspace: String((args && args.workspace) || "git"),
+        shell: (args && args.shell) === true,
+        parent_task_id: parentTaskId,
+        kind: args && args.kind ? String(args.kind) : null,
+        review_of: reviewOf,
+        review_mode: args && args.review_mode ? String(args.review_mode) : null,
+        created_by: (context && context.sessionID) || null,
+      });
+      if (!task) return { content: errJson("Task creation failed.") };
+      const briefText = String((args && args.brief_text) || "").trim();
+      if (briefText) {
+        // Briefs live in board state, not the watched config checkout.
+        const abs = path.join(deps.store.dir, "briefs", sanitizeRoot(root), task.id + ".md");
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, briefText, "utf8");
+        await deps.tasks.setBrief(root, task.id, abs);
+        task.brief = abs;
+      }
+      const wtId = (task.worktree && task.worktree.id) || worktreeIdFor(task.id);
+      return {
+        content: okJson({
+          task_id: task.id,
+          worktree_id: wtId,
+          header: task.header || headerFor(task.id, wtId),
+          status: task.status,
+          brief: task.brief || null,
+          workspace: task.workspace || "git",
+        }),
+      };
+    },
+  };
+}
+
+export function taskClaimTool(deps) {
+  return {
+    name: "board_task_claim",
+    description:
+      "Pre-create the worktree for a task (idempotent) and return the same stable header." +
+      " Optional: admission_mode=auto creates it during the subagent hook instead.",
+    input: {
+      type: "object",
+      properties: { task_id: { type: "string", description: "Task id from board_task_create" } },
+      required: ["task_id"],
+      additionalProperties: false,
+    },
+    async execute(args, context) {
+      const id = String((args && args.task_id) || "").trim();
+      if (!id) return { content: errJson("`task_id` is required.") };
+      const { root } = await ctxBoard(deps, context);
+      const task = deps.tasks.get(root, id);
+      if (!task) return { content: errJson("Unknown task '" + id + "'.") };
+      let baseDir;
+      try {
+        baseDir = await canonicalBasis(deps, context && context.sessionID);
+      } catch (e) {
+        return { content: errJson("No canonical directory: " + String((e && e.message) || e)) };
+      }
+      const claimed = await deps.tasks.claim(root, id, { baseDir });
+      return { content: okJson(taskPayload(claimed)) };
+    },
+  };
+}
+
+export function taskAttachTool(deps) {
+  return {
+    name: "board_task_attach",
+    description:
+      "Fallback for a missing auto-attach, not the first action. The board attaches a" +
+      " dispatched child automatically; call this only when a tool returns NOT ATTACHED." +
+      " Binds the board, moves this session into the task worktree, grants worktree-scoped" +
+      " writes, marks the task attached/running, and posts the ACK once." +
+      " Call with the header from the BOARD BLOCK.",
+    input: {
+      type: "object",
+      properties: { header: { type: "string", description: "[<task-id>;<worktree-id>] from the prompt" } },
+      required: ["header"],
+      additionalProperties: false,
+    },
+    async execute(args, context) {
+      const sessionID = (context && context.sessionID) || "";
+      if (!sessionID) return { content: errJson("board_task_attach needs a session id.") };
+      const parsed = parseHeader((args && args.header) || "");
+      if (!parsed.ok)
+        return { content: errJson("`header` must be exactly [<task-id>;<worktree-id>] on the first line.") };
+      const root = await resolveRoot(deps.ctx, sessionID, deps.store);
+      const result = await autoAttachSession(deps, {
+        root,
+        taskId: parsed.taskId,
+        sessionID,
+        header: (args && args.header) || "",
+        postAck: true,
+      });
+      if (!result.ok) return { content: errJson(result.error) };
+      const task = deps.tasks.get(root, parsed.taskId) || result.task;
+      const brief = absoluteBrief(result.task || task);
+      return {
+        content: okJson({
+          ok: true,
+          ...(result.already ? { already: true } : {}),
+          task_id: parsed.taskId,
+          worktree_id: (result.task && result.task.worktree && result.task.worktree.id) || worktreeIdFor(parsed.taskId),
+          worktree: result.worktree || (result.task && result.task.worktree && result.task.worktree.path) || null,
+          workspace: task.workspace || "git",
+          brief,
+          status: result.task ? result.task.status : "running",
+          protocol: "ACK is posted by the board; do not duplicate it. STATUS every 2 tool calls or 2 min. ASK on the first blocker. RESULT to ALL.",
+        }),
+      };
+    },
+  };
+}
+
+export function taskListTool(deps) {
+  return {
+    name: "board_task_list",
+    description: "Compact table of board tasks. Optional filter by status, agent, or task ids.",
+    input: {
+      type: "object",
+      properties: {
+        status: { type: "string", description: "Filter by task status" },
+        agent: { type: "string", description: "Filter by agent" },
+        task_id: { type: "string", description: "One task id" },
+        tree: { type: "boolean", description: "Group children under parent_task_id and indent (metadata only)" },
+      },
+      additionalProperties: false,
+    },
+    async execute(args, context) {
+      const { root } = await ctxBoard(deps, context);
+      const filter = {};
+      if (args && args.status) filter.status = String(args.status);
+      if (args && args.agent) filter.agent = String(args.agent);
+      if (args && args.task_id) filter.id = String(args.task_id);
+      const list = deps.tasks.list(root, filter);
+      if (args && args.tree === true) return { content: renderTaskTable(treeRows(list), deps) };
+      const rows = list.map(briefTask);
+      return { content: renderTaskTable(rows, deps) };
+    },
+  };
+}
+
+export function taskResumeTool(deps) {
+  return {
+    name: "board_task_resume",
+    description: "Main only: move a stalled/failed/waiting/blocked task back to ready for a new attempt.",
+    input: {
+      type: "object",
+      properties: {
+        task_id: { type: "string", description: "Task id" },
+        note: { type: "string", description: "Optional note for the new attempt" },
+      },
+      required: ["task_id"],
+      additionalProperties: false,
+    },
+    async execute(args, context) {
+      const sessionID = (context && context.sessionID) || "";
+      const root = await resolveRoot(deps.ctx, sessionID, deps.store);
+      if (!deps.store.isCallerAuthorized(root, sessionID))
+        return { content: errJson("Only the root ('main') session can resume tasks. Call board_read first.") };
+      const id = String((args && args.task_id) || "").trim();
+      if (!id) return { content: errJson("`task_id` is required.") };
+      const task = deps.tasks.get(root, id);
+      if (!task) return { content: errJson("Unknown task '" + id + "'.") };
+      if (!["stalled", "failed", "waiting", "blocked", "review"].includes(task.status))
+        return { content: errJson("Task '" + id + "' is " + task.status + "; resume only applies to stalled/failed/waiting/blocked/review.") };
+      const note = String((args && args.note) || "").slice(0, MAX_NOTE);
+      const patch = { session_id: null, attempts: (task.attempts || 0) + 1 };
+      if (note) patch.resume_note = note;
+      const next = await deps.tasks.transition(root, id, "ready", patch);
+      return { content: okJson(taskPayload(next)) };
+    },
+  };
+}
+
+export function taskCancelTool(deps) {
+  return {
+    name: "board_task_cancel",
+    description: "Main only: stop a task and its session. Keeps the worktree unless you call board_worktree_remove.",
+    input: {
+      type: "object",
+      properties: {
+        task_id: { type: "string", description: "Task id" },
+        reason: { type: "string", description: "Why the task is being cancelled" },
+      },
+      required: ["task_id", "reason"],
+      additionalProperties: false,
+    },
+    async execute(args, context) {
+      const sessionID = (context && context.sessionID) || "";
+      const root = await resolveRoot(deps.ctx, sessionID, deps.store);
+      if (!deps.store.isCallerAuthorized(root, sessionID))
+        return { content: errJson("Only the root ('main') session can cancel tasks. Call board_read first.") };
+      const id = String((args && args.task_id) || "").trim();
+      const reason = String((args && args.reason) || "").trim();
+      if (!id || !reason) return { content: errJson("`task_id` and `reason` are required.") };
+      const task = deps.tasks.get(root, id);
+      if (!task) return { content: errJson("Unknown task '" + id + "'.") };
+      if (task.session_id) {
+        try {
+          const api = deps.ctx && deps.ctx.session;
+          if (api && typeof api.interrupt === "function")
+            await api.interrupt({ sessionID: task.session_id, resume: false });
+        } catch (e) {
+          log("interrupt on cancel failed", String((e && e.message) || e));
+        }
+      }
+      const next = await deps.tasks.transition(root, id, "cancelled", {
+        cancel_reason: reason.slice(0, MAX_NOTE),
+        ended_at: Date.now(),
+      });
+      return { content: okJson(taskPayload(next)) };
+    },
+  };
+}
+
+export function taskVerdictTool(deps) {
+  return {
+    name: "board_verdict",
+    description: "Main only: mark a reviewed task done or send it back for rework, with evidence.",
+    input: {
+      type: "object",
+      properties: {
+        task_id: { type: "string", description: "Task id" },
+        verdict: { type: "string", enum: ["done", "rework"], description: "Verdict" },
+        evidence: { type: "string", description: "Integration/test evidence or rework instructions" },
+      },
+      required: ["task_id", "verdict", "evidence"],
+      additionalProperties: false,
+    },
+    async execute(args, context) {
+      const sessionID = (context && context.sessionID) || "";
+      const root = await resolveRoot(deps.ctx, sessionID, deps.store);
+      if (!deps.store.isCallerAuthorized(root, sessionID))
+        return { content: errJson("Only the root ('main') session can issue verdicts. Call board_read first.") };
+      const id = String((args && args.task_id) || "").trim();
+      const verdict = String((args && args.verdict) || "");
+      const evidence = String((args && args.evidence) || "").trim();
+      if (!id || !evidence) return { content: errJson("`task_id` and `evidence` are required.") };
+      if (verdict !== "done" && verdict !== "rework")
+        return { content: errJson("`verdict` must be 'done' or 'rework'.") };
+      const task = deps.tasks.get(root, id);
+      if (!task) return { content: errJson("Unknown task '" + id + "'.") };
+      let next;
+      if (verdict === "done") {
+        next = await deps.tasks.transition(root, id, "done", {
+          evidence,
+          ended_at: Date.now(),
+          last_verdict: "done",
+        });
+        try {
+          if (typeof deps.tasks.promoteReady === "function") await deps.tasks.promoteReady(root);
+        } catch {
+          /* best effort */
+        }
+      } else {
+        next = await deps.tasks.transition(root, id, "ready", {
+          evidence,
+          last_verdict: "rework",
+          attempts: (task.attempts || 0) + 1,
+          session_id: null,
+        });
+      }
+      return { content: okJson(taskPayload(next)) };
+    },
+  };
+}

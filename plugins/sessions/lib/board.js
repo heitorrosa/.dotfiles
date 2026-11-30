@@ -19,7 +19,7 @@ import crypto from "node:crypto";
 export function defaultBoardDir() {
   const env = String(process.env.OPENCODE_BOARD_DIR || "").trim();
   if (env) return env;
-  return path.join(os.homedir(), ".config", "opencode", "board");
+  return path.join(os.homedir(), ".local", "share", "opencode", "board");
 }
 
 export function sanitize(id) {
@@ -140,6 +140,26 @@ export function createBoardBridge({ dir = defaultBoardDir(), now = Date.now } = 
       writeJsonAtomic(paths.bindTs, ts);
     } catch { /* fail-open */ }
     return { ok: true, root: sanitize(root) };
+  }
+
+  /**
+   * Bind one session to a root without touching any other entry and without an
+   * alias. Used when a child is created: it must be authorized before it
+   * dispatches.
+   */
+  function bindRoot(sessionID, root) {
+    const id = sanitize(sessionID);
+    const target = sanitize(root);
+    if (!id || !target) return { ok: false, reason: "missing session id or root" };
+    const bind = readBind();
+    bind[id] = target;
+    writeBind(bind);
+    try {
+      const ts = readJson(paths.bindTs, {});
+      ts[id] = now();
+      writeJsonAtomic(paths.bindTs, ts);
+    } catch { /* fail-open */ }
+    return { ok: true, root: target };
   }
 
   /** Copy cursor + ack + beat so the fork does not replay old traffic. */
@@ -266,6 +286,7 @@ export function createBoardBridge({ dir = defaultBoardDir(), now = Date.now } = 
     writeBind,
     readBoard,
     withLock,
+    bindRoot,
     copyBoardBind,
     seedCursor,
     updateTaskSession,

@@ -1,0 +1,95 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "shell": "pwsh",
+  "plugins": [
+    "superpowers@git+https://github.com/obra/superpowers.git",
+    "billion-context",
+    "@dietrichgebert/ponytail",
+    "./plugins/gui"
+  ],
+  "default_agent": "asuka",
+  "experimental": {
+    "subagent_depth": 2
+  },
+  "agent": {
+    "build": {
+      "disable": true
+    },
+    "plan": {
+      "disable": true
+    },
+    "explore": {
+      "disable": true
+    }
+  },
+  "agents": {
+    "general": {
+      "permissions": [
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "allow"
+        }
+      ]
+    }
+  },
+  "permissions": [
+    {
+      "action": "webfetch",
+      "resource": "*",
+      "effect": "deny"
+    },
+    {
+      "action": "websearch",
+      "resource": "*",
+      "effect": "deny"
+    }
+  ],
+  "compaction": {
+    "auto": false
+  },
+  "mcp": {
+    "servers": {
+      "donsetch": {
+        "type": "local",
+        "command": [
+          "npx",
+          "-y",
+          "donsetch",
+          "mcp"
+        ]
+      },
+      "context7": {
+        "type": "remote",
+        "url": "https://mcp.context7.com/mcp"
+      },
+      "sequential-thinking": {
+        "type": "local",
+        "command": [
+          "npx",
+          "-y",
+          "@modelcontextprotocol/server-sequential-thinking"
+        ]
+      },
+      "grep_app": {
+        "type": "remote",
+        "url": "https://mcp.grep.app"
+      },
+      "composio": {
+        "type": "remote",
+        "url": "https://connect.composio.dev/mcp"
+      },
+      "mansa": {
+        "type": "remote",
+        "url": "http://localhost:8080/stocks/mcp"
+      },
+      "memo": {
+        "type": "remote",
+        "url": "http://localhost:5000/mcp",
+        "headers": {
+          "Authorization": "Bearer pTFiIIPmN0usToWT4UAan5aB7hBJKH47Yyk4AltFR6o"
+        }
+      }
+    }
+  }
+}

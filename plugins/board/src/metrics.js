@@ -108,7 +108,6 @@ export function boardMetrics(tasks, config = {}) {
   const count = (statuses) => statuses.reduce((sum, s) => sum + (by_status[s] || 0), 0);
   const running = count(["dispatching", "running"]);
   const queue = count(["queued", "ready"]);
-  const maxWorkers = num(config.max_workers, 0);
 
   return {
     total: list.length,
@@ -126,7 +125,8 @@ export function boardMetrics(tasks, config = {}) {
     unacked_asks,
     total_stall_flags: stalls,
     msgs: total_msgs,
-    free_slots: maxWorkers ? Math.max(0, maxWorkers - running) : null,
+    // Per-caller budget: without a caller context, do not imply a total cap.
+    free_slots: null,
   };
 }
 
