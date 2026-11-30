@@ -13,13 +13,9 @@ const STALL_TEXT = {
   UNREPORTED: (s) =>
     `STALL:UNREPORTED task=${s.taskId || "?"}. No board post in ${s.sinceSec || "?"}s. Post STATUS or RESULT.`,
   UNATTACHED: (s) =>
-    `STALL:UNATTACHED task=${s.taskId || "?"}. Call board_task_attach(header="${s.header || "[task;wt-job]"}") first.`,
+    `STALL:UNATTACHED task=${s.taskId || "?"} Auto-attach failed; call board_task_attach(header="${s.header || "[task;wt-job]"}") as fallback.`,
   AWAIT_VERDICT: (s) => `AWAIT_VERDICT task=${s.taskId || "?"}. Post board_verdict when ready.`,
   CRASHED: (s) => `STALL:CRASHED task=${s.taskId || "?"}. No activity for ${s.sinceSec || "?"}s after idle. Resume or cancel.`,
-  ACK: (s) => `ACK due: post [${s.taskId || "task"};${s.worktreeId || "wt-job"}] ACK: brief received`,
-  STATUS: (s) => `STATUS due task=${s.taskId || "?"}: one line, done / next / blocker.`,
-  RESULT: (s) => `RESULT due task=${s.taskId || "?"}: Status / Mutations / Edge-Cases / Deliverables.`,
-  WARN: (s) => `WARN task=${s.taskId || "?"}: no progress after repeated nudges.`,
 };
 
 function byteLength(value) {

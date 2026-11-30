@@ -1,13 +1,13 @@
 // Self-check for completedResult: distinguishes a finished foreground subagent
 // result from background/live results that must stay "running".
 //
-// admission.js imports ./tools.js, which this worktree's stale base lacks, so
-// the helper is loaded from the module source with its imports stripped.
+// Load the helper from its module source with import/export-list lines
+// stripped, so the test exercises the definition without the module graph.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 
 const source = fs
-  .readFileSync(new URL("../src/admission.js", import.meta.url), "utf8")
+  .readFileSync(new URL("../src/admission/result.js", import.meta.url), "utf8")
   .replace(/^import .*$/gm, "")
   .replace(/^export \{.*$/gm, "");
 const mod = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);

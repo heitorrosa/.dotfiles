@@ -1,12 +1,17 @@
 # gui (experimental)
 
 A read-only probe plugin that adds a **Board** panel to the session side region
-of OpenCode Desktop. It proves plugin-driven GUI modification works: the panel
+of OpenCode Desktop, plus the cache TUI (`./dist/tui.js`) and the board TUI
+(`./dist/board-tui.js`). It proves plugin-driven GUI modification works: the panel
 shows the current session and its direct child sessions.
 
 Status: experimental. Not published.
 
 ## What it does
+
+One package provides the GUI panel, the cache TUI and the board TUI:
+`./gui-experimental`, and `./tui` (a composite wrapper over `./dist/tui.js` and
+`./dist/board-tui.js`), so there is no separate board-tui config entry.
 
 - Contributes one `Panel` (`id: "board"`, `region: "side"`, `width: "narrow"`)
   through the `./gui-experimental` export.
@@ -28,8 +33,12 @@ plugin must be configured in the global `opencode.json(c)`:
 }
 ```
 
+One `gui` entry now supplies both the GUI panel and the cache + board TUI; do
+not add a separate `board-tui` entry.
+
 `package.json` has a `name` and an `exports` map, so the `./gui-experimental`
-entry resolves through them to `dist/gui-experimental.cjs`.
+entry resolves through them to `dist/gui-experimental.cjs`, and `./tui` resolves
+to the composite `tui.js` wrapper.
 
 ## Build
 

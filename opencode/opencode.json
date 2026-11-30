@@ -50,19 +50,6 @@
   },
   "mcp": {
     "servers": {
-      "bladebro": {
-        "type": "local",
-        "command": [
-          "npx",
-          "-y",
-          "bladebro",
-          "mcp"
-        ],
-        "environment": {
-          "CHROME_PATH": "C:\\Users\\Administrator\\AppData\\Local\\Thorium\\Application\\thorium.exe",
-          "BLADE_PROFILE_DIR": "C:\\Users\\Administrator\\AppData\\Local\\Thorium\\User Data Agent"
-        }
-      },
       "donsetch": {
         "type": "local",
         "command": [

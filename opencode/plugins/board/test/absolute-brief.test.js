@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { copyAbsoluteBrief } from "../src/admission.js";
+import { copyAbsoluteBrief } from "../src/admission/brief.js";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "board-brief-"));
 try {
