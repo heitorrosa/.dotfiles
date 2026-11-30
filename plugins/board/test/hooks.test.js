@@ -171,3 +171,114 @@ test("hooks: returns registrations and an abort function", async () => {
   assert.equal(typeof hooks.abort, "function");
   assert.doesNotThrow(() => hooks.abort());
 });
+
+test("hooks: subagent result binds the task when auto attach update throws", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hooks-bind-"));
+  const { ctx, deps, hookFns } = harness();
+  let current = {
+    id: "t1",
+    header: "[t1;wt-t1]",
+    status: "running",
+    attached: false,
+    session_id: null,
+    workspace: "direct",
+    worktree: { id: "wt-t1", path: dir },
+  };
+  deps.tasks = {
+    list: () => [current],
+    get: () => current,
+    async bindSession(_root, _id, sessionID) {
+      current = { ...current, session_id: sessionID };
+      return current;
+    },
+    async claim() {
+      return current;
+    },
+    async attach(_root, _id, sessionID) {
+      current = { ...current, session_id: sessionID, attached: true };
+      return current;
+    },
+    addPost: async () => {},
+  };
+  ctx.session.get = async () => ({ directory: dir });
+  ctx.session.move = async () => {};
+  ctx.session.update = async () => {
+    throw new Error("update denied");
+  };
+  const seeded = [];
+  deps.liveness.seed = (sessionID) => seeded.push(sessionID);
+
+  await registerHooks(ctx, deps);
+  await hookFns["execute.after"]({
+    tool: "subagent",
+    sessionID: "ses_parent",
+    input: { prompt: "[t1;wt-t1] do the work" },
+    result: { content: [{ type: "text", text: "done sessionID: ses_child" }] },
+    status: "running",
+  });
+
+  assert.equal(current.session_id, "ses_child");
+  assert.ok(seeded.includes("ses_child"));
+});
+
+test("hooks: completed tool call with a background child still attaches and binds", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hooks-bg-"));
+  const { ctx, deps, hookFns } = harness();
+  let current = {
+    id: "t1",
+    header: "[t1;wt-t1]",
+    status: "running",
+    attached: false,
+    session_id: null,
+    workspace: "direct",
+    worktree: { id: "wt-t1", path: dir },
+  };
+  deps.tasks = {
+    list: () => [current],
+    get: () => current,
+    async bindSession(_root, _id, sessionID) {
+      current = { ...current, session_id: sessionID };
+      return current;
+    },
+    async claim() {
+      return current;
+    },
+    async attach(_root, _id, sessionID) {
+      current = { ...current, session_id: sessionID, attached: true };
+      return current;
+    },
+    addPost: async () => {},
+  };
+  let updateAttempts = 0;
+  ctx.session.get = async () => ({ directory: dir });
+  ctx.session.move = async () => {};
+  ctx.session.update = async () => {
+    updateAttempts += 1;
+    throw new Error("update denied");
+  };
+  const seeded = [];
+  deps.liveness.seed = (sessionID) => seeded.push(sessionID);
+
+  await registerHooks(ctx, deps);
+  await hookFns["execute.after"]({
+    tool: "subagent",
+    sessionID: "ses_parent",
+    input: { prompt: "[t1;wt-t1] do the work" },
+    result: {
+      content: [
+        { type: "text", text: "The subagent is working in the background (sessionID: ses_child)" },
+      ],
+    },
+    status: "completed",
+  });
+
+  assert.ok(updateAttempts > 0, "auto attach must be attempted despite a completed tool call");
+  assert.equal(current.session_id, "ses_child");
+  assert.ok(seeded.includes("ses_child"));
+});

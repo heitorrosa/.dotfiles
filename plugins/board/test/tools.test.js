@@ -148,6 +148,10 @@ function fakeAttachDeps(dir, { task, board }) {
     async claim() {
       return current;
     },
+    async bindSession(_root, _id, sessionID) {
+      current = { ...current, session_id: sessionID };
+      return current;
+    },
     async attach(_root, _id, sessionID) {
       current = { ...current, session_id: sessionID, attached: true, status: "running" };
       return current;
@@ -261,6 +265,57 @@ test("autoAttachSession posts one ACK and never duplicates it", async () => {
   assert.equal(second.ok, true);
   assert.equal(second.ackPosted, false);
   assert.equal(board.messages.length, 1);
+});
+
+test("autoAttachSession links the session even when session.update throws", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-update-throw-"));
+  const board = { messages: [], next_seq: 1, participants: [], dedupe: {} };
+  const h = fakeAttachDeps(dir, {
+    board,
+    task: {
+      id: "t1",
+      header: "[t1;wt-t1]",
+      status: "ready",
+      attached: false,
+      session_id: null,
+      workspace: "direct",
+      worktree: { id: "wt-t1", path: dir },
+    },
+  });
+  h.deps.ctx.session.update = async () => {
+    throw new Error("update denied");
+  };
+  const res = await autoAttachSession(h.deps, { root: "root", taskId: "t1", sessionID: "ses_child" });
+  assert.equal(res.ok, false);
+  assert.equal(res.linked, true);
+  assert.match(res.error, /update denied/);
+  assert.equal(res.task.session_id, "ses_child");
+  assert.equal(h.deps.tasks.get("root", "t1").session_id, "ses_child");
+});
+
+test("autoAttachSession links the session even when claim throws", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-claim-throw-"));
+  const board = { messages: [], next_seq: 1, participants: [], dedupe: {} };
+  const h = fakeAttachDeps(dir, {
+    board,
+    task: {
+      id: "t1",
+      header: "[t1;wt-t1]",
+      status: "ready",
+      attached: false,
+      session_id: null,
+      workspace: "direct",
+      worktree: { id: "wt-t1", path: dir },
+    },
+  });
+  h.deps.tasks.claim = async () => {
+    throw new Error("claim denied");
+  };
+  const res = await autoAttachSession(h.deps, { root: "root", taskId: "t1", sessionID: "ses_child" });
+  assert.equal(res.ok, false);
+  assert.equal(res.linked, true);
+  assert.match(res.error, /claim denied/);
+  assert.equal(h.deps.tasks.get("root", "t1").session_id, "ses_child");
 });
 
 test("board_post wakes a direct ASK target but not ALL", async () => {

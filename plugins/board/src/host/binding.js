@@ -127,60 +127,82 @@ export async function autoAttachSession(deps, opts = {}) {
     const h = headerOk(task, header);
     if (!h.ok) return { ok: false, error: h.reason };
   }
-  if (task.session_id === sessionID && task.attached === true) return { ok: true, already: true, task };
+  if (task.session_id === sessionID && task.attached === true)
+    return { ok: true, already: true, linked: true, task };
   if (task.session_id && task.session_id !== sessionID)
     return { ok: false, error: "This task is already bound to another session. Header is the identity; do not re-attach." };
 
-  const mode =
-    task.workspace === "read" || task.workspace === "direct" || task.workspace === "shadow" ? task.workspace : "git";
-  let baseDir;
-  try {
-    baseDir = await canonicalBasis(deps, sessionID);
-  } catch (e) {
-    return { ok: false, error: "No canonical directory: " + String((e && e.message) || e) };
-  }
-  const claimed = await deps.tasks.claim(root, taskId, { baseDir });
-  const wt = claimed && claimed.worktree;
-  if (!wt || !wt.path) return { ok: false, error: "Task has no worktree yet; claim the task before attaching." };
-  const directory = wt.path;
-  const sessionApi = deps.ctx && deps.ctx.session;
-  if ((mode === "git" || mode === "shadow") && (!sessionApi || typeof sessionApi.move !== "function"))
-    return { ok: false, error: "session.move is unavailable in this host." };
-  if (!sessionApi || typeof sessionApi.update !== "function")
-    return { ok: false, error: "session.update is unavailable in this host." };
-
-  if (mode === "git" || mode === "shadow") await sessionApi.move({ sessionID, directory });
-  await sessionApi.update({
-    sessionID,
-    permissions: worktreePermissions(directory, mode, task.files_touched, { shell: task.shell === true }),
-  });
-  const bound = await deps.tasks.attach(root, taskId, sessionID);
-
-  if (deps.liveness && typeof deps.liveness.seed === "function") {
-    deps.liveness.seed(sessionID, {
-      root,
-      taskId,
-      worktreeId: (bound && bound.worktree && bound.worktree.id) || worktreeIdFor(taskId),
-      attached: true,
-      status: (bound && bound.status) || "running",
-      lastPostAt: bound && bound.last_post_at,
-    });
-  }
-
-  const bind = readBind(deps.store);
-  bind[sanitizeRoot(sessionID)] = root;
-  writeBind(deps.store, bind);
-  rootCache.set(sessionID, root);
-
-  let ackPosted = false;
-  if (postAck) {
+  // Link the child before permissions: if claim/move/update fails, the task must
+  // still carry the session id so the STATUS gate and digest can find it.
+  await deps.tasks.bindSession(root, taskId, sessionID);
+  const latestTask = () => {
     try {
-      ackPosted = await postAutoAck(deps, { root, taskId, sessionID, task: bound || claimed });
-    } catch (e) {
-      log("auto attach ack failed", String((e && e.message) || e));
+      return deps.tasks.get(root, taskId) || null;
+    } catch {
+      return null;
     }
+  };
+
+  let directory;
+  let claimed;
+  let mode;
+  try {
+    mode =
+      task.workspace === "read" || task.workspace === "direct" || task.workspace === "shadow"
+        ? task.workspace
+        : "git";
+    const baseDir = await canonicalBasis(deps, sessionID);
+    claimed = await deps.tasks.claim(root, taskId, { baseDir });
+    const wt = claimed && claimed.worktree;
+    if (!wt || !wt.path)
+      return { ok: false, linked: true, error: "Task has no worktree yet; claim the task before attaching.", task: latestTask() || claimed };
+    directory = wt.path;
+    const sessionApi = deps.ctx && deps.ctx.session;
+    if ((mode === "git" || mode === "shadow") && (!sessionApi || typeof sessionApi.move !== "function"))
+      return { ok: false, linked: true, error: "session.move is unavailable in this host.", task: latestTask() || claimed };
+    if (!sessionApi || typeof sessionApi.update !== "function")
+      return { ok: false, linked: true, error: "session.update is unavailable in this host.", task: latestTask() || claimed };
+
+    if (mode === "git" || mode === "shadow") await sessionApi.move({ sessionID, directory });
+    await sessionApi.update({
+      sessionID,
+      permissions: worktreePermissions(directory, mode, task.files_touched, { shell: task.shell === true }),
+    });
+    const bound = await deps.tasks.attach(root, taskId, sessionID);
+
+    if (deps.liveness && typeof deps.liveness.seed === "function") {
+      deps.liveness.seed(sessionID, {
+        root,
+        taskId,
+        worktreeId: (bound && bound.worktree && bound.worktree.id) || worktreeIdFor(taskId),
+        attached: true,
+        status: (bound && bound.status) || "running",
+        lastPostAt: bound && bound.last_post_at,
+      });
+    }
+
+    const bind = readBind(deps.store);
+    bind[sanitizeRoot(sessionID)] = root;
+    writeBind(deps.store, bind);
+    rootCache.set(sessionID, root);
+
+    let ackPosted = false;
+    if (postAck) {
+      try {
+        ackPosted = await postAutoAck(deps, { root, taskId, sessionID, task: bound || claimed });
+      } catch (e) {
+        log("auto attach ack failed", String((e && e.message) || e));
+      }
+    }
+    return { ok: true, linked: true, task: bound || claimed, worktree: directory, ackPosted };
+  } catch (e) {
+    return {
+      ok: false,
+      linked: true,
+      error: String((e && e.message) || e),
+      task: latestTask() || claimed || null,
+    };
   }
-  return { ok: true, task: bound || claimed, worktree: directory, ackPosted };
 }
 
 /** Post the one ACK for this task+session unless it is already on the board. */

@@ -4,6 +4,8 @@
 
 import * as digest from "./digest.js";
 import { autoAttachSession } from "./tools.js";
+import { extractSessionId, completedResult } from "./admission/result.js";
+import { parseHeader } from "./ids.js";
 import { STATUS_NUDGE_TEXT } from "./gates/status-gate.js";
 
 const NOTICE_TEXT =
@@ -143,29 +145,54 @@ export async function registerHooks(ctx, deps) {
     }
     try {
       if (event && event.tool === "subagent") {
-        const bound = await admission.afterTool({ ...event, root: rootFor(event.sessionID) });
-        if (bound && bound.sessionId) {
-          if (event.status !== "completed" && event.status !== "failed") {
-            pendingAttach.set(bound.sessionId, { root: bound.root, taskId: bound.taskId, at: Date.now() });
+        const root = rootFor(event.sessionID);
+        const bound = await admission.afterTool({ ...event, root });
+        const input = event.input || {};
+        const parsed = parseHeader(typeof input.prompt === "string" ? input.prompt : "");
+        const taskId = (bound && bound.taskId) || event.taskId || (parsed && parsed.ok ? parsed.taskId : null);
+        const sessionId = (bound && bound.sessionId) || extractSessionId(event.result);
+        const bindTask = async (id) => {
+          if (!id || !taskId || !tasks || typeof tasks.bindSession !== "function") return;
+          try {
+            await tasks.bindSession(id, taskId, sessionId);
+          } catch (e) {
+            log("bindSession after subagent failed", String((e && e.message) || e));
+          }
+        };
+        if (!sessionId) {
+          log("subagent result had no session id", event.tool);
+        } else if (taskId) {
+          const attachRoot = (bound && bound.root) || root;
+          // Decide on whether the CHILD finished, not the tool call: a
+          // background subagent returns immediately with a completed tool call.
+          const failed = event.status === "failed";
+          const childCompleted = completedResult(event.result);
+          if (failed) {
+            // Safe failure path: record the session but do not attach into it.
+            await bindTask(attachRoot);
+          } else if (!childCompleted) {
+            pendingAttach.set(sessionId, { root: attachRoot, taskId, at: Date.now() });
             try {
               const attached = await autoAttachSession(
                 { ctx, store, tasks, liveness, config },
-                { root: bound.root, taskId: bound.taskId, sessionID: bound.sessionId },
+                { root: attachRoot, taskId, sessionID: sessionId },
               );
               if (attached.ok) {
-                pendingAttach.delete(bound.sessionId);
+                pendingAttach.delete(sessionId);
               } else {
                 log("auto attach after subagent", String(attached.error || "failed"));
+                await bindTask(attachRoot);
               }
             } catch (e) {
               log("auto attach after subagent failed", String((e && e.message) || e));
+              await bindTask(attachRoot);
             }
           }
           if (typeof liveness.seed === "function") {
-            liveness.seed(bound.sessionId, {
-              root: bound.root,
-              taskId: bound.taskId,
-              status: bound.status || "running",
+            liveness.seed(sessionId, {
+              root: attachRoot,
+              taskId,
+              status: (bound && bound.status) || "running",
             });
           }
         }
