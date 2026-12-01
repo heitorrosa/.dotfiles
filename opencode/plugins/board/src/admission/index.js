@@ -206,7 +206,10 @@ export function createAdmission({ ctx, store, tasks, config = {}, wake, digestCa
     }
 
     const sessionId = extractSessionId(event.result);
-    const completed = event.status === "completed" || completedResult(event.result);
+    // A background subagent returns status "completed" at dispatch time while the
+    // child is still running; only treat it as finished when the result itself
+    // reports completion, or when there is no session to keep tracking.
+    const completed = completedResult(event.result) || (event.status === "completed" && !sessionId);
 
     // Bind before the transition: once the task is "review" bindSession refuses,
     // but the child session id must still be recorded on the task.

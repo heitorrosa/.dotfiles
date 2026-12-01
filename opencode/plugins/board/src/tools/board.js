@@ -155,7 +155,11 @@ export function boardPostTool(deps, rateLimited) {
       // task, so default to it when neither supplied one.
       if (!taskId && callerTask) taskId = callerTask.id;
 
-      return withStoreLock(deps.store, root, async () => {
+      // Bookkeeping runs AFTER the board lock is released: addPost/transition
+      // take the same store lock via tasks._mutate, so doing them inside the
+      // callback would nest the lock, fail, and get swallowed.
+      let posted = null;
+      const result = await withStoreLock(deps.store, root, async () => {
         let board = normalizeBoard(deps.store.readBoard(root), root);
         if (board.dedupe[exactKey]) {
           const m = board.messages.find((x) => x.id === board.dedupe[exactKey]);
@@ -196,19 +200,8 @@ export function boardPostTool(deps, rateLimited) {
         // A real post must count as progress on its task: without this the
         // liveness UNREPORTED flag keeps firing for an active lane. A RESULT
         // also moves the task out of running immediately, not only on idle.
-        if (taskId && deps.tasks && typeof deps.tasks.addPost === "function") {
-          try {
-            await deps.tasks.addPost(root, taskId, { type, seq, at: msg.ts });
-            if (type === "RESULT" && typeof deps.tasks.transition === "function") {
-              await deps.tasks.transition(root, taskId, "review", {
-                last_post_at: msg.ts,
-                last_post_seq: seq,
-              });
-            }
-          } catch {
-            /* progress bookkeeping is best-effort */
-          }
-        }
+        // Deferred until the store lock is released (see below).
+        posted = taskId ? { taskId, type, seq, at: msg.ts } : null;
         if (
           (type === "ASK" || type === "HOLD" || type === "VETO") &&
           requestedTo !== "main" &&
@@ -223,6 +216,20 @@ export function boardPostTool(deps, rateLimited) {
         }
         return { content: okJson({ id: msg.id, from: msg.from, to: msg.to, type: msg.type, receipt: RECEIPT }) };
       });
+      if (posted && deps.tasks && typeof deps.tasks.addPost === "function") {
+        try {
+          await deps.tasks.addPost(root, posted.taskId, { type: posted.type, seq: posted.seq, at: posted.at });
+          if (posted.type === "RESULT" && typeof deps.tasks.transition === "function") {
+            await deps.tasks.transition(root, posted.taskId, "review", {
+              last_post_at: posted.at,
+              last_post_seq: posted.seq,
+            });
+          }
+        } catch {
+          /* progress bookkeeping is best-effort */
+        }
+      }
+      return result;
     },
   };
 }

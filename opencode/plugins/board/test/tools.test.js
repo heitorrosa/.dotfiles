@@ -430,3 +430,69 @@ test("real board_post to ALL with no task_id resets the status gate", async () =
   );
 });
 
+test("board_post bookkeeping runs outside the store lock (no nested-lock swallow)", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-nested-lock-"));
+  const board = { messages: [], next_seq: 1, participants: [], dedupe: {} };
+  let current = {
+    id: "t1",
+    header: "[t1;wt-t1]",
+    status: "running",
+    session_id: "ses_worker",
+    last_post_at: 0,
+    started_at: 2000,
+    created_at: 1000,
+    worktree: null,
+  };
+
+  // A fake store that fails loudly on re-entrant locking, like the real
+  // mkdir mutex: the board lock must be released before tasks._mutate locks.
+  let held = false;
+  const store = {
+    dir,
+    async withLock(_root, fn) {
+      if (held) throw new Error("nested lock");
+      held = true;
+      try {
+        return await fn();
+      } finally {
+        held = false;
+      }
+    },
+    readBoard: () => board,
+    writeBoard() {},
+    boardPath: (name) => path.join(dir, "board", `${name}.json`),
+    readJson: () => ({}),
+    writeJsonAtomic() {},
+    isCallerAuthorized: () => true,
+  };
+  const tasks = {
+    list: () => [current],
+    get: () => current,
+    // Mimics tasks._mutate: takes the same store lock.
+    async addPost(_root, id, opts = {}) {
+      return store.withLock(_root, async () => {
+        current = { ...current, last_post_at: Number.isFinite(opts.at) ? opts.at : Date.now() };
+        return current;
+      });
+    },
+    async transition() {
+      return current;
+    },
+  };
+  const tools = new Map();
+  registerTools(
+    { add: (def) => tools.set(def.name, def) },
+    { ctx: { session: { get: async () => ({}) } }, store, tasks, config: { rate_limit_per_min: 0 } },
+  );
+  const post = tools.get("board_post");
+
+  const res = await post.execute(
+    { to: "ALL", type: "INFO", task_id: "t1", body: "[t1;wt-t1] STATUS: done=1 next=2 blocker=none" },
+    { sessionID: "ses_worker", messageID: "nested-1" },
+  );
+  assert.equal(JSON.parse(res.content).error, undefined);
+  assert.equal(board.messages.length, 1);
+  assert.ok(current.last_post_at > 0, "last_post_at must advance after the post");
+});
+
+

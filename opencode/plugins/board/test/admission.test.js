@@ -149,3 +149,57 @@ test("afterTool never reopens a done task", async () => {
   assert.deepEqual(transitions, []);
   assert.equal(result.status, "running");
 });
+
+test("afterTool keeps a background subagent running and binds its session", async () => {
+  const transitions = [];
+  const bound = [];
+  const tasks = {
+    get: () => ({ id: "t1", status: "running" }),
+    async bindSession(root, id, sessionId) {
+      bound.push([root, id, sessionId]);
+    },
+    async transition(root, id, status) {
+      transitions.push([root, id, status]);
+    },
+    async release() {},
+  };
+  const admission = createAdmission({ config: { root: "root1" }, tasks });
+
+  const result = await admission.afterTool({
+    tool: "subagent",
+    root: "root1",
+    status: "completed",
+    result: {
+      output: { sessionID: "ses_x", status: "running" },
+      metadata: { sessionID: "ses_x", status: "running" },
+    },
+    input: { prompt: "[t1;wt-t1] x" },
+  });
+
+  assert.deepEqual(transitions, []);
+  assert.deepEqual(bound, [["root1", "t1", "ses_x"]]);
+  assert.equal(result.status, "running");
+});
+
+test("afterTool moves a completed foreground subagent to review", async () => {
+  const transitions = [];
+  const tasks = {
+    get: () => ({ id: "t1", status: "running" }),
+    async bindSession() {},
+    async transition(root, id, status) {
+      transitions.push([root, id, status]);
+    },
+    async release() {},
+  };
+  const admission = createAdmission({ config: { root: "root1" }, tasks });
+
+  await admission.afterTool({
+    tool: "subagent",
+    root: "root1",
+    status: "completed",
+    result: { state: "completed", sessionID: "ses_x" },
+    input: { prompt: "[t1;wt-t1] x" },
+  });
+
+  assert.deepEqual(transitions, [["root1", "t1", "review"]]);
+});

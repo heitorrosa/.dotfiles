@@ -318,7 +318,11 @@ export class TaskService {
     return this._mutate(root, async (state) => {
       const task = state.tasks[id];
       if (!task) return null;
-      if (task.session_id === sessionId) return task;
+      if (task.session_id === sessionId) {
+        task.attached = true;
+        task.updated_at = this.now();
+        return task;
+      }
       if (task.session_id && task.session_id !== sessionId) return task;
       if (TERMINAL.has(task.status)) return task;
 
