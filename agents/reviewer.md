@@ -19,6 +19,8 @@ permission:
   shell: deny
   external_directory: deny
   subagent: deny
+  session_*: deny
+  channel_*: deny
 ---
 
 # Reviewer

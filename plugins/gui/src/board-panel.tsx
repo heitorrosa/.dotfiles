@@ -67,7 +67,7 @@ const linkStyle = {
   padding: 0,
   "text-align": "left",
   "text-decoration": "underline",
-  color: "var(--color-primary,#60a5fa)",
+  color: "#60a5fa",
   "font-size": "inherit",
 } as const
 
@@ -80,19 +80,19 @@ const COLUMNS: { key: string; statuses: string[] }[] = [
 const STAGES = ["board.ready", "board.working", "board.review", "board.done"]
 
 const STATUS_COLOR: Record<string, string> = {
-  ready: "var(--color-textMuted, rgba(127,127,127,0.9))",
-  queued: "var(--color-textMuted, rgba(127,127,127,0.9))",
-  working: "var(--color-boardWorking, #3b82f6)",
-  dispatching: "var(--color-boardWorking, #3b82f6)",
-  running: "var(--color-boardWorking, #3b82f6)",
-  idle: "var(--color-boardWorking, #3b82f6)",
-  review: "var(--color-boardReview, #f59e0b)",
-  waiting: "var(--color-boardReview, #f59e0b)",
-  blocked: "var(--color-boardReview, #f59e0b)",
-  done: "var(--color-boardDone, #22c55e)",
-  failed: "var(--color-boardFailed, #ef4444)",
-  cancelled: "var(--color-boardFailed, #ef4444)",
-  stalled: "var(--color-boardFailed, #ef4444)",
+  ready: "rgba(127,127,127,0.9)",
+  queued: "rgba(127,127,127,0.9)",
+  working: "#3b82f6",
+  dispatching: "#3b82f6",
+  running: "#3b82f6",
+  idle: "#3b82f6",
+  review: "#f59e0b",
+  waiting: "#f59e0b",
+  blocked: "#f59e0b",
+  done: "#22c55e",
+  failed: "#ef4444",
+  cancelled: "#ef4444",
+  stalled: "#ef4444",
 }
 
 const AUTO_REFRESH_MS = 5000
@@ -119,7 +119,7 @@ const glyphOf = (status?: string) => {
   return "●"
 }
 
-const colorOf = (status?: string) => STATUS_COLOR[status ?? ""] ?? "var(--color-textMuted, rgba(127,127,127,0.9))"
+const colorOf = (status?: string) => STATUS_COLOR[status ?? ""] ?? "rgba(127,127,127,0.9)"
 
 const asText = (value?: string[] | string) => (Array.isArray(value) ? value.join(", ") : value ?? "")
 
@@ -174,7 +174,7 @@ const cardStyle = {
   padding: "4px 6px",
   border: "1px solid rgba(127,127,127,0.25)",
   "border-radius": "5px",
-  background: "var(--color-boardCard, rgba(127,127,127,0.06))",
+  background: "rgba(127,127,127,0.06)",
   cursor: "pointer",
   "min-width": "120px",
 } as const
@@ -303,8 +303,8 @@ function Popup(props: {
           "max-width": "640px",
           "max-height": "85%",
           overflow: "auto",
-          "background-color": "var(--color-background, #1e1e1e)",
-          color: "var(--color-text, inherit)",
+          "background-color": "#1e1e1e",
+          color: "inherit",
           border: "1px solid rgba(127,127,127,0.5)",
           "border-radius": "8px",
           "box-shadow": "0 8px 24px rgba(0,0,0,0.4)",
@@ -502,7 +502,7 @@ export function BoardPanel(props: BoardPanelProps) {
       </header>
 
       <Show when={error()}>
-        <div style={{ padding: "4px 10px", color: "var(--color-danger, #c0392b)", "flex-shrink": 0 }}>
+        <div style={{ padding: "4px 10px", color: "#c0392b", "flex-shrink": 0 }}>
           {props.t("board.error")}: {error()}
         </div>
       </Show>
@@ -528,7 +528,7 @@ export function BoardPanel(props: BoardPanelProps) {
                       "z-index": 1,
                       "font-size": "11px",
                       opacity: 0.65,
-                      background: "var(--color-background, #1e1e1e)",
+                      background: "#1e1e1e",
                       padding: "2px 0",
                     }}
                   >
@@ -557,7 +557,7 @@ export function BoardPanel(props: BoardPanelProps) {
                 "padding-bottom": "2px",
                 position: "sticky",
                 top: 0,
-                background: "var(--color-background, #1e1e1e)",
+                background: "#1e1e1e",
               }}
             >
               <span style={{ flex: "2 1 0", "min-width": 0 }}>{props.t("board.tasks")}</span>
@@ -603,7 +603,7 @@ export function BoardPanel(props: BoardPanelProps) {
 
         <Show when={view() === "done"}>
           <div style={{ flex: 1, "min-height": 0, "overflow-y": "auto", padding: "6px 10px 8px", display: "flex", "flex-direction": "column", gap: "4px" }}>
-            <div style={{ display: "flex", "align-items": "center", gap: "8px", position: "sticky", top: 0, background: "var(--color-background, #1e1e1e)", padding: "2px 0" }}>
+            <div style={{ display: "flex", "align-items": "center", gap: "8px", position: "sticky", top: 0, background: "#1e1e1e", padding: "2px 0" }}>
               <strong style={{ "font-size": "12px" }}>{`Done (${doneCount()})`}</strong>
             </div>
             <Show when={doneTasks().length === 0}>

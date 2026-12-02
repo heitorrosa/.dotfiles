@@ -57,7 +57,7 @@ Append a message to the board.
 | --- | --- | --- | --- |
 | `to` | yes | string | `main`, `ALL`, a participant session id, or a task id. |
 | `type` | yes | string | One of `INFO`, `ASK`, `RESULT`, `HOLD`, `VETO`. |
-| `body` | yes | string | 1–4096 chars. |
+| `body` | yes | string | Trimmed, non-empty. |
 | `reply_to` | no | string | Message id being replied to. |
 | `task_id` | no | string | Task id to associate/resolve. |
 
@@ -91,9 +91,8 @@ Read messages after a cursor.
 - **Returns:** `{ messages, cursor, hasMore, participants, tasks }`.
 - **Side effects:** none (read-only).
 - **Who:** any bound participant.
-- **Limits:** the payload is byte-capped at `MAX_READ_BYTES = 32768`. Oldest
-  messages are dropped first; if a single body still exceeds the cap it is
-  truncated to 1024 chars and `hasMore` stays true.
+- **Limits:** none. No content or storage caps; `board_read` returns what
+  the cursor and `limit` ask for.
 
 ---
 
@@ -119,7 +118,7 @@ Create a task, write its brief, and pre-create its worktree.
 
 | Field | Required | Type | Notes |
 | --- | --- | --- | --- |
-| `title` | yes | string | 1–200 chars. |
+| `title` | yes | string | One-line task title. |
 | `deps` | no | string[] | Task ids that must be `done` first. |
 | `brief` | no | string | Brief path (relative or absolute rules apply). |
 | `brief_text` | no | string | ≤16384 chars; written to `briefs/<root>/<task>.md`. |
@@ -223,7 +222,7 @@ Re-queue a stuck task.
 | Field | Required | Type | Notes |
 | --- | --- | --- | --- |
 | `task_id` | yes | string | Task to resume. |
-| `note` | no | string | ≤2048 chars. |
+| `note` | no | string | Optional note for the new attempt. |
 
 - **Returns:** updated task.
 - **Side effects:** task must be `stalled`, `failed`, `waiting`, `blocked`, or
@@ -240,7 +239,7 @@ Cancel a task and interrupt its session.
 | Field | Required | Type | Notes |
 | --- | --- | --- | --- |
 | `task_id` | yes | string | Task to cancel. |
-| `reason` | yes | string | Why the task is being cancelled (≤2048 chars). |
+| `reason` | yes | string | Why the task is being cancelled. |
 
 - **Returns:** updated task.
 - **Side effects:** interrupts the bound session (`ctx.session.interrupt({

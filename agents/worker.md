@@ -16,6 +16,8 @@ permission:
   subagent: deny
   webfetch: deny
   websearch: deny
+  session_*: deny
+  channel_*: deny
 ---
 
 # Worker

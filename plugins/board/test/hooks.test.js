@@ -148,6 +148,32 @@ test("hooks: terminal task with pending review is not blocked, running task is",
   assert.equal(event.blocked, true);
 });
 
+test("hooks: a non-subagent tool with a header prompt is admitted", async () => {
+  const { ctx, deps, calls, hookFns } = harness();
+  await registerHooks(ctx, deps);
+
+  await hookFns["execute.before"]({
+    tool: "task",
+    sessionID: "ses_1",
+    input: { prompt: "[t-abc;wt-t-abc] go" },
+  });
+
+  assert.ok(calls.includes("admission"), "a header prompt must trigger admission");
+});
+
+test("hooks: a non-subagent tool without a header prompt is not admitted", async () => {
+  const { ctx, deps, calls, hookFns } = harness();
+  await registerHooks(ctx, deps);
+
+  await hookFns["execute.before"]({
+    tool: "bash",
+    sessionID: "ses_1",
+    input: { prompt: "echo hi" },
+  });
+
+  assert.equal(calls.includes("admission"), false, "ordinary tools must not be admitted");
+});
+
 test("hooks: an unexpected hook error fails open", async () => {
   const { ctx, deps, hookFns } = harness({
     admission: {
@@ -170,6 +196,68 @@ test("hooks: returns registrations and an abort function", async () => {
   assert.equal(hooks.registrations.length, 3);
   assert.equal(typeof hooks.abort, "function");
   assert.doesNotThrow(() => hooks.abort());
+});
+
+test("hooks: after hook attaches an unbound task from the child result", async () => {
+  const { ctx, deps, hookFns } = harness();
+  const calls = [];
+  let current = { id: "t1", status: "running", attached: false, session_id: null };
+  deps.tasks = {
+    list: () => [current],
+    get: () => current,
+    async bindSession(root, id, sid) {
+      calls.push(`bind:${root}:${id}:${sid}`);
+      current = { ...current, session_id: sid };
+      return current;
+    },
+    async attach(root, id, sid) {
+      calls.push(`attach:${root}:${id}:${sid}`);
+      current = { ...current, session_id: sid, attached: true };
+      return current;
+    },
+  };
+
+  await registerHooks(ctx, deps);
+  await hookFns["execute.after"]({
+    tool: "subagent",
+    sessionID: "ses_parent",
+    input: { prompt: "[t1;wt-t1] do the work" },
+    result: { state: "completed", output: { sessionID: "ses_child" } },
+    status: "completed",
+  });
+
+  assert.ok(calls.includes("bind:root1:t1:ses_child"), "bindSession must run with root/task/session");
+  assert.ok(calls.includes("attach:root1:t1:ses_child"), "attach must run with root/task/session");
+  assert.equal(current.attached, true);
+});
+
+test("hooks: after hook does not re-attach an already attached task", async () => {
+  const { ctx, deps, hookFns } = harness();
+  const calls = [];
+  const current = { id: "t1", status: "running", attached: true, session_id: "ses_child" };
+  deps.tasks = {
+    list: () => [current],
+    get: () => current,
+    async bindSession(root, id, sid) {
+      calls.push(`bind:${root}:${id}:${sid}`);
+      return current;
+    },
+    async attach(root, id, sid) {
+      calls.push(`attach:${root}:${id}:${sid}`);
+      return current;
+    },
+  };
+
+  await registerHooks(ctx, deps);
+  await hookFns["execute.after"]({
+    tool: "subagent",
+    sessionID: "ses_parent",
+    input: { prompt: "[t1;wt-t1] do the work" },
+    result: { state: "completed", output: { sessionID: "ses_child" } },
+    status: "completed",
+  });
+
+  assert.deepEqual(calls, []);
 });
 
 test("hooks: subagent result binds the task when auto attach update throws", async () => {
@@ -255,11 +343,9 @@ test("hooks: completed tool call with a background child still attaches and bind
     },
     addPost: async () => {},
   };
-  let updateAttempts = 0;
   ctx.session.get = async () => ({ directory: dir });
   ctx.session.move = async () => {};
   ctx.session.update = async () => {
-    updateAttempts += 1;
     throw new Error("update denied");
   };
   const seeded = [];
@@ -278,7 +364,9 @@ test("hooks: completed tool call with a background child still attaches and bind
     status: "completed",
   });
 
-  assert.ok(updateAttempts > 0, "auto attach must be attempted despite a completed tool call");
+  // The after hook now attaches directly from the result, before admission,
+  // so the task is bound and attached even when session.update fails.
+  assert.equal(current.attached, true, "the background child must be attached");
   assert.equal(current.session_id, "ses_child");
   assert.ok(seeded.includes("ses_child"));
 });
