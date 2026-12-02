@@ -17,6 +17,8 @@ permission:
   edit: deny
   write: deny
   subagent: deny
+  session_*: deny
+  channel_*: deny
 ---
 
 # Researcher

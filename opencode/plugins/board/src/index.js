@@ -11,13 +11,15 @@ import { Error as ToolError } from "@opencode/plugin/promise/tool";
 import { BoardStore, resolveWakeTarget } from "./store.js";
 import { createWorktrees } from "./worktrees.js";
 import { TaskService } from "./tasks/index.js";
-import { createAdmission } from "./admission/index.js";
+const admissionMod = await import(new URL("./admission/index.js?rev=" + Date.now(), import.meta.url).href);
+const { createAdmission } = admissionMod;
 import { createLiveness } from "./liveness/index.js";
 import { createScheduler } from "./scheduler.js";
 import * as metrics from "./metrics.js";
 import * as digest from "./digest.js";
 import { registerTools, resolveRootSync } from "./tools.js";
 import { registerHooks, digestCache, knownRoots } from "./hooks.js";
+import { markLoaded } from "./load-state.js";
 import { loadConfig } from "./config.js";
 import { createReviewGate } from "./gates/review-gate.js";
 import { createStatusGate } from "./gates/status-gate.js";
@@ -107,12 +109,32 @@ export default Plugin.define({
         const body = String(text || "[board] You have a pending board item. Read the board.");
         const api = ctx.session;
         if (!api) return;
-        if (typeof api.synthetic === "function") {
-          await api.synthetic({ sessionID: sid, text: body });
-          return;
+        // session.prompt takes a flat { text }; try that first, nested second,
+        // synthetic last (it does not start a turn).
+        const attempts = [];
+        if (typeof api.prompt === "function") {
+          attempts.push(() =>
+            api.prompt({ sessionID: sid, text: body, delivery: "queue" }),
+          );
+          attempts.push(() =>
+            api.prompt({
+              sessionID: sid,
+              prompt: { text: body },
+              delivery: "queue",
+            }),
+          );
         }
-        if (typeof api.prompt === "function")
-          await api.prompt({ sessionID: sid, text: body, delivery: "queue" });
+        if (typeof api.synthetic === "function") {
+          attempts.push(() => api.synthetic({ sessionID: sid, text: body }));
+        }
+        for (const attempt of attempts) {
+          try {
+            await attempt();
+            return;
+          } catch (e) {
+            log("wake failed", String((e && e.message) || e));
+          }
+        }
       } catch (e) {
         log("wake failed", String((e && e.message) || e));
       }
@@ -168,6 +190,7 @@ export default Plugin.define({
       resolveRootSync,
       toolError: ToolError,
     });
+    markLoaded();
 
     // ── scheduler tick -> promoteReady per root + liveness.tick ────────────
     // (started above, right after liveness)

@@ -495,4 +495,121 @@ test("board_post bookkeeping runs outside the store lock (no nested-lock swallow
   assert.ok(current.last_post_at > 0, "last_post_at must advance after the post");
 });
 
+test("board_post accepts a 20k-character body and board_read returns it whole", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-bigbody-"));
+  const board = { messages: [], next_seq: 1, participants: [], dedupe: {} };
+  const tools = postTools(fakePostStore(dir, board), { rate_limit_per_min: 0 });
+  const post = tools.get("board_post");
+  const read = tools.get("board_read");
+
+  const body = "x".repeat(20000);
+  const res = await post.execute({ to: "ALL", type: "INFO", body }, { sessionID: "ses_big", messageID: "big-1" });
+  assert.equal(JSON.parse(res.content).error, undefined);
+  assert.equal(board.messages.length, 1);
+  assert.equal(board.messages[0].body.length, 20000);
+
+  const got = JSON.parse((await read.execute({}, { sessionID: "ses_big" })).content);
+  assert.equal(got.messages.length, 1);
+  assert.equal(got.messages[0].body, body);
+});
+
+function wakePostDeps(dir, board, task, wake) {
+  const tools = new Map();
+  registerTools(
+    { add: (def) => tools.set(def.name, def) },
+    {
+      ctx: { session: { get: async () => ({}) } },
+      store: fakePostStore(dir, board),
+      // list() drives caller-task lookup; get() drives target-task resolution.
+      tasks: { list: () => (task ? [task] : []), get: () => task, addPost: async () => {} },
+      config: { rate_limit_per_min: 0 },
+      wake,
+    },
+  );
+  return tools;
+}
+
+test("board_post to an unbound task still posts and reports wake unbound", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-unbound-"));
+  const board = { messages: [], next_seq: 1, participants: [], dedupe: {} };
+  const wakes = [];
+  const task = { id: "t1", header: "[t1;wt-t1]", status: "ready", session_id: null };
+  const tools = wakePostDeps(dir, board, task, async (to, text) => wakes.push([to, text]));
+  const post = tools.get("board_post");
+
+  const res = await post.execute(
+    { to: "t1", type: "ASK", body: "[t1;wt-t1] ASK: are you there?" },
+    { sessionID: "ses_sender", messageID: "u1" },
+  );
+  const parsed = JSON.parse(res.content);
+  assert.equal(parsed.error, undefined, "an unbound target must not block the post");
+  assert.equal(board.messages.length, 1, "the message is stored");
+  assert.deepEqual(parsed.wake, { ok: false, reason: "unbound" });
+  assert.deepEqual(wakes, [], "wake is not called for an unbound target");
+});
+
+test("board_post to a bound task calls wake once and reports sent", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-bound-"));
+  const board = { messages: [], next_seq: 1, participants: ["ses_bound"], dedupe: {} };
+  const wakes = [];
+  const task = { id: "t1", header: "[t1;wt-t1]", status: "running", session_id: "ses_bound" };
+  const tools = wakePostDeps(dir, board, task, async (to, text) => wakes.push([to, text]));
+  const post = tools.get("board_post");
+
+  const res = await post.execute(
+    { to: "t1", type: "ASK", body: "[t1;wt-t1] ASK: sync?" },
+    { sessionID: "ses_sender", messageID: "b1" },
+  );
+  const parsed = JSON.parse(res.content);
+  assert.equal(parsed.error, undefined);
+  assert.deepEqual(parsed.wake, { ok: true, reason: "sent" });
+  assert.equal(wakes.length, 1, "wake is called exactly once");
+  assert.equal(wakes[0][0], "ses_bound");
+});
+
+test("board_post runs the wake after the store lock is released", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-wake-lock-"));
+  const board = { messages: [], next_seq: 1, participants: ["ses_bound"], dedupe: {} };
+  let depth = 0;
+  const wakeDepths = [];
+  const store = {
+    dir,
+    async withLock(_root, fn) {
+      depth += 1;
+      try {
+        return await fn();
+      } finally {
+        depth -= 1;
+      }
+    },
+    readBoard: () => board,
+    writeBoard() {},
+    boardPath: (name) => path.join(dir, "board", `${name}.json`),
+    readJson: () => ({}),
+    writeJsonAtomic() {},
+    isCallerAuthorized: () => true,
+  };
+  const task = { id: "t1", header: "[t1;wt-t1]", status: "running", session_id: "ses_bound" };
+  const tools = new Map();
+  registerTools(
+    { add: (def) => tools.set(def.name, def) },
+    {
+      ctx: { session: { get: async () => ({}) } },
+      store,
+      tasks: { list: () => [task], get: () => task, addPost: async () => {} },
+      config: { rate_limit_per_min: 0 },
+      wake: async () => wakeDepths.push(depth),
+    },
+  );
+  const post = tools.get("board_post");
+
+  const res = await post.execute(
+    { to: "t1", type: "ASK", body: "[t1;wt-t1] ASK: ping" },
+    { sessionID: "ses_sender", messageID: "l1" },
+  );
+  assert.equal(JSON.parse(res.content).error, undefined);
+  assert.equal(wakeDepths.length, 1);
+  assert.equal(wakeDepths[0], 0, "wake must run with the store lock released");
+});
+
 
