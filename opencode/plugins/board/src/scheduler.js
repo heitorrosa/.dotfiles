@@ -2,7 +2,7 @@
 // the periodic ready/review nudge. Pure orchestration; all I/O stays in
 // tasks/liveness/store, wake and log are injected.
 
-const DEFAULT_PENDING_NUDGE_MS = 120000;
+const DEFAULT_PENDING_NUDGE_MS = 0;
 const DEFAULT_PENDING_NUDGE_MAX = 3;
 
 function nonNegative(value, fallback) {
@@ -41,6 +41,8 @@ export function createScheduler({
   }
 
   async function pendingNudge(root) {
+    // Disabled by default: opt in with pending_nudge_ms > 0.
+    if (intervalMs <= 0) return [];
     if (!root || !tasks || typeof tasks.list !== "function") return [];
     let all;
     try {
