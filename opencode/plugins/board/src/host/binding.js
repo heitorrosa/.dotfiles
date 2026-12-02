@@ -3,7 +3,6 @@
 import path from "node:path";
 import { headerFor, worktreeIdFor } from "../ids.js";
 import {
-  enforceCaps,
   headerOk,
   join,
   log,
@@ -232,7 +231,6 @@ async function postAutoAck(deps, { root, taskId, sessionID, task }) {
     board.messages.push(msg);
     board.dedupe[from + "|auto-ack|" + taskId] = msg.id;
     join(board, from);
-    enforceCaps(board);
     deps.store.writeBoard(root, board);
     if (deps.tasks && typeof deps.tasks.addPost === "function") {
       try {

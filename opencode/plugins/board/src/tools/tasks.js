@@ -7,15 +7,23 @@ import {
   ctxBoard,
   headerFor,
   log,
-  MAX_NOTE,
-  MAX_TITLE,
   resolveRoot,
   sanitizeRoot,
   TAG,
 } from "./context.js";
 import { errJson, okJson, renderTaskTable, taskPayload } from "./render.js";
+// Live binding: markLoaded() in the plugin setup updates it after this import.
+import { loadedAt } from "../load-state.js";
 
 export { taskPayload } from "./render.js";
+
+export const HOOKS_STALE_WARNING =
+  "board hooks.js changed after this module loaded; restart OpenCode before dispatching, or the task will not attach";
+
+// True when hooks.js on disk is newer than the module instance that loaded it.
+export function hooksStale(mtimeMs, loaded) {
+  return Number.isFinite(mtimeMs) && mtimeMs > Number(loaded || 0) + 1000;
+}
 
 function taskBrief(task) {
   return task && task.brief ? String(task.brief) : null;
@@ -119,7 +127,7 @@ export function taskCreateTool(deps, config) {
     },
     async execute(args, context) {
       const title = String((args && args.title) || "").trim();
-      if (!title || title.length > MAX_TITLE) return { content: errJson("`title` must be 1-200 chars.") };
+      if (!title) return { content: errJson("`title` is required.") };
       const { root } = await ctxBoard(deps, context);
       const depsList = normalizeList(args && args.deps);
       const files = normalizeList(args && args.files_touched);
@@ -161,16 +169,25 @@ export function taskCreateTool(deps, config) {
         task.brief = abs;
       }
       const wtId = (task.worktree && task.worktree.id) || worktreeIdFor(task.id);
-      return {
-        content: okJson({
-          task_id: task.id,
-          worktree_id: wtId,
-          header: task.header || headerFor(task.id, wtId),
-          status: task.status,
-          brief: task.brief || null,
-          workspace: task.workspace || "git",
-        }),
+      const payload = {
+        task_id: task.id,
+        worktree_id: wtId,
+        header: task.header || headerFor(task.id, wtId),
+        status: task.status,
+        brief: task.brief || null,
+        workspace: task.workspace || "git",
       };
+      try {
+        const { mtimeMs } = fs.statSync(new URL("../hooks.js", import.meta.url));
+        if (hooksStale(mtimeMs, loadedAt)) {
+          payload.hooks_stale = true;
+          payload.warning = HOOKS_STALE_WARNING;
+          log("hooks.js is newer than the loaded board module; restart required", String(mtimeMs));
+        }
+      } catch {
+        /* freshness check must never block creation */
+      }
+      return { content: okJson(payload) };
     },
   };
 }
@@ -306,7 +323,7 @@ export function taskResumeTool(deps) {
       if (!task) return { content: errJson("Unknown task '" + id + "'.") };
       if (!["stalled", "failed", "waiting", "blocked", "review"].includes(task.status))
         return { content: errJson("Task '" + id + "' is " + task.status + "; resume only applies to stalled/failed/waiting/blocked/review.") };
-      const note = String((args && args.note) || "").slice(0, MAX_NOTE);
+      const note = String((args && args.note) || "");
       const patch = { session_id: null, attempts: (task.attempts || 0) + 1 };
       if (note) patch.resume_note = note;
       const next = await deps.tasks.transition(root, id, "ready", patch);
@@ -348,7 +365,7 @@ export function taskCancelTool(deps) {
         }
       }
       const next = await deps.tasks.transition(root, id, "cancelled", {
-        cancel_reason: reason.slice(0, MAX_NOTE),
+        cancel_reason: reason,
         ended_at: Date.now(),
       });
       return { content: okJson(taskPayload(next)) };

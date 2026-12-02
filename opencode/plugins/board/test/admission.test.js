@@ -17,6 +17,27 @@ const event = (prompt) => ({
   input: { prompt },
 });
 
+test("admission retries admit once when the lock is busy", async () => {
+  let attempts = 0;
+  const tasks = {
+    async admit() {
+      attempts += 1;
+      if (attempts === 1) {
+        const err = new Error("lock busy");
+        err.code = "ELOCKED";
+        throw err;
+      }
+      return { ok: false, reason: "task not ready (running)" };
+    },
+    async release() {},
+  };
+  const admission = createAdmission({ config: { root: "root1" }, tasks });
+
+  const verdict = await admission.beforeTool(event("[t1;wt-t1]\nx"));
+  assert.equal(attempts, 2);
+  assert.match(verdict.content, /task not ready/);
+});
+
 test("manual admission refuses without a claimed worktree", async () => {
   const dir = tmp();
   const calls = { claim: 0, release: 0 };

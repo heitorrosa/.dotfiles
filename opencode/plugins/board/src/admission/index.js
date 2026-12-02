@@ -50,10 +50,16 @@ export function createAdmission({ ctx, store, tasks, config = {}, wake, digestCa
   }
 
   async function beforeTool(event) {
-    if (!event || event.tool !== "subagent") return undefined;
+    if (!event) return undefined;
     const input = event.input || {};
 
     const parsed = parse(typeof input.prompt === "string" ? input.prompt : "");
+    // Subagent is always gated; any other tool only when its prompt opens with
+    // a valid header, so a renamed dispatch tool still admits.
+    const dispatch = event.tool === "subagent" || event.isDispatch === true || (parsed && parsed.ok);
+    if (!dispatch) {
+      return undefined;
+    }
     if (!parsed || !parsed.ok) {
       return refusal((parsed && parsed.reason) || "missing or invalid header");
     }
@@ -65,7 +71,17 @@ export function createAdmission({ ctx, store, tasks, config = {}, wake, digestCa
     try {
       admitted = await tasks.admit(root, headerLine, event.sessionID);
     } catch (err) {
-      return refusal("admission error", err && err.message ? err.message : String(err));
+      // Lock contention is transient: retry once before surfacing the refusal.
+      if (err && err.code === "ELOCKED") {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        try {
+          admitted = await tasks.admit(root, headerLine, event.sessionID);
+        } catch (retryErr) {
+          return refusal("admission error", retryErr && retryErr.message ? retryErr.message : String(retryErr));
+        }
+      } else {
+        return refusal("admission error", err && err.message ? err.message : String(err));
+      }
     }
     if (!admitted || !admitted.ok) {
       const reason = (admitted && admitted.reason) || "not admitted";
@@ -186,9 +202,11 @@ export function createAdmission({ ctx, store, tasks, config = {}, wake, digestCa
   }
 
   async function afterTool(event) {
-    if (!event || event.tool !== "subagent") return undefined;
+    if (!event) return undefined;
     const input = event.input || {};
     const parsed = parse(typeof input.prompt === "string" ? input.prompt : "");
+    const dispatch = event.tool === "subagent" || event.isDispatch === true || (parsed && parsed.ok);
+    if (!dispatch) return undefined;
     const taskId = event.taskId || (parsed && parsed.ok ? parsed.taskId : null);
     if (!taskId) return undefined;
 

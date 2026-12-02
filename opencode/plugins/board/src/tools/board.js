@@ -3,10 +3,7 @@ import crypto from "node:crypto";
 import { headerFor } from "./context.js";
 import {
   ctxBoard,
-  enforceCaps,
   join,
-  MAX_BODY,
-  MAX_READ_BYTES,
   newId,
   normalizeBoard,
   readBind,
@@ -23,7 +20,7 @@ import {
 } from "./context.js";
 import { errJson, okJson } from "./render.js";
 
-export { normalizeBoard, join, enforceCaps, newId } from "./context.js";
+export { normalizeBoard, join, newId } from "./context.js";
 
 function mechanicsJoin(deps, root, who) {
   return withStoreLock(deps.store, root, async () => {
@@ -64,6 +61,22 @@ export function boardAttachTool(deps) {
   };
 }
 
+// Run one deferred wake and report what actually happened. index.js wake
+// returns undefined and swallows errors, so a clean return means "sent";
+// a target with no bound session is reported locally as "unbound" without
+// calling wake. If wake ever returns a {ok, reason} receipt, forward it.
+async function performWake(deps, job) {
+  if (job.unbound) return { ok: false, reason: "unbound" };
+  try {
+    const r = await deps.wake(job.target, job.text);
+    if (r && typeof r === "object" && typeof r.reason === "string")
+      return { ok: r.ok !== false, reason: String(r.reason) };
+    return { ok: true, reason: "sent" };
+  } catch (e) {
+    return { ok: false, reason: "error:" + ((e && e.message) || String(e)) };
+  }
+}
+
 export function boardPostTool(deps, rateLimited) {
   return {
     name: "board_post",
@@ -79,7 +92,7 @@ export function boardPostTool(deps, rateLimited) {
       properties: {
         to: { type: "string", description: "'main', 'ALL', a task id, or a participant sessionID in the same board" },
         type: { type: "string", enum: ["INFO", "ASK", "RESULT", "HOLD", "VETO"], description: "Message kind" },
-        body: { type: "string", description: "Trimmed 1-4096 chars; worker posts start with the task header" },
+        body: { type: "string", description: "Trimmed, non-empty; worker posts start with the task header" },
         reply_to: { type: "string", description: "Message id this replies to" },
         task_id: { type: "string", description: "Optional task id this message belongs to" },
       },
@@ -92,8 +105,8 @@ export function boardPostTool(deps, rateLimited) {
       const body = String((args && args.body) == null ? "" : args.body).trim();
       if (!requestedTo)
         return { content: errJson("`to` is required ('main', 'ALL', a task id, or a sessionID). Call board_read first.") };
-      if (!body || body.length > MAX_BODY)
-        return { content: errJson("`body` must be 1-4096 chars after trimming.") };
+      if (!body)
+        return { content: errJson("`body` is required.") };
 
       const { root, who, sessionID } = await ctxBoard(deps, context);
       if (rateLimited(sessionID))
@@ -130,10 +143,12 @@ export function boardPostTool(deps, rateLimited) {
       }
 
       // Resolve a task id target to its current session, following retries.
+      // A task with no bound session still receives the stored post; the wake
+      // is reported as "unbound" instead of returning an error that loses it.
       let to = requestedTo;
       let taskId = (args && args.task_id) || null;
+      let targetTask = null;
       if (requestedTo !== "main" && requestedTo !== "ALL") {
-        let targetTask = null;
         try {
           targetTask = deps.tasks.get(root, requestedTo);
         } catch {
@@ -141,15 +156,10 @@ export function boardPostTool(deps, rateLimited) {
         }
         if (targetTask) {
           taskId = taskId || targetTask.id;
-          if (!targetTask.session_id)
-            return {
-              content: errJson(
-                "Task '" + requestedTo + "' has no bound session yet. Wait for its ACK or address 'main'.",
-              ),
-            };
-          to = targetTask.session_id;
+          if (targetTask.session_id) to = targetTask.session_id;
         }
       }
+      const unboundTask = !!(targetTask && !targetTask.session_id);
       // Explicit task_id wins, then target-task resolution above. A worker
       // STATUS addressed to main/ALL still counts progress on the caller's
       // task, so default to it when neither supplied one.
@@ -158,6 +168,7 @@ export function boardPostTool(deps, rateLimited) {
       // Bookkeeping runs AFTER the board lock is released: addPost/transition
       // take the same store lock via tasks._mutate, so doing them inside the
       // callback would nest the lock, fail, and get swallowed.
+      let deferredWake = null;
       let posted = null;
       const result = await withStoreLock(deps.store, root, async () => {
         let board = normalizeBoard(deps.store.readBoard(root), root);
@@ -174,7 +185,7 @@ export function boardPostTool(deps, rateLimited) {
             return { content: errJson("Retry with different args detected for this call. Call board_read first.") };
         }
         if (to === who || to === sessionID) return { content: errJson("No self-posts.") };
-        if (to !== "main" && to !== "ALL" && !board.participants.includes(to))
+        if (to !== "main" && to !== "ALL" && !unboundTask && !board.participants.includes(to))
           return {
             content: errJson("Unknown recipient '" + to + "'. Call board_read first for participants[]."),
           };
@@ -195,26 +206,30 @@ export function boardPostTool(deps, rateLimited) {
         board.messages.push(msg);
         board.dedupe[exactKey] = msg.id;
         join(board, who);
-        enforceCaps(board);
         deps.store.writeBoard(root, board);
         // A real post must count as progress on its task: without this the
         // liveness UNREPORTED flag keeps firing for an active lane. A RESULT
         // also moves the task out of running immediately, not only on idle.
         // Deferred until the store lock is released (see below).
         posted = taskId ? { taskId, type, seq, at: msg.ts } : null;
+        // Defer the wake until the store lock is released: index.js wake may
+        // touch the store, and nesting the lock would silently swallow it.
         if (
           (type === "ASK" || type === "HOLD" || type === "VETO") &&
           requestedTo !== "main" &&
           requestedTo !== "ALL" &&
           typeof deps.wake === "function"
         ) {
-          try {
-            await deps.wake(to, "[board] direct " + type + " for your task");
-          } catch {
-            /* wake is best-effort; the post is already stored */
-          }
+          deferredWake = {
+            target: to,
+            text: "[board] direct " + type + " for your task",
+            unbound: unboundTask,
+          };
         }
-        return { content: okJson({ id: msg.id, from: msg.from, to: msg.to, type: msg.type, receipt: RECEIPT }) };
+        return {
+          ok: true,
+          receipt: { id: msg.id, from: msg.from, to: msg.to, type: msg.type, receipt: RECEIPT },
+        };
       });
       if (posted && deps.tasks && typeof deps.tasks.addPost === "function") {
         try {
@@ -228,6 +243,10 @@ export function boardPostTool(deps, rateLimited) {
         } catch {
           /* progress bookkeeping is best-effort */
         }
+      }
+      if (result && result.ok && result.receipt) {
+        if (deferredWake) result.receipt.wake = await performWake(deps, deferredWake);
+        return { content: okJson(result.receipt) };
       }
       return result;
     },
@@ -273,25 +292,13 @@ export function boardReadTool(deps) {
       } catch {
         taskSummary = [];
       }
-      let out = {
+      const out = {
         messages: slice,
         cursor,
         hasMore,
         participants: board.participants,
         tasks: taskSummary,
       };
-      while (Buffer.byteLength(JSON.stringify(out), "utf8") > MAX_READ_BYTES && out.messages.length > 1) {
-        out = { ...out, messages: out.messages.slice(1) };
-      }
-      if (
-        Buffer.byteLength(JSON.stringify(out), "utf8") > MAX_READ_BYTES &&
-        out.messages.length === 1
-      ) {
-        out = {
-          ...out,
-          messages: [{ ...out.messages[0], body: String(out.messages[0].body || "").slice(0, 1024) + "…[truncated]" }],
-        };
-      }
       return { content: okJson(out) };
     },
   };
