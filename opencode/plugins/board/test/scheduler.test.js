@@ -216,15 +216,19 @@ test("onSessionIdle still moves a RESULT post to review", async () => {
 });
 
 
-function nudgeFixture({ list = [], bind = {}, config = {}, start = 1_000_000 } = {}) {
+function nudgeFixture({ list = [], bind = {}, config = { pending_nudge_ms: 60_000 }, start = 1_000_000 } = {}) {
   let clock = start;
   const wakes = [];
   const order = [];
   const rows = [...list];
+  let listCalls = 0;
   const scheduler = createScheduler({
     tasks: {
       promoteReady: async () => order.push("promote"),
-      list: () => rows,
+      list: () => {
+        listCalls += 1;
+        return rows;
+      },
     },
     liveness: { tick: async () => order.push("liveness") },
     roots: () => ["root1"],
@@ -241,14 +245,52 @@ function nudgeFixture({ list = [], bind = {}, config = {}, start = 1_000_000 } =
     rows,
     wakes,
     order,
+    listCalls: () => listCalls,
     advance: (ms) => {
       clock += ms;
     },
   };
 }
 
+test("pending nudge is off by default: no wake and no task read", async () => {
+  const t = nudgeFixture({
+    list: [{ id: "a", status: "ready", dispatched_by: "ses_a" }],
+    config: {},
+  });
+
+  await t.scheduler.tick();
+  t.advance(10_000_000);
+  await t.scheduler.tick();
+
+  assert.deepEqual(t.wakes, []);
+  assert.equal(t.listCalls(), 0, "default config must not list tasks for the nudge");
+  assert.deepEqual(t.order, ["promote", "liveness", "promote", "liveness"]);
+});
+
+test("opt-in pending_nudge_ms 60000 wakes once per interval per target", async () => {
+  const t = nudgeFixture({
+    list: [
+      { id: "a", status: "ready", dispatched_by: "ses_a" },
+      { id: "b", status: "review", dispatched_by: "ses_b" },
+    ],
+    config: { pending_nudge_ms: 60_000 },
+  });
+
+  await t.scheduler.tick();
+  assert.deepEqual(t.wakes.map((w) => w.target), ["ses_a", "ses_b"]);
+
+  t.advance(59_999);
+  await t.scheduler.tick();
+  assert.equal(t.wakes.length, 2, "inside the interval: no repeat");
+
+  t.advance(1);
+  await t.scheduler.tick();
+  assert.deepEqual(t.wakes.map((w) => w.target), ["ses_a", "ses_b", "ses_a", "ses_b"]);
+});
+
 test("pending nudge runs after liveness and covers ready+review", async () => {
   const t = nudgeFixture({
+    config: { pending_nudge_ms: 120_000 },
     list: [
       { id: "a", status: "ready", dispatched_by: "ses_a" },
       { id: "b", status: "review", dispatched_by: "ses_b" },
