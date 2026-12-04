@@ -80,3 +80,14 @@ test("board_task_create warns while hooks.js is newer than the loaded module", a
   assert.equal(fresh.hooks_stale, undefined);
   assert.equal(fresh.warning, undefined);
 });
+
+test("create persists parent_task_id for any task", async (t) => {
+  const { store, tasks } = fixture(t);
+  const rootTask = await tasks.create(ROOT, { title: "root" });
+
+  const child = await tasks.create(ROOT, { title: "child", parent_task_id: rootTask.id });
+  assert.equal(child.parent_task_id, rootTask.id);
+
+  const state = store.readTasks(ROOT);
+  assert.equal(state.tasks[child.id].parent_task_id, rootTask.id);
+});

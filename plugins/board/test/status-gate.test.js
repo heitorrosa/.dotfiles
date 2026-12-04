@@ -129,3 +129,54 @@ test("block fires on the time threshold", async () => {
   await sleep(40);
   assert.equal(g.beforeTool({ sessionID: "ses_a", tool: "edit", input: {} }, t).block, true);
 });
+
+test("namespaced board_post resets the count", () => {
+  for (const name of ["board.board_post", "mcp__board__board_post"]) {
+    const g = gate();
+    const t = task();
+    call(g, t);
+    call(g, t);
+    assert.equal(g._state.get("ses_a").calls, 2);
+    g.afterTool({ sessionID: "ses_a", tool: name, status: "completed" }, t);
+    assert.equal(g._state.get("ses_a").calls, 0);
+    assert.equal(g._state.get("ses_a").blocked, false);
+  }
+});
+
+test("namespaced board_verdict resets the count and lifts the block", () => {
+  for (const name of ["board.board_verdict", "mcp__board__board_verdict"]) {
+    const g = gate();
+    const t = task();
+    call(g, t);
+    call(g, t);
+    assert.equal(g.beforeTool({ sessionID: "ses_a", tool: "edit", input: {} }, t).block, true);
+    g.afterTool({ sessionID: "ses_a", tool: name, status: "completed" }, t);
+    assert.equal(g._state.get("ses_a").calls, 0);
+    assert.equal(g.beforeTool({ sessionID: "ses_a", tool: "edit", input: {} }, t), undefined);
+  }
+});
+
+test("namespaced board tools do not count", () => {
+  const g = gate();
+  const t = task();
+  call(g, t, "mcp__board__board_post");
+  call(g, t, "board.board_read");
+  assert.equal(g._state.get("ses_a").calls, 0);
+});
+
+test("namespaced mutating tools are denied while blocked", () => {
+  for (const name of ["mcp__fs__write", "board.edit", "task.subagent", "shell"]) {
+    const g = gate();
+    const t = task();
+    call(g, t);
+    call(g, t);
+    assert.equal(g.beforeTool({ sessionID: "ses_a", tool: name, input: {} }, t).block, true, name);
+  }
+  for (const name of ["mcp__board__board_post", "board.read", "read_shell"]) {
+    const g = gate();
+    const t = task();
+    call(g, t);
+    call(g, t);
+    assert.equal(g.beforeTool({ sessionID: "ses_a", tool: name, input: {} }, t), undefined, name);
+  }
+});

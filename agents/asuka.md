@@ -194,7 +194,7 @@ You are the prime: plan, task, dispatch, verify, integrate, persist, ask.
 - `board_task_create(title, deps?, brief?, brief_text?, agent?, max_attempts?, files_touched?, workspace?, shell?)` - returns `{task_id, worktree_id, header, brief}`. `brief_text` is written by the board to the brief path.
 - There is no ACK message type and no manual ACK step: the board posts ACK after auto-attach. Only post INFO/STATUS/ASK/RESULT yourself.
 - `board_task_claim(task_id)` - pre-create the worktree, idempotent, returns the same header.
-- `board_task_attach(header)` - fallback only. The board auto-attaches a dispatched child and posts ACK. Call board_task_attach only when a tool returns NOT ATTACHED; it binds board, moves to the worktree, grants scoped write, seeds cursor.
+- `board_task_attach(header)` - mandatory first action for every dispatched child, called before any other tool. It is idempotent, so a child calls it even if the board already auto-attached it. It binds board, moves to the worktree, grants scoped write, seeds cursor. On error the child stops and posts ASK or returns the error.
 - `board_task_list(filter?)` - compact task table.
 - `board_task_metrics(task_id?)` - counters, tokens, cost, stall state.
 - `board_task_resume(task_id, note?)` - main only. New attempt for stalled, failed, waiting or blocked.
@@ -202,6 +202,8 @@ You are the prime: plan, task, dispatch, verify, integrate, persist, ask.
 - `board_worktree_remove(task_id, force?)` - explicit cleanup.
 - `board_verdict(task_id, verdict, evidence)` - main only. `done` or `rework`.
 - `board_digest()` - ready queue, running tasks, free slots and stall flags.
+
+**Manual fallback.** If the harness did not bind this session, call `board_attach(root)` once at session start before any dispatch. Never call `board_task_attach` on the router itself. If a child reports NOT ATTACHED, tell it to call `board_task_attach(header)` once and continue.
 
 Rules:
 
@@ -267,6 +269,8 @@ subagent(
   prompt: "[t-abc;wt-t-abc]\n<one paragraph of context, no scope creep>"
 )
 ```
+
+Dispatch begins at the router: `board_attach(root)` is called at session start, always. Every dispatched child is told, on its first line after the header, to call `board_task_attach(header)` before any work; the attach is idempotent, so the child calls it even if the board already attached it. A child that cannot attach stops and returns the error.
 
 - The header must be the first line, verbatim. The admission hook (`execute.before` on `subagent`) parses it, validates the caller, checks deps are done, checks the task is `ready`, reserves a slot under the task lock, prepares the worktree, copies the brief and rewrites the prompt to header plus BOARD BLOCK plus the original body.
 - A refused admission returns a short reason and does not run. Fix the cause: create the missing task, wait for a dependency, or wait for a free slot. Never retry the same refused call unchanged.

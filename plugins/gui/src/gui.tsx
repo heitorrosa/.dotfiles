@@ -634,7 +634,7 @@ export default Plugin.define({
       // setup ran outside a reactive root: poll for the app lifetime
     }
 
-    installChannels(
+    const stopChannelsInject = installChannels(
       (evt) => {
         try {
           void ctx.main(BoardSnapshot).channelsReport(evt).catch(() => {})
@@ -644,6 +644,11 @@ export default Plugin.define({
       },
       (id) => openChannel(id),
     )
+    try {
+      onCleanup(stopChannelsInject)
+    } catch {
+      // setup ran outside a reactive root: leave the block mounted
+    }
 
     // Full main-area channel view, mounted once at body level (idempotent).
     const disposeChannelsView = mountChannelsView()

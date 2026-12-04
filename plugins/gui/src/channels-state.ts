@@ -48,10 +48,15 @@ const marked = new Map<string, number>()
 const cursors = new Map<string, number>()
 
 let api: ChannelsApi | null = null
-let timer: ReturnType<typeof setInterval> | null = null
 
 const PROBE_MS = 300
 const FALLBACK_MS = 2000
+
+// The probe interval lives on the window so a hot-reloaded module instance can clear the
+// previous instance's interval instead of leaving it running alongside its own.
+type TimerWindow = Window & { __channelsTimer?: ReturnType<typeof setInterval> }
+const timerWindow = (): TimerWindow | null =>
+  typeof window === "undefined" ? null : (window as TimerWindow)
 
 const at = (ts: number): string =>
   new Date(ts || Date.now()).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
@@ -205,9 +210,10 @@ export const configureChannels = (bridge: ChannelsApi): (() => void) => {
   api = bridge
   void refreshChannels(true)
   const probe = bridge.changed?.bind(bridge)
-  if (!timer) {
-    if (probe) {
-      timer = setInterval(() => {
+  const host = timerWindow()
+  if (host?.__channelsTimer) clearInterval(host.__channelsTimer)
+  const timer = probe
+    ? setInterval(() => {
         void (async () => {
           try {
             const res = (await probe()) as { changed?: boolean } | null
@@ -217,13 +223,11 @@ export const configureChannels = (bridge: ChannelsApi): (() => void) => {
           }
         })()
       }, PROBE_MS)
-    } else {
-      timer = setInterval(() => void refreshChannels(), FALLBACK_MS)
-    }
-  }
+    : setInterval(() => void refreshChannels(), FALLBACK_MS)
+  if (host) host.__channelsTimer = timer
   return () => {
-    if (timer) clearInterval(timer)
-    timer = null
+    clearInterval(timer)
+    if (host && host.__channelsTimer === timer) host.__channelsTimer = undefined
     api = null
   }
 }

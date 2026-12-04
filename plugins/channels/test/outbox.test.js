@@ -325,7 +325,9 @@ function wakeRecorder() {
     calls.push({ targets: [...targets], text });
     return [...targets];
   };
-  return { calls, wake };
+  // Nudges now travel the same prompt path; split them from mention wakes by text.
+  const isNudge = (c) => c.text.startsWith("[channels] new message in ");
+  return { calls, wake, mentions: () => calls.filter((c) => !isNudge(c)), nudges: () => calls.filter(isNudge) };
 }
 
 test("a GUI @label in the text wakes that session once", async () => {
@@ -337,8 +339,8 @@ test("a GUI @label in the text wakes that session once", async () => {
   await outbox.tick();
   assert.equal(store.posts.length, 1, "the post still lands");
   assert.deepEqual(store.posts[0].mentions, ["ses_asuka"], "text mention is resolved into ids");
-  assert.deepEqual(rec.calls.map((c) => c.targets), [["ses_asuka"]], "exactly one session woken once");
-  assert.match(rec.calls[0].text, /\[channels\]/, "wake carries the unread line");
+  assert.deepEqual(rec.mentions().map((c) => c.targets), [["ses_asuka"]], "exactly one session woken once");
+  assert.match(rec.mentions()[0].text, /\[channels\]/, "wake carries the unread line");
   outbox.stop();
 });
 
@@ -351,7 +353,7 @@ test("a GUI explicit mention list wakes its session", async () => {
   await outbox.tick();
   assert.equal(store.posts.length, 1);
   assert.deepEqual(store.posts[0].mentions, ["ses_asuka"]);
-  assert.deepEqual(rec.calls.map((c) => c.targets), [["ses_asuka"]]);
+  assert.deepEqual(rec.mentions().map((c) => c.targets), [["ses_asuka"]]);
   outbox.stop();
 });
 
@@ -364,7 +366,7 @@ test("a GUI @all wakes every session seat except user", async () => {
   await outbox.tick();
   assert.equal(store.posts.length, 1);
   assert.deepEqual([...store.posts[0].mentions].sort(), ["ses_asuka", "ses_bob"]);
-  const woken = rec.calls.flatMap((c) => c.targets).sort();
+  const woken = rec.mentions().flatMap((c) => c.targets).sort();
   assert.deepEqual(woken, ["ses_asuka", "ses_bob"], "both sessions woken, user never is");
   assert.equal(fs.existsSync(path.join(dir, "m.json")), false);
   outbox.stop();
@@ -380,7 +382,7 @@ test("an unknown explicit mention is logged and the post still lands without a w
   await outbox.tick();
   assert.equal(store.posts.length, 1, "unknown mention must not block the post");
   assert.deepEqual(store.posts[0].mentions, [], "unresolved mention falls back to none");
-  assert.equal(rec.calls.length, 0, "nothing to wake");
+  assert.equal(rec.mentions().length, 0, "no mention wake (plain message still nudges idle seats)");
   assert.ok(logs.some((l) => /mention ignored/.test(l)), "the drop is logged");
   outbox.stop();
 });

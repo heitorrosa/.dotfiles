@@ -65,10 +65,10 @@ export function createWake({
   }
 
   // One JSON line per delivery attempt; never throws.
-  function writeLog(sessionID, ok, error) {
+  function writeLog(sessionID, ok, error, delivery = "steer") {
     try {
       mkdirSync(dirname(logPath), { recursive: true });
-      const rec = { t: now(), sessionID, ok, delivery: "steer" };
+      const rec = { t: now(), sessionID, ok, delivery };
       if (error !== undefined) rec.error = error;
       appendFileSync(logPath, JSON.stringify(rec) + "\n");
     } catch {
@@ -108,10 +108,30 @@ export function createWake({
     return "failed";
   }
 
+  // Returns a reason: delivered | failed | no_api.
+  // Pure synthetic delivery: injects a part without starting a turn. Used for
+  // the passive "new message" nudge, which must never force a reply.
+  async function deliverSynthetic(sessionID, text) {
+    const api = ctx && ctx.session;
+    if (!api) return "no_api";
+    // synthetic absent: fail, never fall back to a turn-starting prompt.
+    if (typeof api.synthetic !== "function") return "failed";
+    try {
+      await Promise.resolve(api.synthetic({ sessionID, text }));
+      writeLog(sessionID, true, undefined, "synthetic");
+      return "delivered";
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      log("wake synthetic failed", sessionID, msg);
+      writeLog(sessionID, false, msg, "synthetic");
+      return "failed";
+    }
+  }
+
   // targets: session ids (strings or objects); only "ses_" ids are deliverable
   // (the human "user" seat polls the files and is never woken).
   // Returns one {sessionID, ok, reason} per usable target.
-  async function wake(targets = [], text = "") {
+  async function run(targets, text, send) {
     const at = now();
     const results = [];
     const seen = new Set();
@@ -129,11 +149,26 @@ export function createWake({
       }
       last.set(id, at);
       persist();
-      const reason = await deliver(id, text);
+      const reason = await send(id, text);
       results.push({ sessionID: id, ok: reason === "delivered", reason });
     }
     return results;
   }
 
-  return { wake, last };
+  async function wake(targets = [], text = "") {
+    return run(targets, text, deliver);
+  }
+
+  // Shares the same per-target 60 s floor as wake(), so a message inside the
+  // floor is dropped rather than queued.
+  async function wakeSynthetic(targets = [], text = "") {
+    return run(targets, text, deliverSynthetic);
+  }
+
+  // Exposed on the wake function so callers that only receive `wake` (the tool
+  // registry and the outbox poller) can reach the synthetic path without a
+  // second constructor argument.
+  wake.synthetic = wakeSynthetic;
+
+  return { wake, wakeSynthetic, last };
 }

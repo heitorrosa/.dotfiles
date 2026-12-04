@@ -125,6 +125,25 @@ export function wakeTargets(resolved, parentAuthor, parentKind, author) {
   return [...set];
 }
 
+// Passive nudge targets: every other session seat in the channel. Members the
+// message already mentions (the existing prompt wake) and the poster are left
+// out so nobody is woken twice.
+export function nudgeTargets(channel, mentioned, author) {
+  const skip = new Set(Array.isArray(mentioned) ? mentioned : []);
+  const out = [];
+  for (const [id, m] of Object.entries((channel && channel.members) || {})) {
+    if (!m || m.kind !== "session") continue;
+    if (!String(id).startsWith("ses_")) continue;
+    if (id === author || skip.has(id)) continue;
+    out.push(id);
+  }
+  return out;
+}
+
+export function nudgeText(channelName, author) {
+  return `[channels] new message in #${channelName} from ${author}. Use channel_read.`;
+}
+
 // Shared with outbox.js so a GUI post can build the same wake line as a tool post.
 export async function unreadSummary(store, memberId) {
   return unreadFor(store, memberId);
@@ -167,6 +186,20 @@ export function registerTools(editor, deps = {}) {
       }
     }
     return wakes;
+  }
+
+  // Passive reminder: one prompt/steer call for all unmentioned session seats,
+  // so an idle agent actually starts a turn (with no reply required). The
+  // shared wake floor drops targets woken in the last 60 s.
+  async function nudgeAll(targets, channelName, author) {
+    if (!notify || !targets.length) return [];
+    try {
+      const result = await notify(targets, nudgeText(channelName, author));
+      return Array.isArray(result) ? result : [];
+    } catch (e) {
+      if (typeof log === "function") log(`channels: nudge failed ${String((e && e.message) || e)}`);
+      return [];
+    }
   }
 
   editor.add({
@@ -386,27 +419,40 @@ export function registerTools(editor, deps = {}) {
       }
 
       const replyTo = args.reply_to ? String(args.reply_to) : null;
+      let parent = null;
       let parentAuthor = null;
       let parentKind = null;
       if (replyTo) {
-        const all = await store.read(id, { since: 0, limit: Number.MAX_SAFE_INTEGER });
-        const parent = all.messages.find((m) => m.id === replyTo);
+        // Resolve against the channel file (tail-bounded), not a paginated read.
+        if (typeof store.findMessage === "function") {
+          parent = await store.findMessage(id, replyTo);
+        } else {
+          const all = await store.read(id, { since: 0, limit: Number.MAX_SAFE_INTEGER });
+          parent = all.messages.find((m) => m.id === replyTo) || null;
+        }
         if (!parent) return fail(`reply_to '${replyTo}' not found in this channel.`);
         parentAuthor = parent.from;
         const ps = channel.members[parentAuthor];
         parentKind = ps ? ps.kind : kindFor(parentAuthor);
       }
 
+      const author = seat.label || defaultLabel(me.memberId, me.agent);
       const msg = await store.post(id, {
         from: me.memberId,
-        author: seat.label || defaultLabel(me.memberId, me.agent),
+        author,
         text,
         mentions: resolved.explicit,
-        reply_to: replyTo,
+        reply_to: parent ? parent.id : replyTo,
+        reply_to_seq: parent ? parent.seq : null,
       });
       const targets = wakeTargets(resolved, parentAuthor, parentKind, me.memberId);
       const wakes = await wakeFor(targets);
-      return ok({ ok: true, id: msg.id, seq: msg.seq, woke: targets, wakes });
+      const nudged = await nudgeAll(
+        nudgeTargets(channel, resolved.explicit, me.memberId),
+        channel.name,
+        author,
+      );
+      return ok({ ok: true, id: msg.id, seq: msg.seq, woke: targets, wakes, nudged });
     }),
   });
 

@@ -30,6 +30,46 @@ export function normalizeReview(patch = {}, parentTask = null) {
   return { kind, review_of, parent_task_id, review_mode };
 }
 
+/** Statuses after which a pending review can no longer block anyone. */
+const TERMINAL_REVIEW = new Set(["done", "cancelled", "failed"]);
+
+function asList(value) {
+  if (value == null) return [];
+  if (value instanceof Map) return [...value.values()];
+  if (value instanceof Set || Array.isArray(value)) return [...value];
+  if (typeof value === "object") return Object.values(value);
+  return [value];
+}
+
+/**
+ * Split pending reviews into debt this session owns and debt on its children.
+ *
+ * `state` is the gate's pending record map (or any iterable of records); each
+ * record carries `{ id, review_of?, parent_task_id?, status? }`. A review whose
+ * review_of/parent_task_id names one of this session's `taskIds` is child debt;
+ * a review whose own id is one of this session's tasks is own debt. Terminal
+ * records are stale and never count.
+ */
+export function pendingReviewsFor(state, taskIds = []) {
+  const owned = new Set(asList(taskIds).map((id) => String(id)));
+  const own = [];
+  const child = [];
+  for (const raw of asList(state)) {
+    const rec = typeof raw === "string" ? { id: raw } : raw;
+    if (!rec || rec.id == null) continue;
+    if (rec.status && TERMINAL_REVIEW.has(String(rec.status))) continue;
+    const id = String(rec.id);
+    const parentId =
+      rec.parent_task_id != null ? String(rec.parent_task_id) : rec.review_of != null ? String(rec.review_of) : null;
+    if (parentId != null && parentId !== id && owned.has(parentId) && !owned.has(id)) {
+      child.push(id);
+    } else if (owned.has(id) || (parentId != null && owned.has(parentId))) {
+      own.push(id);
+    }
+  }
+  return { own, child };
+}
+
 /** The board line a wake carries for this task. */
 export function reviewWakeText(task) {
   const t = task && typeof task === "object" ? task : {};

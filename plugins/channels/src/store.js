@@ -391,7 +391,7 @@ export function createStore({ dir, now = Date.now, log = () => {} } = {}) {
 
   async function post(
     id,
-    { from, author, text, mentions = [], reply_to = null, client_key = null } = {},
+    { from, author, text, mentions = [], reply_to = null, reply_to_seq = null, client_key = null } = {},
   ) {
     await ready;
     return withChannel(id, async () => {
@@ -410,6 +410,7 @@ export function createStore({ dir, now = Date.now, log = () => {} } = {}) {
         ts: now(),
         mentions: Array.isArray(mentions) ? mentions.slice() : [],
         reply_to: reply_to || null,
+        reply_to_seq: reply_to && reply_to_seq != null ? Number(reply_to_seq) || null : null,
         client_key: client_key == null || client_key === "" ? null : String(client_key),
       };
       // state/<id>.json is authoritative for seq, so a post only appends and
@@ -440,6 +441,42 @@ export function createStore({ dir, now = Date.now, log = () => {} } = {}) {
       hasMore: after.length > page.length,
       nextSeq: page.length ? page[page.length - 1].seq : from,
     };
+  }
+
+  // Scan the channel jsonl from the tail for a message id, bounded to the most
+  // recent 500 lines. Used to resolve reply_to against the file itself, not a
+  // cached or paginated view.
+  const REPLY_SCAN_LINES = 500;
+  function readTailMessages(id, maxLines) {
+    let raw;
+    try {
+      raw = fs.readFileSync(messagesPath(id), "utf8");
+    } catch {
+      return [];
+    }
+    const lines = raw.split("\n");
+    const out = [];
+    for (let i = lines.length - 1; i >= 0 && out.length < maxLines; i--) {
+      const text = lines[i].trim();
+      if (!text) continue;
+      try {
+        out.push(JSON.parse(text));
+      } catch {
+        /* skip a torn trailing line */
+      }
+    }
+    return out;
+  }
+
+  async function findMessage(id, messageId) {
+    await ready;
+    if (!getChannel(id)) fail("no_channel", `no channel ${id}`);
+    if (messageId == null) return null;
+    const want = String(messageId);
+    for (const m of readTailMessages(id, REPLY_SCAN_LINES)) {
+      if (m && m.id != null && String(m.id) === want) return clone(m);
+    }
+    return null;
   }
 
   // One message by id, for reply_to rendering, without a full jsonl parse on
@@ -525,6 +562,7 @@ export function createStore({ dir, now = Date.now, log = () => {} } = {}) {
     archive,
     post,
     read,
+    findMessage,
     getMessage,
     getByClientKey,
     markRead,

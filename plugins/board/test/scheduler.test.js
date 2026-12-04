@@ -216,213 +216,89 @@ test("onSessionIdle still moves a RESULT post to review", async () => {
 });
 
 
-function nudgeFixture({ list = [], bind = {}, config = { pending_nudge_ms: 60_000 }, start = 1_000_000 } = {}) {
+function nudgeFixture({ list = [], config = { pending_nudge_ms: 60_000 }, start = 1_000_000 } = {}) {
   let clock = start;
   const wakes = [];
-  const order = [];
-  const rows = [...list];
   let listCalls = 0;
   const scheduler = createScheduler({
     tasks: {
-      promoteReady: async () => order.push("promote"),
-      list: () => {
+      promoteReady: async () => {},
+      list: async () => {
         listCalls += 1;
-        return rows;
+        return list;
       },
     },
-    liveness: { tick: async () => order.push("liveness") },
+    liveness: { tick: async () => {} },
     roots: () => ["root1"],
-    store: { readBind: () => bind },
-    wake: async (target, text) => {
-      order.push("wake:" + target);
-      wakes.push({ target, text });
-    },
+    wake: async (target, text) => wakes.push({ target, text }),
     config,
     now: () => clock,
   });
   return {
     scheduler,
-    rows,
     wakes,
-    order,
-    listCalls: () => listCalls,
     advance: (ms) => {
       clock += ms;
     },
+    listCalls: () => listCalls,
   };
 }
 
-test("pending nudge is off by default: no wake and no task read", async () => {
+test("pendingNudge never wakes, even long after the interval", async () => {
   const t = nudgeFixture({
-    list: [{ id: "a", status: "ready", dispatched_by: "ses_a" }],
-    config: {},
+    list: [
+      { id: "a", status: "ready", dispatched_by: "ses_a", updated_at: 1_000_000 - 600_000 },
+      { id: "b", status: "review", dispatched_by: "ses_b", last_post_at: 1_000_000 - 600_000 },
+    ],
+    config: { pending_nudge_ms: 60_000 },
   });
 
   await t.scheduler.tick();
   t.advance(10_000_000);
   await t.scheduler.tick();
 
-  assert.deepEqual(t.wakes, []);
-  assert.equal(t.listCalls(), 0, "default config must not list tasks for the nudge");
-  assert.deepEqual(t.order, ["promote", "liveness", "promote", "liveness"]);
+  assert.deepEqual(t.wakes, [], "the scheduler must never call wake for pending tasks");
+  assert.equal(t.listCalls(), 0, "the tick no longer lists tasks");
 });
 
-test("opt-in pending_nudge_ms 60000 wakes once per interval per target", async () => {
+test("pendingSummary counts ready+review older than the interval", async () => {
   const t = nudgeFixture({
     list: [
-      { id: "a", status: "ready", dispatched_by: "ses_a" },
-      { id: "b", status: "review", dispatched_by: "ses_b" },
+      { id: "a", status: "ready", updated_at: 1_000_000 - 60_000 },
+      { id: "b", status: "review", last_post_at: 1_000_000 - 120_000 },
+      { id: "fresh", status: "ready", updated_at: 1_000_000 - 59_999 },
+      { id: "done", status: "done", updated_at: 1_000_000 - 600_000 },
     ],
     config: { pending_nudge_ms: 60_000 },
   });
 
-  await t.scheduler.tick();
-  assert.deepEqual(t.wakes.map((w) => w.target), ["ses_a", "ses_b"]);
-
-  t.advance(59_999);
-  await t.scheduler.tick();
-  assert.equal(t.wakes.length, 2, "inside the interval: no repeat");
-
-  t.advance(1);
-  await t.scheduler.tick();
-  assert.deepEqual(t.wakes.map((w) => w.target), ["ses_a", "ses_b", "ses_a", "ses_b"]);
+  const result = await t.scheduler.pendingSummary("root1");
+  assert.equal(result.count, 2);
+  assert.equal(result.text, "[board] 2 pending task(s); post a verdict or resume them.");
 });
 
-test("pending nudge runs after liveness and covers ready+review", async () => {
+test("pendingSummary accepts { root } and is empty at count 0", async () => {
   const t = nudgeFixture({
-    config: { pending_nudge_ms: 120_000 },
-    list: [
-      { id: "a", status: "ready", dispatched_by: "ses_a" },
-      { id: "b", status: "review", dispatched_by: "ses_b" },
-      { id: "c", status: "done", dispatched_by: "ses_c" },
-    ],
+    list: [{ id: "a", status: "ready", updated_at: 999_999 }],
+    config: { pending_nudge_ms: 60_000 },
   });
 
-  assert.equal(await t.scheduler.tick(), true);
-  assert.deepEqual(t.order, ["promote", "liveness", "wake:ses_a", "wake:ses_b"]);
-  assert.equal(t.wakes[0].text, "[board] PENDING: 1 ready, 1 review. Claim or post a verdict.");
-
-  t.advance(60_000);
-  await t.scheduler.tick();
-  assert.equal(t.wakes.length, 2, "inside pending_nudge_ms: no repeat");
-
-  t.advance(60_000);
-  await t.scheduler.tick();
-  assert.equal(t.wakes.length, 4, "interval elapsed: nudged again");
+  const result = await t.scheduler.pendingSummary({ root: "root1" });
+  assert.deepEqual(result, { count: 0, text: "" });
 });
 
-test("pending nudge de-duplicates targets", async () => {
+test("pendingSummary is off when pending_nudge_ms is 0 and does not list", async () => {
   const t = nudgeFixture({
-    list: [
-      { id: "a", status: "ready", dispatched_by: "ses_same" },
-      { id: "b", status: "review", dispatched_by: "ses_same" },
-    ],
+    list: [{ id: "a", status: "ready", updated_at: 0 }],
+    config: {},
   });
 
-  await t.scheduler.tick();
-  assert.deepEqual(t.wakes.map((w) => w.target), ["ses_same"]);
-  assert.equal(t.wakes[0].text, "[board] PENDING: 1 ready, 1 review. Claim or post a verdict.");
+  const result = await t.scheduler.pendingSummary("root1");
+  assert.deepEqual(result, { count: 0, text: "" });
+  assert.equal(t.listCalls(), 0, "disabled config must not read tasks");
 });
 
-test("pending nudge clears state when nothing is pending", async () => {
-  const t = nudgeFixture({
-    list: [{ id: "a", status: "ready", dispatched_by: "ses_a" }],
-  });
-
-  await t.scheduler.tick();
-  assert.equal(t.wakes.length, 1);
-
-  t.rows.length = 0;
-  await t.scheduler.tick();
-  assert.equal(t.wakes.length, 1);
-
-  t.rows.push({ id: "b", status: "review", dispatched_by: "ses_a" });
-  await t.scheduler.tick();
-  assert.equal(t.wakes.length, 2, "cleared state nudges immediately");
-});
-
-test("pending nudge with no owner wakes nobody", async () => {
-  const t = nudgeFixture({
-    list: [{ id: "a", status: "ready" }],
-    bind: { ses_bound: "root1", ses_wrapped: { root: "root1" }, ses_other: "root2" },
-  });
-
-  await t.scheduler.tick();
-  assert.deepEqual(t.wakes, []);
-});
-
-test("pending nudge never wakes the root string", async () => {
-  const t = nudgeFixture({
-    list: [{ id: "a", status: "review", created_by: "swarm-build" }],
-  });
-
-  await t.scheduler.tick();
-  assert.deepEqual(t.wakes, []);
-});
-
-test("a dispatched_by task suppresses the bind fallback", async () => {
-  const t = nudgeFixture({
-    list: [{ id: "a", status: "ready", dispatched_by: "ses_owner" }],
-    bind: { ses_bound: "root1" },
-  });
-
-  await t.scheduler.tick();
-  assert.deepEqual(t.wakes.map((w) => w.target), ["ses_owner"]);
-});
-
-test("a ready task with created_by wakes only that session", async () => {
-  const t = nudgeFixture({
-    list: [{ id: "a", status: "ready", created_by: "ses_creator" }],
-  });
-
-  await t.scheduler.tick();
-  assert.deepEqual(t.wakes.map((w) => w.target), ["ses_creator"]);
-});
-
-test("a review task with dispatched_by wakes only that session", async () => {
-  const t = nudgeFixture({
-    list: [{ id: "a", status: "review", created_by: "ses_creator", dispatched_by: "ses_dispatcher" }],
-  });
-
-  await t.scheduler.tick();
-  assert.deepEqual(t.wakes.map((w) => w.target), ["ses_dispatcher"]);
-});
-
-test("three tasks with three owners produce three wakes, not a bind-wide wake", async () => {
-  const bind = {};
-  for (let i = 0; i < 20; i += 1) bind[`ses_hist${i}`] = "root1";
-  const t = nudgeFixture({
-    list: [
-      { id: "a", status: "ready", created_by: "ses_a" },
-      { id: "b", status: "ready", dispatched_by: "ses_b" },
-      { id: "c", status: "review", created_by: "ses_c" },
-    ],
-    bind,
-  });
-
-  await t.scheduler.tick();
-  assert.deepEqual(t.wakes.map((w) => w.target).sort(), ["ses_a", "ses_b", "ses_c"]);
-  assert.equal(t.wakes.length, 3);
-});
-
-test("pending nudge escalates past pending_nudge_max and keeps going", async () => {
-  const t = nudgeFixture({
-    list: [{ id: "a", status: "ready", dispatched_by: "ses_a" }],
-    config: { pending_nudge_ms: 1000, pending_nudge_max: 2 },
-  });
-
-  await t.scheduler.tick();
-  assert.doesNotMatch(t.wakes[0].text, /Escalated/);
-
-  t.advance(1000);
-  await t.scheduler.tick();
-  assert.doesNotMatch(t.wakes[1].text, /Escalated/);
-
-  t.advance(1000);
-  await t.scheduler.tick();
-  assert.match(t.wakes[2].text, /Escalated 3\.$/);
-
-  t.advance(1000);
-  await t.scheduler.tick();
-  assert.match(t.wakes[3].text, /Escalated 4\.$/);
+test("pendingSummary is empty without a root or tasks", async () => {
+  const scheduler = createScheduler({ tasks: {}, config: { pending_nudge_ms: 60_000 } });
+  assert.deepEqual(await scheduler.pendingSummary(null), { count: 0, text: "" });
 });
