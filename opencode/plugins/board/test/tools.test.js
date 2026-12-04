@@ -21,6 +21,8 @@ test("worktreePermissions has no blanket edit/write/patch deny", () => {
   assert.ok(read.some((r) => r.action === "edit" && r.resource === "*" && r.effect === "deny"));
   const direct = worktreePermissions("/repo", "direct", ["src/a.js"]);
   assert.ok(direct.some((r) => r.action === "edit" && r.resource === "/repo/src/a.js" && r.effect === "allow"));
+  const subDefault = worktreePermissions("/repo", "git", []).find((r) => r.action === "subagent");
+  assert.equal(subDefault, undefined, "no board-level subagent rule; agent permissions decide");
 });
 
 test("board_task_create persists brief_text and rejects absolute/traversal briefs", async () => {
@@ -230,7 +232,7 @@ test("autoAttachSession refuses the board root session without side effects", as
   assert.equal(res.ok, false);
   assert.equal(
     res.error,
-    "refusing to attach the board root session: attaching would apply worktree permissions (including subagent deny) to the router. Dispatch a worker session instead.",
+    "refusing to attach the board root session: attaching would apply worktree permissions to the router. Dispatch a worker session instead.",
   );
   assert.equal(h.calls.update, 0);
   assert.equal(h.calls.move, 0);

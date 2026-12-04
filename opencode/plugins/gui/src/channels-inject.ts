@@ -118,12 +118,13 @@ export function installChannels(
 ): () => void {
   if (typeof window === "undefined" || typeof document === "undefined") return () => {}
 
-  // One instance per window: claim the symbol synchronously, before any DOM work, so a
-  // hot-reloaded module instance reuses the live disposer instead of stacking another
-  // block/observer on the same sidebar.
+  // One instance per window: claim the symbol synchronously, before any DOM work. A
+  // previous instance (hot reload re-evaluated the module) built rows that close over
+  // its own signals, so dispose it and build a fresh block for this instance instead
+  // of returning a disposer whose rows drive a store this instance no longer owns.
   const host = window as unknown as Record<symbol, (() => void) | undefined>
   const existing = host[WINDOW_KEY]
-  if (existing) return existing
+  if (existing) existing()
 
   const safeReport = (evt: Event) => {
     try {

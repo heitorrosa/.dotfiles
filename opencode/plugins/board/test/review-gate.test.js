@@ -54,7 +54,54 @@ test("resolution tools allowed while pending, even with empty input", () => {
   }
   assert.equal(g.beforeTool({ sessionID: SID, tool: "subagent", input: {} }).block, true);
   assert.equal(g.beforeTool({ sessionID: SID, tool: "edit", input: {} }).block, true);
-  assert.equal(g.beforeTool({ sessionID: SID, tool: "board_reset", input: {} }).block, true);
+  assert.equal(g.beforeTool({ sessionID: SID, tool: "shell", input: {} }).block, true);
+  // Every board_* tool passes while debt is pending.
+  assert.equal(g.beforeTool({ sessionID: SID, tool: "board_reset", input: {} }), undefined);
+  assert.equal(g.beforeTool({ sessionID: SID, tool: "board.board_post", input: {} }), undefined);
+});
+
+test("channel tools pass while review debt is pending, bare and namespaced", () => {
+  const g = gate();
+  g.note(SID, "[board] REVIEW READY t-abc");
+  for (const tool of [
+    "channel_post",
+    "channel_read",
+    "channels.channel_post",
+    "mcp__channels__channel_post",
+  ]) {
+    assert.equal(g.beforeTool({ sessionID: SID, tool, input: {} }), undefined, tool);
+  }
+  assert.equal(g.beforeTool({ sessionID: SID, tool: "shell", input: {} }).block, true);
+});
+
+test("own review blocks subagent and shell", () => {
+  const g = gate();
+  g.note(SID, "[board] REVIEW READY t-own");
+  const own = { id: "t-own", status: "review" };
+  assert.equal(g.beforeTool({ sessionID: SID, tool: "subagent", input: {} }, own).block, true);
+  assert.equal(g.beforeTool({ sessionID: SID, tool: "shell", input: {} }, own).block, true);
+  assert.equal(g.beforeTool({ sessionID: SID, tool: "edit", input: {} }, own).block, true);
+});
+
+test("child review allows subagent, board_* and channel_*, still blocks shell/edit", () => {
+  const g = gate();
+  g.note(SID, "[board] REVIEWER DONE t-child for t-parent. Post a verdict.");
+  const own = { id: "t-parent", status: "review" };
+  assert.equal(g.beforeTool({ sessionID: SID, tool: "subagent", input: {} }, own), undefined);
+  assert.equal(g.beforeTool({ sessionID: SID, tool: "board_verdict", input: {} }, own), undefined);
+  assert.equal(g.beforeTool({ sessionID: SID, tool: "board_task_create", input: {} }, own), undefined);
+  assert.equal(g.beforeTool({ sessionID: SID, tool: "channel_post", input: {} }, own), undefined);
+  assert.equal(g.beforeTool({ sessionID: SID, tool: "shell", input: {} }, own).block, true);
+  assert.equal(g.beforeTool({ sessionID: SID, tool: "edit", input: {} }, own).block, true);
+});
+
+test("own and child debt together still blocks subagent", () => {
+  const g = gate();
+  g.note(SID, "[board] REVIEW READY t-own");
+  g.note(SID, "[board] REVIEWER DONE t-child for t-own. Post a verdict.");
+  const own = { id: "t-own", status: "review" };
+  assert.equal(g.beforeTool({ sessionID: SID, tool: "subagent", input: {} }, own).block, true);
+  assert.equal(g.beforeTool({ sessionID: SID, tool: "channel_post", input: {} }, own), undefined);
 });
 
 test("no pending = no block", () => {
@@ -160,4 +207,78 @@ test("wrapped argument shapes are read for verdict, create, post", () => {
   const direct = gate();
   direct.note(SID, "[board] REVIEW READY t-direct");
   assert.equal(direct.beforeTool({ sessionID: SID, tool: "board_verdict", input: { task_id: "t-direct" } }), undefined);
+});
+
+test("namespaced verdict clears review debt on success", () => {
+  for (const tool of ["mcp__board__board_verdict", "board.board_verdict"]) {
+    const g = gate();
+    g.note(SID, "[board] REVIEW READY t-ns");
+    g.afterTool({
+      sessionID: SID,
+      tool,
+      status: "completed",
+      input: { task_id: "t-ns" },
+      result: { content: JSON.stringify({ ok: true, task_id: "t-ns" }) },
+    });
+    assert.deepEqual(g.pending(SID), [], tool);
+  }
+});
+
+test("failed verdict keeps review debt", () => {
+  const failures = [
+    { status: "failed", result: { content: "boom" } },
+    { status: "error", result: { content: "boom" } },
+    { status: "completed", error: new Error("boom") },
+    { status: "completed", result: { content: JSON.stringify({ error: "Conflict", message: "no" }) } },
+    { status: "completed", result: { content: JSON.stringify({ ok: false, reason: "unbound" }) } },
+    { status: "completed", result: [{ type: "text", text: "refusal: not authorized" }] },
+  ];
+  for (const failure of failures) {
+    const g = gate();
+    g.note(SID, "[board] REVIEW READY t-fail");
+    g.afterTool({ sessionID: SID, tool: "board_verdict", input: { task_id: "t-fail" }, ...failure });
+    assert.deepEqual(g.pending(SID), ["t-fail"], JSON.stringify(failure));
+  }
+});
+
+test("board_post alone never clears review debt", () => {
+  const g = gate();
+  g.note(SID, "[board] REVIEW READY t-post");
+  for (const tool of ["board_post", "mcp__board__board_post"]) {
+    g.afterTool({
+      sessionID: SID,
+      tool,
+      status: "completed",
+      input: { task_id: "t-post", type: "STATUS" },
+      result: { content: JSON.stringify({ id: "msg-1" }) },
+    });
+  }
+  assert.deepEqual(g.pending(SID), ["t-post"]);
+});
+
+test("reviewer board_task_create with parent_task_id clears the reviewed task", () => {
+  for (const tool of ["board_task_create", "mcp__board__board_task_create"]) {
+    const g = gate();
+    g.note(SID, "[board] REVIEW READY t-parent");
+    g.afterTool({
+      sessionID: SID,
+      tool,
+      status: "completed",
+      input: { parent_task_id: "t-parent", title: "review t-parent" },
+      result: { content: JSON.stringify({ ok: true, task_id: "t-review" }) },
+    });
+    assert.deepEqual(g.pending(SID), [], tool);
+  }
+
+  // A successful create for a different parent leaves the debt in place.
+  const other = gate();
+  other.note(SID, "[board] REVIEW READY t-parent");
+  other.afterTool({
+    sessionID: SID,
+    tool: "board_task_create",
+    status: "completed",
+    input: { parent_task_id: "t-other" },
+    result: { content: JSON.stringify({ ok: true, task_id: "t-review" }) },
+  });
+  assert.deepEqual(other.pending(SID), ["t-parent"]);
 });

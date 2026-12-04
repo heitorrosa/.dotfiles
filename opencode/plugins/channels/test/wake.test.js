@@ -247,3 +247,51 @@ test("nested prompt is the second try when the flat shape fails", async () => {
   const rows = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
   assert.equal(rows.filter((r) => r.ok).length, 1);
 });
+
+test("wakeSynthetic makes exactly one synthetic call and never prompts", async () => {
+  const logPath = tmpLog();
+  const promptCalls = [];
+  const synCalls = [];
+  const ctx = {
+    session: {
+      async prompt(arg) {
+        promptCalls.push(arg);
+      },
+      async synthetic(arg) {
+        synCalls.push(arg);
+      },
+    },
+  };
+  const wake = createWake({ ctx, logPath });
+  const res = await wake.wakeSynthetic(["ses_syn"], "[channels] nudge");
+
+  assert.deepEqual(res, delivered("ses_syn"));
+  assert.equal(promptCalls.length, 0);
+  assert.deepEqual(synCalls, [{ sessionID: "ses_syn", text: "[channels] nudge" }]);
+
+  const rows = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].delivery, "synthetic");
+  assert.equal(rows[0].ok, true);
+});
+
+test("wakeSynthetic shares the floor and reports floored", async () => {
+  const synCalls = [];
+  const ctx = { session: { async synthetic(arg) { synCalls.push(arg); } } };
+  let clock = 1_000_000;
+  const wake = createWake({ ctx, floorMs: 60000, now: () => clock, logPath: tmpLog() });
+
+  assert.deepEqual(await wake.wakeSynthetic(["ses_f"], "one"), delivered("ses_f"));
+  clock += 30_000;
+  assert.deepEqual(await wake.wakeSynthetic(["ses_f"], "two"), floored("ses_f"));
+  assert.equal(synCalls.length, 1);
+});
+
+test("wakeSynthetic is failed (not prompt fallback) when synthetic is unavailable", async () => {
+  const ctx = fakeCtx(); // has prompt, no synthetic
+  const wake = createWake({ ctx, floorMs: 0, now: () => 0, logPath: tmpLog() });
+  const res = await wake.wakeSynthetic(["ses_x"], "hi");
+
+  assert.deepEqual(res, [{ sessionID: "ses_x", ok: false, reason: "failed" }]);
+  assert.equal(ctx.calls.length, 0);
+});

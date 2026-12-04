@@ -1,12 +1,22 @@
-// Deterministic STATUS cadence gate. The counter resets only on a real board
-// post (a change in task.last_post_at from any session on the task), never
-// because a nudge footer was appended. No @opencode/plugin import. No ctx.
+// Deterministic STATUS cadence gate. The counter resets on a real board post
+// (a change in task.last_post_at from any session on the task) or a successful
+// board_post/board_verdict call, never because a nudge footer was appended.
+// No @opencode/plugin import. No ctx.
 
 export const STATUS_NUDGE_TEXT = "\n\nSTATUS due: post STATUS now (done, next, blocker).";
+
+// Namespaced tool names (mcp__board__board_post, board.board_post) must
+// resolve to the same last segment as the bare tool.
+function lastSegment(tool) {
+  return String(tool || "").split(/\.|__/).pop();
+}
 
 // Tools refused while blocked. Anything else (including board_post and every
 // read-only tool) stays allowed; the set is an allow-by-default deny list.
 const MUTATING = new Set(["edit", "write", "patch", "shell", "subagent", "task"]);
+
+// A successful post or verdict ends the cadence window outright.
+const RESET_TOOLS = new Set(["board_post", "board_verdict"]);
 
 // Read-only discovery is allowed and does not advance the call count.
 const NO_COUNT = new Set(["read", "grep", "glob", "list", "read_shell"]);
@@ -81,7 +91,7 @@ export function createStatusGate({ config = {}, log } = {}) {
     const sessionID = String(event.sessionID || "");
     if (!sessionID) return undefined;
     if (NOT_BLOCKING.has(String(task.status || ""))) return undefined;
-    const tool = String(event.tool || "");
+    const tool = lastSegment(event.tool);
     if (!MUTATING.has(tool)) return undefined;
 
     const now = Date.now();
@@ -103,7 +113,14 @@ export function createStatusGate({ config = {}, log } = {}) {
 
     const now = Date.now();
     const e = entryFor(sessionID, task, now);
-    const tool = event.tool;
+    const tool = lastSegment(event.tool);
+    if (RESET_TOOLS.has(tool)) {
+      e.calls = 0;
+      e.lastPostAt = now;
+      e.lastNudgeAt = 0;
+      e.nudgeCalls = 0;
+      e.blocked = false;
+    }
     const counted = !tool.startsWith("board_") && tool !== "subagent" && !NO_COUNT.has(tool);
     if (counted) e.calls += 1;
 

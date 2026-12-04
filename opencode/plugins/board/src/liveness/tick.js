@@ -3,6 +3,24 @@
 import { resolveTask } from "./events.js";
 import { flagsFor } from "./flags.js";
 import { maybeNudge, persist, postWarn, wakeReview } from "./escalation.js";
+import { childrenOf, LIVE_CHILD_STATUSES } from "../tasks/rules.js";
+
+// Children still in flight keep a parent out of review. Returns [] when the
+// task store is unavailable so the caller keeps its previous behaviour.
+function liveChildren(ctx, root, taskId) {
+  if (!root || !taskId || !ctx.store || typeof ctx.store.readTasks !== "function") return [];
+  try {
+    return childrenOf(ctx.store.readTasks(root), taskId).filter((child) =>
+      LIVE_CHILD_STATUSES.has(child.status),
+    );
+  } catch {
+    return [];
+  }
+}
+
+function blockedTarget(children) {
+  return children.some((child) => child.status === "running") ? "running" : "idle";
+}
 
 export async function tick(ctx) {
   const { cfg, sessions, state, tasks, now } = ctx;
@@ -83,10 +101,17 @@ export async function onSessionIdle(ctx, sessionId) {
       const patch = { idle_at: record.idle_at };
       const lastPostAt = Number(task && task.last_post_at) || record.lastPostAt || 0;
       if (lastPostAt) patch.last_post_at = lastPostAt;
+      const children = liveChildren(ctx, root, record.taskId);
       try {
-        await tasks.transition(root, record.taskId, "review", patch);
-        record.taskStatus = "review";
-        await wakeReview(ctx, root, record.taskId);
+        if (children.length) {
+          const target = blockedTarget(children);
+          await tasks.transition(root, record.taskId, target, patch);
+          record.taskStatus = target;
+        } else {
+          await tasks.transition(root, record.taskId, "review", patch);
+          record.taskStatus = "review";
+          await wakeReview(ctx, root, record.taskId);
+        }
       } catch {
         /* derived state only */
       }
@@ -117,19 +142,33 @@ export async function onSessionIdle(ctx, sessionId) {
   if (record.taskId && tasks && typeof tasks.transition === "function") {
     try {
       if (result && active) {
-        await tasks.transition(root, record.taskId, "review", {
+        const patch = {
           last_post_at: Number(result.ts || 0) || record.lastPostAt,
           last_post_seq: result.seq,
-        });
-        record.taskStatus = "review";
-        await wakeReview(ctx, root, record.taskId);
+        };
+        const children = liveChildren(ctx, root, record.taskId);
+        if (children.length) {
+          const target = blockedTarget(children);
+          await tasks.transition(root, record.taskId, target, patch);
+          record.taskStatus = target;
+        } else {
+          await tasks.transition(root, record.taskId, "review", patch);
+          record.taskStatus = "review";
+          await wakeReview(ctx, root, record.taskId);
+        }
       } else if (isAsk) {
         await tasks.transition(root, record.taskId, "waiting", { last_post_at: record.lastPostAt, last_post_seq: last.seq });
         record.taskStatus = "waiting";
       } else if (status === "dispatching" || status === "running") {
         // A running lane that went idle is done for this turn: report it for
         // verdict when attached even without a RESULT; dispatching keeps idle.
-        const target = status === "running" && attached ? "review" : "idle";
+        // Live children hold the parent back from review.
+        const children = liveChildren(ctx, root, record.taskId);
+        const target = children.length
+          ? blockedTarget(children)
+          : status === "running" && attached
+            ? "review"
+            : "idle";
         const patch = { last_post_seq: last.seq, idle_at: now() };
         if (record.lastPostAt) patch.last_post_at = record.lastPostAt;
         await tasks.transition(root, record.taskId, target, patch);

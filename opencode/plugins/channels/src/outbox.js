@@ -9,7 +9,13 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { resolveMentions, wakeTargets, unreadSummary } from "./tools.js";
+import {
+  resolveMentions,
+  wakeTargets,
+  unreadSummary,
+  nudgeTargets,
+  nudgeText,
+} from "./tools.js";
 import { formatWake } from "./wake.js";
 
 // @label and @all tokens written in message text, not via the GUI mention list.
@@ -226,6 +232,17 @@ export function startOutbox({
             } catch (e) {
               fail(`outbox: wake failed ${String((e && e.message) || e)} key=${key}`);
             }
+          }
+        }
+        // Passive reminder to every other session seat, except members the
+        // message already mentions. Prompt/steer so an idle agent starts a
+        // turn (no reply required); shares the wake floor.
+        const nudged = nudgeTargets(channel, resolved.explicit, "user");
+        if (nudged.length && typeof wake === "function") {
+          try {
+            await wake(nudged, nudgeText(channel.name, author));
+          } catch (e) {
+            fail(`outbox: nudge failed ${String((e && e.message) || e)} key=${key}`);
           }
         }
       }

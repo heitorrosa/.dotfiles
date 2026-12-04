@@ -71,7 +71,6 @@ export function worktreePermissions(directory, mode = "git", files = [], opts = 
     { action: "grep", resource: "*", effect: "allow" },
     { action: "webfetch", resource: "*", effect: "deny" },
     { action: "websearch", resource: "*", effect: "deny" },
-    { action: "subagent", resource: "*", effect: "deny" },
   ];
 
   if (mode === "read") {
@@ -118,7 +117,7 @@ export async function autoAttachSession(deps, opts = {}) {
     return {
       ok: false,
       error:
-        "refusing to attach the board root session: attaching would apply worktree permissions (including subagent deny) to the router. Dispatch a worker session instead.",
+        "refusing to attach the board root session: attaching would apply worktree permissions to the router. Dispatch a worker session instead.",
     };
   const task = deps.tasks.get(root, taskId);
   if (!task) return { ok: false, error: "Unknown task '" + taskId + "'." };
@@ -165,7 +164,9 @@ export async function autoAttachSession(deps, opts = {}) {
     if (mode === "git" || mode === "shadow") await sessionApi.move({ sessionID, directory });
     await sessionApi.update({
       sessionID,
-      permissions: worktreePermissions(directory, mode, task.files_touched, { shell: task.shell === true }),
+      permissions: worktreePermissions(directory, mode, task.files_touched, {
+        shell: task.shell === true,
+      }),
     });
     const bound = await deps.tasks.attach(root, taskId, sessionID);
 

@@ -7,7 +7,7 @@
   "admission_mode": "auto",
   "nudge_mode": "quiet",
   "nudge_after_ms": 180000,
-  "pending_nudge_ms": 300000,
+  "pending_nudge_ms": 60000,
   "pending_nudge_max": 3,
   "worktree_base": null,
   "auto_remove_done": false,

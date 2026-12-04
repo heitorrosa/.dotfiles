@@ -19,6 +19,7 @@ import {
   writeBind,
 } from "./context.js";
 import { errJson, okJson } from "./render.js";
+import { markRead } from "../store.js";
 
 export { normalizeBoard, join, newId } from "./context.js";
 
@@ -286,6 +287,17 @@ export function boardReadTool(deps) {
         : board.messages.length
           ? board.messages[board.messages.length - 1].id
           : null;
+      // Reading is explicit: only a successful board_read advances the
+      // caller's cursor, and only to the last message it actually returned.
+      if (slice.length) {
+        const readSeq = slice[slice.length - 1].seq;
+        const sessionID = (context && context.sessionID) || "default";
+        await withStoreLock(deps.store, root, async () => {
+          const fresh = normalizeBoard(deps.store.readBoard(root), root);
+          markRead(fresh, sessionID, readSeq);
+          deps.store.writeBoard(root, fresh);
+        }).catch(() => {});
+      }
       let taskSummary = [];
       try {
         taskSummary = deps.tasks.list(root, {}).map((t) => ({ id: t.id, status: t.status, agent: t.agent }));

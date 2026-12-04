@@ -43,8 +43,9 @@ export default Plugin.define({
     const store = createStore({ dir: config.channels_dir, log });
     await store.init();
 
-    const wake = createWake({ ctx, log, floorMs: config.wake_floor_ms }).wake;
-    const nudge = createNudge({ store, wake, log, afterMs: config.nudge_after_ms });
+    const wakeApi = createWake({ ctx, log, floorMs: config.wake_floor_ms });
+    const { wake, wakeSynthetic } = wakeApi;
+    const nudge = createNudge({ store, wakeSynthetic, log, afterMs: config.nudge_after_ms });
     await ctx.tool.transform((editor) => registerTools(editor, { store, wake, config, log }));
 
     const hooks = await registerChannelsHooks(ctx, { store, config, log, toolError: ToolError });

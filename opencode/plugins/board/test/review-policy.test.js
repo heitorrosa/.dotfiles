@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { normalizeReview, reviewWakeText } from "../src/gates/review-policy.js";
+import { normalizeReview, pendingReviewsFor, reviewWakeText } from "../src/gates/review-policy.js";
 import { TaskService } from "../src/tasks/index.js";
 import { BoardStore } from "../src/store.js";
 
@@ -49,6 +49,28 @@ test("reviewWakeText names the mode and the review target", () => {
   const sub = reviewWakeText({ id: "t-x", review_mode: "subagent" });
   assert.match(sub, /mode=subagent/);
   assert.match(sub, /parent_task_id=t-x/);
+});
+
+test("pendingReviewsFor splits own and child debt by review_of/parent_task_id", () => {
+  const state = new Map([
+    ["t-own", { id: "t-own" }],
+    ["t-child", { id: "t-child", review_of: "t-own" }],
+    ["t-other", { id: "t-other", parent_task_id: "t-someone-else" }],
+  ]);
+  const { own, child } = pendingReviewsFor(state, ["t-own"]);
+  assert.deepEqual(own, ["t-own"]);
+  assert.deepEqual(child, ["t-child"]);
+});
+
+test("pendingReviewsFor ignores terminal and unrelated records", () => {
+  const state = [
+    { id: "t-own", status: "done" },
+    { id: "t-child", review_of: "t-own", status: "review" },
+    { id: "t-foreign", review_of: "t-nope" },
+  ];
+  const { own, child } = pendingReviewsFor(state, ["t-own"]);
+  assert.deepEqual(own, []);
+  assert.deepEqual(child, ["t-child"]);
 });
 
 test("create stores kind, review_of, parent_task_id and review_mode", async () => {

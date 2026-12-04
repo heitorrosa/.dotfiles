@@ -3,7 +3,7 @@
 
 const MAX_SCAN = 200;
 
-export function createNudge({ store, wake, log = () => {}, now = Date.now, afterMs = 600000, minIntervalMs = 30000 } = {}) {
+export function createNudge({ store, wakeSynthetic, log = () => {}, now = Date.now, afterMs = 600000, minIntervalMs = 30000 } = {}) {
   let lastRun = null;
   async function tick() {
     const t = now();
@@ -29,7 +29,7 @@ export function createNudge({ store, wake, log = () => {}, now = Date.now, after
         }
         if (!newest) continue;
         try {
-          await wake(
+          await wakeSynthetic(
             [memberId],
             `[channels] mention from ${newest.author} in #${ch.name} is still unread after ${minutes} min. channel_read.`,
           );

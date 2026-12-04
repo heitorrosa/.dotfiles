@@ -31,9 +31,7 @@ Your MCP access: websearch, context7 (library docs), grep_app (GitHub code examp
 
 Your prompt starts with a header line, `[<task-id>;<worktree-id>]`. Keep it. It is your identity.
 
-The board attaches this session automatically and posts the ACK for you. Do not call `board_task_attach` first and do not post an ACK.
-
-Only if a tool returns NOT ATTACHED, call `board_task_attach(header="<header>")` once and continue.
+Your first tool call is `board_task_attach(header="<header>")`, before any other tool. It is idempotent, so call it even if the board may have attached you. Do not post an ACK; the board posts it. If it errors, stop and post ASK, or return the error.
 
 If your prompt has no header: stop and ask for a task. Do not invent ids.
 

@@ -113,3 +113,42 @@ test("B4: an unbound caller is refused; after board_attach the dispatch is admit
   assert.equal(admitted.ok, true);
   assert.equal(tasks.get(root, task.id).dispatched_by, "ses_child");
 });
+
+test("B5: a task-session caller with no bind is authorized; unknown session is not", async () => {
+  const { store, tasks, root } = setup();
+  const own = await tasks.create(root, { title: "own" });
+  await tasks.admit(root, own.header, root);
+  await tasks.bindSession(root, own.id, "ses_child");
+  assert.equal(tasks.get(root, own.id).session_id, "ses_child");
+
+  assert.equal(store.isCallerAuthorized(root, "ses_child"), true);
+  assert.equal(store.isCallerAuthorized(root, "ses_unknown"), false);
+
+  const next = await tasks.create(root, { title: "next" });
+  const admitted = await tasks.admit(root, next.header, "ses_child");
+  assert.equal(admitted.ok, true, "an attached child may dispatch");
+});
+
+test("B6: a nested child inherits the parent root, then admits and claims", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-nest-inherit-"));
+  const store = new BoardStore({ dir });
+  const tasks = new TaskService({ store, config: {}, worktrees: {} });
+  const root = "root1";
+  store.writeBind({ ses_parent: root });
+  const task = await tasks.create(root, { title: "nested", workspace: "direct" });
+
+  // Before inheritance the grandchild has no bind, so its dispatch is refused.
+  const denied = await tasks.admit(root, task.header, "ses_grandchild");
+  assert.equal(denied.ok, false);
+  assert.equal(denied.reason, "caller not allowed");
+
+  // The hook walk writes the inherited root bind for the grandchild.
+  store.writeBind({ ...store.readBind(), ses_grandchild: root });
+  const admitted = await tasks.admit(root, task.header, "ses_grandchild");
+  assert.equal(admitted.ok, true);
+  assert.equal(tasks.get(root, task.id).status, "dispatching");
+
+  const claimed = await tasks.claim(root, task.id, { workspace: "direct", baseDir: dir });
+  assert.equal(claimed.worktree.mode, "direct");
+  assert.equal(claimed.worktree.path, dir);
+});

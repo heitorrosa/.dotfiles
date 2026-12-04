@@ -27,6 +27,9 @@ const EXPORT_MODULES = [
     indexFile: "admission/index.js",
     // parseHeaderLine was a rename of ids.parseHeader in the old barrel.
     aliases: { parseHeaderLine: "parseHeader" },
+    // Deterministic attach adds a module-level dispatch registry.
+    extraExports: ["setPending", "getPending", "takePendingForParent", "prunePending", "hasPending",
+      "ADMISSION_UNAVAILABLE", "AdmissionUnavailableError", "ADMISSION_TTL_MS", "loadAdmission"],
   },
   {
     name: "tasks",
@@ -36,7 +39,8 @@ const EXPORT_MODULES = [
     indexFile: "tasks/index.js",
   },
   { name: "gates/review-gate", oldFile: "review-gate.js", newFiles: ["gates/review-gate.js"], strict: true },
-  { name: "gates/review-policy", oldFile: "review-policy.js", newFiles: ["gates/review-policy.js"], strict: true },
+  { name: "gates/review-policy", oldFile: "review-policy.js", newFiles: ["gates/review-policy.js"], strict: true,
+    extraExports: ["pendingReviewsFor"] },
   { name: "gates/status-gate", oldFile: "status-gate.js", newFiles: ["gates/status-gate.js"], strict: true },
   { name: "host/binding", oldFile: "binding.js", newFiles: ["host/binding.js"], strict: true },
   { name: "tools barrel", oldFile: "tools.js", newFiles: ["tools.js"], strict: true },
@@ -56,7 +60,11 @@ test("equivalence: export surfaces", { skip: !HAVE_OLD && "pre-split tree not fo
     const olds = Object.keys(before).sort();
     if (mod.strict) {
       const after = await newModule(mod.newFiles[0]);
-      assert.deepEqual(Object.keys(after).sort(), olds, `${mod.name}: export keys`);
+      const extra = new Set(mod.extraExports || []);
+      const afterKeys = new Set(Object.keys(after));
+      for (const key of extra) afterKeys.delete(key);
+      assert.deepEqual([...afterKeys].sort(), olds, `${mod.name}: export keys`);
+      for (const key of extra) assert.equal(key in after, true, `${mod.name}: extra export ${key} present`);
       for (const key of olds) assert.equal(typeof after[key], typeof before[key], `${mod.name}.${key} type`);
     } else {
       const merged = {};
@@ -67,9 +75,12 @@ test("equivalence: export surfaces", { skip: !HAVE_OLD && "pre-split tree not fo
         assert.equal(typeof merged[mapped], typeof before[key], `${mod.name}.${key} type`);
       }
       const index = await newModule(mod.indexFile);
+      const extra = new Set(mod.extraExports || []);
       for (const key of Object.keys(index)) {
+        if (extra.has(key)) continue;
         assert.equal(olds.includes(key), true, `${mod.name} index adds export ${key} absent from the old module`);
       }
+      for (const key of extra) assert.equal(key in index, true, `${mod.name}: extra export ${key} present`);
     }
     cases += 1;
   }

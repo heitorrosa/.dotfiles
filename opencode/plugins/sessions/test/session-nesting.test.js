@@ -20,7 +20,7 @@ function readJson(file, fallback = null) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return fallback; }
 }
 
-function makeHost({ sessions = [], bindDir = null, bind = null, storage = true, onCreate } = {}) {
+function makeHost({ sessions = [], bindDir = null, bind = null, storage = true, onCreate, createParent = null } = {}) {
   const calls = { create: [], prompt: [], update: [], switchAgent: [], switchModel: [], move: [], synthetic: [], order: [] };
   const byId = new Map();
   for (const s of sessions) byId.set(s.id, { ...s });
@@ -41,7 +41,7 @@ function makeHost({ sessions = [], bindDir = null, bind = null, storage = true, 
         const id = onCreate ? onCreate(opts) : `ses_new_${++createdSeq}`;
         const row = {
           id,
-          parentID: opts.parentID ?? null,
+          parentID: opts.parentID ?? createParent,
           agent: opts.agent,
           title: opts.title,
           directory: opts.location && opts.location.directory,
@@ -60,6 +60,7 @@ function makeHost({ sessions = [], bindDir = null, bind = null, storage = true, 
         if (row) {
           if (opts.title !== undefined) row.title = opts.title;
           if (opts.agent !== undefined) row.agent = opts.agent;
+          if (opts.parentID !== undefined) row.parentID = opts.parentID;
         }
       },
       async switchAgent(opts) {
@@ -131,8 +132,10 @@ test("S1 session_prompt with an unknown id creates a bound child and prompts onc
 
     assert.equal(host.calls.create.length, 1);
     const created = host.calls.create[0];
-    assert.equal("parentID" in created, false, "no parentID without an explicit one");
+    assert.equal("parentID" in created, true, "parentID is always sent explicitly");
+    assert.equal(created.parentID, null, "no parentID without an explicit one");
     assert.equal(host.byId.get("ses_new_1").parentID, null, "created session is top-level");
+    assert.equal(host.calls.update.length, 0, "no repair needed");
     assert.equal(created.agent, "asuka");
     assert.equal(created.title, "do the thing");
     assert.ok(created.location && created.location.directory);
@@ -222,6 +225,95 @@ test("S1e session_prompt without a caller model does not switch model", async ()
   try {
     await run("session_prompt", { text: "default model" });
     assert.equal(host.calls.switchModel.length, 0);
+  } finally {
+    cleanup();
+  }
+});
+
+// S1f: creation ignores a caller-supplied agent and uses the orchestrator default.
+test("S1f session_prompt creates with the orchestrator agent by default", async () => {
+  const dir = tempDir();
+  const host = makeHost({
+    sessions: [{ id: "ses_root", parentID: null, agent: "asuka", title: "Root" }],
+  });
+  const { run, cleanup } = await boot(host, dir, { sessionID: "ses_root" });
+  const savedOnly = process.env.OPENCODE_ORCHESTRATOR_ONLY;
+  const savedAgent = process.env.OPENCODE_ORCHESTRATOR_AGENT;
+  try {
+    delete process.env.OPENCODE_ORCHESTRATOR_ONLY;
+    delete process.env.OPENCODE_ORCHESTRATOR_AGENT;
+    await run("session_prompt", { text: "forced", agent: "worker" });
+    assert.equal(host.calls.create[0].agent, "asuka");
+  } finally {
+    if (savedOnly === undefined) delete process.env.OPENCODE_ORCHESTRATOR_ONLY;
+    else process.env.OPENCODE_ORCHESTRATOR_ONLY = savedOnly;
+    if (savedAgent === undefined) delete process.env.OPENCODE_ORCHESTRATOR_AGENT;
+    else process.env.OPENCODE_ORCHESTRATOR_AGENT = savedAgent;
+    cleanup();
+  }
+});
+
+// S1g: OPENCODE_ORCHESTRATOR_ONLY=0 lets the caller's agent through.
+test("S1g session_prompt honours the caller agent when orchestrator-only is off", async () => {
+  const dir = tempDir();
+  const host = makeHost({
+    sessions: [{ id: "ses_root", parentID: null, agent: "asuka", title: "Root" }],
+  });
+  const { run, cleanup } = await boot(host, dir, { sessionID: "ses_root" });
+  const savedOnly = process.env.OPENCODE_ORCHESTRATOR_ONLY;
+  const savedAgent = process.env.OPENCODE_ORCHESTRATOR_AGENT;
+  try {
+    process.env.OPENCODE_ORCHESTRATOR_ONLY = "0";
+    delete process.env.OPENCODE_ORCHESTRATOR_AGENT;
+    await run("session_prompt", { text: "own agent", agent: "worker" });
+    assert.equal(host.calls.create[0].agent, "worker");
+  } finally {
+    if (savedOnly === undefined) delete process.env.OPENCODE_ORCHESTRATOR_ONLY;
+    else process.env.OPENCODE_ORCHESTRATOR_ONLY = savedOnly;
+    if (savedAgent === undefined) delete process.env.OPENCODE_ORCHESTRATOR_AGENT;
+    else process.env.OPENCODE_ORCHESTRATOR_AGENT = savedAgent;
+    cleanup();
+  }
+});
+
+// S1h: OPENCODE_ORCHESTRATOR_AGENT overrides the default agent.
+test("S1h session_prompt uses OPENCODE_ORCHESTRATOR_AGENT as the default", async () => {
+  const dir = tempDir();
+  const host = makeHost({
+    sessions: [{ id: "ses_root", parentID: null, agent: "asuka", title: "Root" }],
+  });
+  const { run, cleanup } = await boot(host, dir, { sessionID: "ses_root" });
+  const savedOnly = process.env.OPENCODE_ORCHESTRATOR_ONLY;
+  const savedAgent = process.env.OPENCODE_ORCHESTRATOR_AGENT;
+  try {
+    delete process.env.OPENCODE_ORCHESTRATOR_ONLY;
+    process.env.OPENCODE_ORCHESTRATOR_AGENT = "researcher";
+    await run("session_prompt", { text: "override", agent: "worker" });
+    assert.equal(host.calls.create[0].agent, "researcher");
+  } finally {
+    if (savedOnly === undefined) delete process.env.OPENCODE_ORCHESTRATOR_ONLY;
+    else process.env.OPENCODE_ORCHESTRATOR_ONLY = savedOnly;
+    if (savedAgent === undefined) delete process.env.OPENCODE_ORCHESTRATOR_AGENT;
+    else process.env.OPENCODE_ORCHESTRATOR_AGENT = savedAgent;
+    cleanup();
+  }
+});
+
+// S1i: a host that still parents a null create is repaired via update and verified.
+test("S1i session_prompt clears an injected parent via update", async () => {
+  const dir = tempDir();
+  const host = makeHost({
+    sessions: [{ id: "ses_root", parentID: null, agent: "asuka", title: "Root" }],
+    createParent: "ses_root",
+  });
+  const { run, cleanup } = await boot(host, dir, { sessionID: "ses_root" });
+  try {
+    const out = await run("session_prompt", { text: "top level", notify: false });
+    const value = JSON.parse(out.content);
+    assert.equal(value.created, true);
+    assert.equal(host.calls.create[0].parentID, null);
+    assert.deepEqual(host.calls.update, [{ sessionID: "ses_new_1", parentID: null }]);
+    assert.equal(host.byId.get("ses_new_1").parentID, null, "verified parent is cleared");
   } finally {
     cleanup();
   }
