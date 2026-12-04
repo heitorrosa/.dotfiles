@@ -16,7 +16,7 @@ function sleep(ms) {
 }
 
 function blankBoard(root) {
-  return { root, next_seq: 1, messages: [], participants: [], dedupe: {} };
+  return { root, next_seq: 1, messages: [], participants: [], dedupe: {}, read_cursors: {} };
 }
 
 function blankTasks(root) {
@@ -34,6 +34,9 @@ function normalizeBoard(root, value) {
   }
   if (!Array.isArray(board.participants)) board.participants = [];
   if (!board.dedupe || typeof board.dedupe !== "object") board.dedupe = {};
+  if (!board.read_cursors || typeof board.read_cursors !== "object" || Array.isArray(board.read_cursors)) {
+    board.read_cursors = {};
+  }
   board.root = root;
   return board;
 }
@@ -87,6 +90,29 @@ export function resolveWakeTarget(target, { bind = {}, roots = [], getTask } = {
     }
   }
   return null;
+}
+
+/**
+ * Per-session read cursor, stored on the board record. The cursor is the seq
+ * of the last message board_read actually returned; only board_read advances
+ * it. Absent/garbage reads as 0 (nothing read yet).
+ */
+export function lastReadSeq(board, sessionID) {
+  const map = board && board.read_cursors;
+  const value = map && typeof map === "object" ? map[String(sessionID == null ? "" : sessionID)] : undefined;
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
+export function markRead(board, sessionID, seq) {
+  const sid = String(sessionID == null ? "" : sessionID);
+  const n = Number(seq);
+  if (!sid || !Number.isFinite(n) || n <= 0) return lastReadSeq(board, sid);
+  if (!board.read_cursors || typeof board.read_cursors !== "object" || Array.isArray(board.read_cursors)) {
+    board.read_cursors = {};
+  }
+  const next = Math.max(lastReadSeq(board, sid), Math.floor(n));
+  board.read_cursors[sid] = next;
+  return next;
 }
 
 export class BoardStore {
@@ -189,14 +215,25 @@ export class BoardStore {
     this.writeJsonAtomic(this.bindPath(), bind);
   }
 
-  // A caller may act on a root if it is the root session itself, or if it
-  // holds a bind for that root (attached participants get one on attach).
+  // A caller may act on a root if it is the root session itself, if it holds a
+  // bind for that root, or if some task under the root is already bound to it
+  // (an attached/running child is a participant even before its bind lands).
   isCallerAuthorized(root, callerSessionId) {
     const caller = String(callerSessionId == null ? "" : callerSessionId);
     if (!caller) return true;
     if (caller === String(root)) return true;
     const entry = this.readBind()[sanitize(caller)];
-    return Boolean(entry === root || (entry && typeof entry === "object" && entry.root === root));
+    if (entry === root || (entry && typeof entry === "object" && entry.root === root)) return true;
+    try {
+      const state = this.readTasks(root);
+      for (const id of state.order || Object.keys(state.tasks)) {
+        const task = state.tasks[id];
+        if (task && task.session_id === caller) return true;
+      }
+    } catch {
+      /* unreadable tasks: fall through to deny */
+    }
+    return false;
   }
 
   /**

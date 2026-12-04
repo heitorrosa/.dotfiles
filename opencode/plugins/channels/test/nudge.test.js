@@ -10,7 +10,7 @@ import { startOutbox } from "../src/outbox.js";
 
 const AFTER = 600000;
 
-async function setup({ wake } = {}) {
+async function setup({ wakeSynthetic } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "channels-nudge-"));
   let clock = 1_000_000;
   const store = createStore({ dir, now: () => clock });
@@ -25,10 +25,10 @@ async function setup({ wake } = {}) {
     readCalls++;
     return realRead(...args);
   };
-  const fn = wake || (async (ids, text) => calls.push({ ids, text }));
+  const fn = wakeSynthetic || (async (ids, text) => calls.push({ ids, text }));
   const nudge = createNudge({
     store,
-    wake: fn,
+    wakeSynthetic: fn,
     log: (line) => logs.push(line),
     now: () => clock,
     afterMs: AFTER,
@@ -44,12 +44,13 @@ async function setup({ wake } = {}) {
   };
 }
 
-test("stale mention fires one nudge and records last_nudge_seq", async () => {
+test("stale mention fires one synthetic nudge and records last_nudge_seq", async () => {
   const t = await setup();
   await t.store.post(t.ch.id, { from: "ses_a", mentions: ["ses_b"], text: "@bob hi" });
   t.setClock(1_000_000 + AFTER);
   await t.nudge.tick();
 
+  // nudge routes through wakeSynthetic (fake), never the plain wake/prompt path
   assert.equal(t.calls.length, 1);
   assert.deepEqual(t.calls[0].ids, ["ses_b"]);
   assert.equal(
@@ -104,7 +105,7 @@ test("mention of a non-member is ignored", async () => {
 
 test("wake failure is logged, not thrown, and still marks the nudge", async () => {
   const t = await setup({
-    wake: async () => {
+    wakeSynthetic: async () => {
       throw new Error("boom");
     },
   });

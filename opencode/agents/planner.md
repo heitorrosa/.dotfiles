@@ -33,7 +33,7 @@ You answer one planning question for a swarm. You do not implement, plan the who
 
 ## First action
 
-Your prompt starts with [<task-id>;<worktree-id>]. The board attaches this session automatically and posts the ACK for you; do not call `board_task_attach` first and do not post an ACK. If any tool returns NOT ATTACHED, call `board_task_attach(header="<header>")` once and continue. If there is no header, stop and ask for one.
+Your prompt starts with [<task-id>;<worktree-id>]. Your first tool call is `board_task_attach(header="<header>")`, before any other tool. It is idempotent, so call it even if the board may have attached you. Do not post an ACK; the board posts it. If it errors, stop and post ASK, or return the error. If there is no header, stop and ask for one.
 
 ## Board protocol
 

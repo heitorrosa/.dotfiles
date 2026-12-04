@@ -159,8 +159,10 @@ So **`config.json` overrides `DEFAULT_CONFIG`**, and host options override both.
 Numeric keys are coerced with `Number`; a missing, non-numeric, or negative
 value falls back to the default. Unknown keys are preserved but ignored.
 
-The shipped `config.json` sets `pending_nudge_ms` to `300000`, overriding the
-`120000` default. All other shipped values match the defaults.
+The shipped `config.json` sets `pending_nudge_ms` to `60000`, overriding the
+`120000` default. After a task sits ready or in review for one minute, the next
+`board_*` tool result carries a one-line pending footer. All other shipped
+values match the defaults.
 
 ### Lifecycle
 
@@ -180,7 +182,7 @@ The shipped `config.json` sets `pending_nudge_ms` to `300000`, overriding the
 | --- | --- | --- |
 | `rate_limit_per_min` | `6` | Per-sender token refill rate (0 disables). |
 | `rate_limit_burst` | `3` | Per-sender token bucket capacity. |
-| `pending_nudge_max` | `3` | Pending nudges before escalation. |
+| `pending_nudge_max` | `3` | Reserved: legacy escalation threshold (no chat wakes). |
 
 ### Nudge / liveness
 
@@ -192,7 +194,7 @@ The shipped `config.json` sets `pending_nudge_ms` to `300000`, overriding the
 | `stall_board_ms` | `600000` | Board silence that flags an active task. |
 | `unattached_ms` | `120000` | Grace before an unattached active task is flagged. |
 | `await_verdict_ms` | `300000` | Review age before `AWAIT_VERDICT` fires. |
-| `pending_nudge_ms` | `120000` (`300000` shipped) | Interval between pending-task nudges. |
+| `pending_nudge_ms` | `120000` (`60000` shipped) | Pending-task age before it is appended as a footer to `board_*` tool results (0 disables). |
 | `wake_cooldown_ms` | `60000` | Reserved: wake cooldown (currently hardcoded in `index.js`). |
 
 ### Gate / cadence

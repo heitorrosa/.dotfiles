@@ -481,13 +481,21 @@ function makeTools({ ctx, config, promotedStore, watchIdle, unwatchIdle }) {
     description:
       "Upsert: prompt an existing session, or create a child when sessionID is" +
       " absent or unknown. A created child is bound to the caller's board root." +
-      " allowChild:false (and depth 2) refuse creation.",
+      " allowChild:false (and depth 2) refuse creation. Creation uses the orchestrator" +
+      " agent by default; a caller-supplied agent is ignored unless" +
+      " OPENCODE_ORCHESTRATOR_ONLY=0, and OPENCODE_ORCHESTRATOR_AGENT overrides the default." +
+      " Prompting an existing session is unchanged.",
     input: {
       type: "object",
       properties: {
         sessionID: { type: "string", description: "Existing session id; omit to create a child" },
         text: { type: "string", description: "Prompt text" },
-        agent: { type: "string", description: "Agent for a created child (default asuka)" },
+        agent: {
+          type: "string",
+          description:
+            "Agent for a created child. Ignored unless OPENCODE_ORCHESTRATOR_ONLY=0; creation" +
+            " uses the orchestrator agent by default (OPENCODE_ORCHESTRATOR_AGENT overrides it).",
+        },
         title: { type: "string", description: "Title for a created child (default: text head)" },
         directory: { type: "string", description: "Working directory for a created child" },
         parentID: { type: "string", description: "Parent for a created session (default: none, so it is top-level)" },
@@ -546,14 +554,16 @@ function makeTools({ ctx, config, promotedStore, watchIdle, unwatchIdle }) {
         return ok(errContent(DEPTH_LIMIT, { depth, caller: callerID }));
       }
 
-      const agent = str(args.agent).trim() || "asuka";
+      const forceAgent = process.env.OPENCODE_ORCHESTRATOR_ONLY !== "0";
+      const defaultAgent = (process.env.OPENCODE_ORCHESTRATOR_AGENT || "asuka").trim() || "asuka";
+      const agent = forceAgent ? defaultAgent : (str(args.agent).trim() || defaultAgent);
       const title = args.title ? String(args.title) : text.slice(0, 60);
       const directory = args.directory ? path.resolve(String(args.directory)) : process.cwd();
 
       let created;
       try {
         created = await api.create({
-          ...(explicitParent ? { parentID: explicitParent } : {}),
+          parentID: explicitParent || null,
           agent,
           title,
           location: { directory },
@@ -563,6 +573,23 @@ function makeTools({ ctx, config, promotedStore, watchIdle, unwatchIdle }) {
       }
       const newID = idOf(created);
       if (!newID) return ok(errContent("session.create returned no session id"));
+
+      // Some hosts parent an omitted parentID to the caller anyway. Clear it and
+      // read back: the update path is best-effort, the verify is the evidence.
+      if (!explicitParent && typeof api.get === "function") {
+        const parentOf = async () => {
+          try {
+            const row = unwrapSession(await api.get({ sessionID: newID }));
+            return row && row.parentID ? String(row.parentID) : null;
+          } catch { return null; }
+        };
+        if (await parentOf()) {
+          if (typeof api.update === "function") {
+            try { await api.update({ sessionID: newID, parentID: null }); } catch { /* verify below */ }
+          }
+          await parentOf(); // read back; a still-parented result is reported as-is
+        }
+      }
 
       // Inherit the caller's model; without one the host default stays.
       if (callerID && typeof api.get === "function") {

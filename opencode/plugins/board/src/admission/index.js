@@ -7,7 +7,9 @@
 import path from "node:path";
 import fs from "node:fs";
 import { parseHeader } from "../ids.js";
-import { canonicalBasis } from "../host/binding.js";
+// Cache-busted so binding edits reload with admission (index.js is not
+// re-evaluated on hot reload).
+const { canonicalBasis } = await import(new URL("../host/binding.js?rev=" + Date.now(), import.meta.url).href);
 import { reviewWakeText } from "../gates/review-policy.js";
 import { boardBlock, safeBriefRel, copyBrief, copyAbsoluteBrief } from "./brief.js";
 import { extractSessionId, completedResult } from "./result.js";
@@ -18,11 +20,118 @@ const DEFAULTS = {
   root: null,
 };
 
+// Thrown when the dispatch path has no usable task store. hooks.js turns this
+// into a ToolError refusal; it must never fall through to a silent spawn.
+export const ADMISSION_UNAVAILABLE = "board admission unavailable; restart OpenCode";
+
+export class AdmissionUnavailableError extends Error {
+  constructor(missing = []) {
+    super(ADMISSION_UNAVAILABLE);
+    this.name = "AdmissionUnavailableError";
+    this.code = "EADMISSIONUNAVAILABLE";
+    this.missing = missing;
+  }
+}
+
+// Reload-safe module load: index.js is not re-evaluated on hot reload, so the
+// cached admission module goes stale. Re-import at most every 5s; a failed
+// re-import keeps the last good module instead of disabling admission.
+let admissionModule = null;
+let admissionLoadedAt = 0;
+export const ADMISSION_TTL_MS = 5000;
+
+export async function loadAdmission({ importModule, now = Date.now() } = {}) {
+  if (admissionModule && now - admissionLoadedAt < ADMISSION_TTL_MS) return admissionModule;
+  const load = typeof importModule === "function" ? importModule : (href) => import(href);
+  try {
+    const mod = await load(new URL("./index.js?rev=" + now, import.meta.url).href);
+    if (!mod || typeof mod.createAdmission !== "function") {
+      throw new Error("admission module does not export createAdmission");
+    }
+    admissionModule = mod;
+    admissionLoadedAt = now;
+    return mod;
+  } catch (err) {
+    if (admissionModule) return admissionModule;
+    throw err instanceof AdmissionUnavailableError ? err : new AdmissionUnavailableError(["module"]);
+  }
+}
+
+// Dispatches admitted on a parent session, keyed by that parent's session id.
+// The child's first execute.before resolves its parent chain and consumes the
+// entry, so attach never depends on parsing the subagent result.
+const pendingDispatch = new Map();
+const PENDING_TTL_MS = 10 * 60 * 1000;
+
+export function setPending(key, entry) {
+  if (key == null || !entry) return;
+  pendingDispatch.set(String(key), entry);
+}
+
+export function getPending(key) {
+  return pendingDispatch.get(String(key)) || null;
+}
+
+export function takePendingForParent(parentId) {
+  const key = String(parentId);
+  const entry = pendingDispatch.get(key);
+  if (entry) pendingDispatch.delete(key);
+  return entry || null;
+}
+
+export function prunePending(now = Date.now()) {
+  let removed = 0;
+  for (const [key, entry] of pendingDispatch) {
+    if (!entry || now - entry.at > PENDING_TTL_MS) {
+      pendingDispatch.delete(key);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+export function hasPending() {
+  return pendingDispatch.size > 0;
+}
+
 // config.root is the explicit override; the plugin resolves the real root from
 // the session bind and passes it on the event. Never invent "main".
 function resolveRoot(config, event) {
   const input = (event && event.input) || {};
   return config.root || (event && (event.root || event.boardRoot)) || input.root || null;
+}
+
+// session_prompt passes its body as input.text; everything else as input.prompt.
+function textOf(input) {
+  const value = input || {};
+  if (typeof value.prompt === "string") return value.prompt;
+  if (typeof value.text === "string") return value.text;
+  return "";
+}
+
+// Mirrors hooks.js isDispatch: subagent and session_prompt are always dispatch
+// primitives; any other tool dispatches when one of its first five non-empty
+// prompt/text lines is a header. Keeping it in sync stops admission from being
+// skipped (and the child spawned unattended).
+const DISPATCH_LINE = /^\[[a-z0-9-]+;wt-[a-z0-9-]+\]/;
+
+function headerInFirstFive(text) {
+  let seen = 0;
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (DISPATCH_LINE.test(trimmed)) return true;
+    seen += 1;
+    if (seen >= 5) break;
+  }
+  return false;
+}
+
+function isDispatchEvent(event, input) {
+  if (!event) return false;
+  if (event.tool === "subagent" || event.tool === "session_prompt") return true;
+  if (event.isDispatch === true) return true;
+  return headerInFirstFive(textOf(input));
 }
 
 function refusal(reason, hint) {
@@ -53,10 +162,10 @@ export function createAdmission({ ctx, store, tasks, config = {}, wake, digestCa
     if (!event) return undefined;
     const input = event.input || {};
 
-    const parsed = parse(typeof input.prompt === "string" ? input.prompt : "");
-    // Subagent is always gated; any other tool only when its prompt opens with
-    // a valid header, so a renamed dispatch tool still admits.
-    const dispatch = event.tool === "subagent" || event.isDispatch === true || (parsed && parsed.ok);
+    const parsed = parse(textOf(input));
+    // Subagent and session_prompt are always gated; any other tool only when
+    // its prompt carries a header, so a renamed dispatch tool still admits.
+    const dispatch = isDispatchEvent(event, input);
     if (!dispatch) {
       return undefined;
     }
@@ -66,6 +175,11 @@ export function createAdmission({ ctx, store, tasks, config = {}, wake, digestCa
 
     const root = resolveRoot(cfg, event);
     if (!root) return refusal("board root not resolved", "Call board_attach(root) in the main session first.");
+    // A valid dispatch with no task store cannot be admitted. Throw instead of
+    // returning undefined (which hooks.js would treat as "admitted").
+    const missing = [];
+    if (!tasks || typeof tasks.admit !== "function") missing.push("tasks.admit");
+    if (missing.length) throw new AdmissionUnavailableError(missing);
     const headerLine = `[${parsed.taskId};${parsed.worktreeId}]`;
     let admitted;
     try {
@@ -174,7 +288,7 @@ export function createAdmission({ ctx, store, tasks, config = {}, wake, digestCa
     const briefPath = briefMissing ? copied.source : copied.dest;
 
     const header = `[${taskId};${worktreeId}]`;
-    input.prompt = `${header}\n${boardBlock({
+    const rewritten = `${header}\n${boardBlock({
       root,
       taskId,
       worktreeId,
@@ -184,6 +298,11 @@ export function createAdmission({ ctx, store, tasks, config = {}, wake, digestCa
       header,
       workspace,
     })}\n${parsed.rest || ""}`;
+    if (event.tool === "session_prompt") {
+      input.text = rewritten;
+    } else {
+      input.prompt = rewritten;
+    }
 
     remember(event.sessionID, {
       taskId,
@@ -198,14 +317,19 @@ export function createAdmission({ ctx, store, tasks, config = {}, wake, digestCa
       briefMissing,
     });
 
+    // Claim succeeded and the prompt is rewritten: remember this dispatch on the
+    // parent so the child's first tool call can attach without the result.
+    prunePending();
+    setPending(event.sessionID, { taskId, root, worktreeId, at: Date.now() });
+
     return undefined;
   }
 
   async function afterTool(event) {
     if (!event) return undefined;
     const input = event.input || {};
-    const parsed = parse(typeof input.prompt === "string" ? input.prompt : "");
-    const dispatch = event.tool === "subagent" || event.isDispatch === true || (parsed && parsed.ok);
+    const parsed = parse(textOf(input));
+    const dispatch = isDispatchEvent(event, input);
     if (!dispatch) return undefined;
     const taskId = event.taskId || (parsed && parsed.ok ? parsed.taskId : null);
     if (!taskId) return undefined;
@@ -276,5 +400,5 @@ export function createAdmission({ ctx, store, tasks, config = {}, wake, digestCa
     return { root, taskId, sessionId, status };
   }
 
-  return { beforeTool, afterTool };
+  return { beforeTool, afterTool, setPending, getPending, takePendingForParent, prunePending, hasPending };
 }
