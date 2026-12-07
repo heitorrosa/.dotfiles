@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { sanitize } from "./ids.js";
+import { applyReviewDefaults, migrateLegacyReviews } from "./tasks/rules.js";
 
 const LOCK_WAIT_MS = 20;
 const LOCK_RETRIES = 250;
@@ -61,6 +62,8 @@ function normalizeTasks(root, value) {
   if (typeof state.next_task !== "number" || !Number.isFinite(state.next_task)) {
     state.next_task = state.next_seq;
   }
+  for (const id of state.order) applyReviewDefaults(state.tasks[id]);
+  migrateLegacyReviews(state);
   state.root = root;
   return state;
 }

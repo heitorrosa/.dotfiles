@@ -39,10 +39,13 @@ const EXPORT_MODULES = [
     indexFile: "tasks/index.js",
   },
   { name: "gates/review-gate", oldFile: "review-gate.js", newFiles: ["gates/review-gate.js"], strict: true },
+  // The review-policy surface was regenerated with the state-derived model:
+  // REVIEW_NOTE_RE is gone and pendingReviewsFor is public.
   { name: "gates/review-policy", oldFile: "review-policy.js", newFiles: ["gates/review-policy.js"], strict: true,
-    extraExports: ["pendingReviewsFor"] },
+    expected: ["REVIEW_NOTE_RE", "normalizeReview", "pendingReviewsFor", "reviewWakeText"] },
   { name: "gates/status-gate", oldFile: "status-gate.js", newFiles: ["gates/status-gate.js"], strict: true },
-  { name: "host/binding", oldFile: "binding.js", newFiles: ["host/binding.js"], strict: true },
+  { name: "host/binding", oldFile: "binding.js", newFiles: ["host/binding.js"], strict: true,
+    extraExports: ["attachReviewerSession"] },
   { name: "tools barrel", oldFile: "tools.js", newFiles: ["tools.js"], strict: true },
 ];
 
@@ -63,9 +66,12 @@ test("equivalence: export surfaces", { skip: !HAVE_OLD && "pre-split tree not fo
       const extra = new Set(mod.extraExports || []);
       const afterKeys = new Set(Object.keys(after));
       for (const key of extra) afterKeys.delete(key);
-      assert.deepEqual([...afterKeys].sort(), olds, `${mod.name}: export keys`);
+      const expectedKeys = mod.expected ? [...mod.expected].sort() : olds;
+      assert.deepEqual([...afterKeys].sort(), expectedKeys, `${mod.name}: export keys`);
       for (const key of extra) assert.equal(key in after, true, `${mod.name}: extra export ${key} present`);
-      for (const key of olds) assert.equal(typeof after[key], typeof before[key], `${mod.name}.${key} type`);
+      for (const key of olds) {
+        if (key in after) assert.equal(typeof after[key], typeof before[key], `${mod.name}.${key} type`);
+      }
     } else {
       const merged = {};
       for (const rel of mod.newFiles) Object.assign(merged, await newModule(rel));
@@ -199,6 +205,31 @@ async function runTasks(TaskService, BoardStore, storeDir, baseDir) {
   return JSON.parse(raw.split(created.id).join("<task>"));
 }
 
+// The pre-split tree still has kind/review_of and defaults review_mode to
+// subagent. The state-derived model drops kind/review_of and starts a plain
+// create at review_mode none; rewrite the old snapshot to that exact shape so
+// every other field is still compared strictly.
+function toReviewModel(run) {
+  const out = {};
+  for (const [step, task] of Object.entries(run)) {
+    const next = { ...task };
+    delete next.kind;
+    delete next.review_of;
+    Object.assign(next, {
+      review_mode: "none",
+      review_state: "none",
+      reviewer_session_id: null,
+      reviewer_session_ids: [],
+      review_requested_at: null,
+      review_started_at: null,
+      review_round: 0,
+      review_deadline_at: null,
+    });
+    out[step] = next;
+  }
+  return out;
+}
+
 test("equivalence: TaskService lifecycle", { skip: !HAVE_OLD && "pre-split tree not found" }, async (t) => {
   const base = tmpDir(t);
   const oldStore = tmpDir(t);
@@ -209,7 +240,7 @@ test("equivalence: TaskService lifecycle", { skip: !HAVE_OLD && "pre-split tree 
   const newBoardStore = await newModule("store.js");
   const oldRun = await runTasks(oldTasks.TaskService, oldBoardStore.BoardStore, oldStore, base);
   const newRun = await runTasks(newTasks.TaskService, newBoardStore.BoardStore, newStore, base);
-  assert.deepEqual(newRun, oldRun);
+  assert.deepEqual(newRun, toReviewModel(oldRun));
   assert.equal(newRun.final.status, "review");
   assert.equal(newRun.bound.session_id, "ses-eq");
   cases += 1;

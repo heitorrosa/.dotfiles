@@ -23,6 +23,41 @@ import { markRead } from "../store.js";
 
 export { normalizeBoard, join, newId } from "./context.js";
 
+// Review timeout when the board config does not set review_timeout_ms.
+export const DEFAULT_REVIEW_TIMEOUT_MS = 30 * 60 * 1000;
+
+export function reviewTimeoutMs(config) {
+  const n = Number(config && config.review_timeout_ms);
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_REVIEW_TIMEOUT_MS;
+}
+
+/**
+ * Contract review entry: the worker's own RESULT, posted while its task is
+ * still dispatching/running, parks that task in review. A reviewer RESULT, a
+ * second RESULT, and a RESULT outside those statuses are plain messages.
+ */
+export function resultReviewPlan(task, sessionID, at, config) {
+  if (!task) return null;
+  const worker = task.session_id == null ? null : String(task.session_id);
+  if (!worker || worker !== String(sessionID)) return null;
+  if (task.reviewer_session_id != null && String(task.reviewer_session_id) === worker) return null;
+  if (task.status !== "dispatching" && task.status !== "running") return null;
+  const requestedAt = Number.isFinite(at) ? at : Date.now();
+  const mode = task.review_mode === "self" || task.review_mode === "subagent" ? task.review_mode : "subagent";
+  return {
+    status: "review",
+    patch: {
+      review_mode: mode,
+      review_state: "requested",
+      reviewer_session_id: null,
+      review_requested_at: requestedAt,
+      review_started_at: null,
+      review_round: (Number(task.review_round) || 0) + 1,
+      review_deadline_at: requestedAt + reviewTimeoutMs(config),
+    },
+  };
+}
+
 function mechanicsJoin(deps, root, who) {
   return withStoreLock(deps.store, root, async () => {
     const board = normalizeBoard(deps.store.readBoard(root), root);
@@ -235,11 +270,20 @@ export function boardPostTool(deps, rateLimited) {
       if (posted && deps.tasks && typeof deps.tasks.addPost === "function") {
         try {
           await deps.tasks.addPost(root, posted.taskId, { type: posted.type, seq: posted.seq, at: posted.at });
-          if (posted.type === "RESULT" && typeof deps.tasks.transition === "function") {
-            await deps.tasks.transition(root, posted.taskId, "review", {
-              last_post_at: posted.at,
-              last_post_seq: posted.seq,
-            });
+          if (
+            posted.type === "RESULT" &&
+            typeof deps.tasks.get === "function" &&
+            typeof deps.tasks.transition === "function"
+          ) {
+            const task = deps.tasks.get(root, posted.taskId);
+            const plan = resultReviewPlan(task, sessionID, posted.at, deps.config);
+            if (plan) {
+              await deps.tasks.transition(root, posted.taskId, plan.status, {
+                ...plan.patch,
+                last_post_at: posted.at,
+                last_post_seq: posted.seq,
+              });
+            }
           }
         } catch {
           /* progress bookkeeping is best-effort */

@@ -1,4 +1,25 @@
 {
   "$schema": "https://opencode.ai/v2/cli.json",
-  "animations": true
+  "animations": true,
+  "session": {
+    "sidebar": "auto",
+    "scrollbar": false,
+    "submit_scroll": "bottom",
+    "thinking": "hide",
+    "markdown": "rendered",
+    "grouping": "auto",
+    "verbosity": "medium"
+  },
+  "tabs": {
+    "mode": "auto"
+  },
+  "terminal": {
+    "title": true
+  },
+  "debug": {
+    "devtools": false
+  },
+  "prompt": {
+    "image_preview": true
+  }
 }

@@ -4,6 +4,69 @@ import { resolveTask } from "./events.js";
 import { flagsFor } from "./flags.js";
 import { maybeNudge, persist, postWarn, wakeReview } from "./escalation.js";
 import { childrenOf, LIVE_CHILD_STATUSES } from "../tasks/rules.js";
+import { resultReviewPlan, reviewTimeoutMs } from "../tools/board.js";
+
+function reviewPatchFor(task, at, cfg) {
+  const plan = resultReviewPlan(task, task && task.session_id, at, cfg);
+  if (plan) return plan.patch;
+  return {
+    review_state: "requested",
+    reviewer_session_id: null,
+    review_requested_at: at,
+    review_started_at: null,
+    review_round: (Number(task && task.review_round) || 0) + 1,
+    review_deadline_at: at + reviewTimeoutMs(cfg),
+  };
+}
+
+// A review whose deadline passed goes back to `requested` and wakes main once;
+// the second miss stalls the task. Debt stays visible from status/review_state.
+async function timeoutReviews(ctx, root) {
+  const { cfg, tasks, now } = ctx;
+  if (!root || !tasks || typeof tasks.list !== "function" || typeof tasks.transition !== "function") return;
+  let rows;
+  try {
+    rows = tasks.list(root, { status: "review" });
+  } catch {
+    return;
+  }
+  if (!Array.isArray(rows)) return;
+  const timestamp = now();
+  for (const task of rows) {
+    if (!task || task.status !== "review") continue;
+    if (task.review_state !== "requested" && task.review_state !== "active") continue;
+    const deadline = Number(task.review_deadline_at);
+    if (!Number.isFinite(deadline) || deadline <= 0 || timestamp < deadline) continue;
+    const timeouts = (Number(task.review_timeouts) || 0) + 1;
+    if (timeouts >= 2) {
+      try {
+        await tasks.transition(root, task.id, "stalled", {
+          review_timeouts: timeouts,
+          stall_kind: "review_timeout",
+          stalled_at: timestamp,
+        });
+        await postWarn(ctx, { sessionID: task.session_id, taskId: task.id, root, nudges: 0 }, "REVIEW_TIMEOUT");
+      } catch {
+        /* derived state only */
+      }
+      continue;
+    }
+    try {
+      await tasks.transition(root, task.id, "review", {
+        review_state: "requested",
+        reviewer_session_id: null,
+        review_started_at: null,
+        review_round: (Number(task.review_round) || 0) + 1,
+        review_requested_at: timestamp,
+        review_deadline_at: timestamp + reviewTimeoutMs(cfg),
+        review_timeouts: timeouts,
+      });
+    } catch {
+      continue;
+    }
+    await wakeReview(ctx, root, task.id);
+  }
+}
 
 // Children still in flight keep a parent out of review. Returns [] when the
 // task store is unavailable so the caller keeps its previous behaviour.
@@ -28,6 +91,15 @@ export async function tick(ctx) {
   state.ticking = true;
   const nudges = [];
   try {
+    const roots = new Set();
+    for (const record of sessions.values()) {
+      const root = ctx.rootOf(record);
+      if (root) roots.add(root);
+    }
+    for (const root of roots) {
+      if (state.stopped) break;
+      await timeoutReviews(ctx, root);
+    }
     for (const record of sessions.values()) {
       if (state.stopped) break;
       const task = await resolveTask(ctx, record);
@@ -108,7 +180,10 @@ export async function onSessionIdle(ctx, sessionId) {
           await tasks.transition(root, record.taskId, target, patch);
           record.taskStatus = target;
         } else {
-          await tasks.transition(root, record.taskId, "review", patch);
+          await tasks.transition(root, record.taskId, "review", {
+            ...patch,
+            ...reviewPatchFor(task, record.idle_at, cfg),
+          });
           record.taskStatus = "review";
           await wakeReview(ctx, root, record.taskId);
         }
@@ -152,7 +227,10 @@ export async function onSessionIdle(ctx, sessionId) {
           await tasks.transition(root, record.taskId, target, patch);
           record.taskStatus = target;
         } else {
-          await tasks.transition(root, record.taskId, "review", patch);
+          await tasks.transition(root, record.taskId, "review", {
+            ...patch,
+            ...reviewPatchFor(task, patch.last_post_at, cfg),
+          });
           record.taskStatus = "review";
           await wakeReview(ctx, root, record.taskId);
         }
@@ -171,10 +249,13 @@ export async function onSessionIdle(ctx, sessionId) {
             : "idle";
         const patch = { last_post_seq: last.seq, idle_at: now() };
         if (record.lastPostAt) patch.last_post_at = record.lastPostAt;
+        if (target === "review") Object.assign(patch, reviewPatchFor(task, now(), cfg));
         await tasks.transition(root, record.taskId, target, patch);
         record.taskStatus = target;
         record.idle_at = now();
-        if (target === "review") await wakeReview(ctx, root, record.taskId);
+        if (target === "review") {
+          await wakeReview(ctx, root, record.taskId);
+        }
       }
     } catch {
       /* derived state only */

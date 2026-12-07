@@ -175,6 +175,26 @@ export function createAdmission({ ctx, store, tasks, config = {}, wake, digestCa
 
     const root = resolveRoot(cfg, event);
     if (!root) return refusal("board root not resolved", "Call board_attach(root) in the main session first.");
+
+    // A reviewer dispatch seats the child; it never admits or claims as a worker.
+    if (event.tool === "subagent" && String(input.agent || "") === "reviewer") {
+      const task =
+        typeof tasks.get === "function"
+          ? await tasks.get(root, parsed.taskId)
+          : tasks.list(root, {}).find((t) => t && t.id === parsed.taskId);
+      if (!task) return refusal("reviewer dispatch names an unknown task");
+      if (String(task.status) !== "review") return refusal("reviewer dispatch requires a task in review");
+      prunePending();
+      setPending(event.sessionID, {
+        taskId: parsed.taskId,
+        root,
+        worktreeId: (task.worktree && task.worktree.id) || parsed.worktreeId,
+        role: "reviewer",
+        at: Date.now(),
+      });
+      return { reviewer: true, role: "reviewer", taskId: parsed.taskId, root };
+    }
+
     // A valid dispatch with no task store cannot be admitted. Throw instead of
     // returning undefined (which hooks.js would treat as "admitted").
     const missing = [];

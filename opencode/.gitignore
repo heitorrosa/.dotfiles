@@ -1,3 +1,7 @@
 backups/
 node_modules/
 service.json
+*.log
+*.bak
+demo-agent.txt
+runtime-probe/

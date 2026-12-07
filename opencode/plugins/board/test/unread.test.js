@@ -17,11 +17,13 @@ const savedLogEnv = {
 };
 let logDir;
 beforeEach(() => {
+  delete globalThis.__BOARD_HOOKS_LIVE__;
   logDir = fs.mkdtempSync(path.join(os.tmpdir(), "unread-logs-"));
   process.env.BOARD_HOOK_TRACE_LOG = path.join(logDir, "hook-trace.log");
   process.env.BOARD_ADMISSION_LOG = path.join(logDir, "admission.log");
 });
 afterEach(() => {
+  delete globalThis.__BOARD_HOOKS_LIVE__;
   for (const [key, value] of Object.entries(savedLogEnv)) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;

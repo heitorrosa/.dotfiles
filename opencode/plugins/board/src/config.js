@@ -31,6 +31,7 @@ export const DEFAULT_CONFIG = {
   rate_limit_per_min: 6,
   rate_limit_burst: 3,
   wake_cooldown_ms: 60000,
+  review_wake: true,
 };
 
 const NUMERIC = [

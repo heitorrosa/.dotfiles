@@ -5,12 +5,14 @@
 import { appendFileSync } from "node:fs";
 import * as digest from "./digest.js";
 import { autoAttachSession } from "./tools.js";
+import { attachReviewerSession } from "./host/binding.js";
 const resultMod = await import(new URL("./admission/result.js?rev=" + Date.now(), import.meta.url).href);
 const { extractSessionId, completedResult } = resultMod;
 import { parseHeader } from "./ids.js";
 import { loadAdmission } from "./admission/index.js";
 import { readBind, writeBind, resetRootCache, sanitizeRoot } from "./tools/context.js";
 import { STATUS_NUDGE_TEXT } from "./gates/status-gate.js";
+import { pendingReviewsFor } from "./gates/review-policy.js";
 import { pendingSummary } from "./scheduler.js";
 import { lastReadSeq } from "./store.js";
 import { admissionLogPath, hookTraceLogPath } from "./load-state.js";
@@ -31,6 +33,28 @@ function traceHook(entry) {
     appendFileSync(hookTraceLogPath(), JSON.stringify(entry) + "\n");
   } catch {
     /* trace logging must never break the hook */
+  }
+}
+
+const REVIEW_GATE_LOG = "C:/Users/Administrator/.local/share/opencode/board/review-gate.log";
+const HOOK_LIFE_LOG = "C:/Users/Administrator/.local/share/opencode/board/hook-life.log";
+
+// Lifecycle log for registerHooks; must never throw or alter hook behaviour.
+function logHookLife(entry) {
+  try {
+    appendFileSync(HOOK_LIFE_LOG, JSON.stringify(entry) + "\n");
+  } catch {
+    /* instrumentation must never break the hook */
+  }
+}
+
+// Diagnostic log for the review gate: record every before-tool decision and
+// any swallowed error. Must never throw or alter gate behaviour.
+function logReviewGate(entry) {
+  try {
+    appendFileSync(REVIEW_GATE_LOG, JSON.stringify(entry) + "\n");
+  } catch {
+    /* instrumentation must never break the hook */
   }
 }
 
@@ -60,6 +84,13 @@ export function isDispatch(event) {
     if (seen >= 5) break;
   }
   return false;
+}
+
+// A reviewer dispatch carries the target agent on the tool input, not on the
+// calling event.agent (which is the dispatcher's own agent).
+export function isReviewerSubagent(event) {
+  if (!event || event.tool !== "subagent") return false;
+  return String((event.input && event.input.agent) || "") === "reviewer";
 }
 
 function logAdmissionInfo(sid, root, via) {
@@ -133,6 +164,19 @@ export function appendText(result, text) {
 }
 
 export async function registerHooks(ctx, deps) {
+  logHookLife({ t: new Date().toISOString(), pid: process.pid, ev: "registerHooks-enter", trace: true });
+  // Hooks are process-global: once a setup is live, a second setup (hot reload
+  // re-running index.js) must leave the first registration untouched, else its
+  // disposal removes the only live pair and no events are delivered.
+  if (globalThis.__BOARD_HOOKS_LIVE__) {
+    logHookLife({
+      t: new Date().toISOString(),
+      pid: process.pid,
+      ev: "register-skip",
+      live: globalThis.__BOARD_HOOKS_LIVE__,
+    });
+    return { dispose() {}, registrations: [], abort() {} };
+  }
   traceHook({ t: new Date().toISOString(), pid: process.pid, phase: "register", loadedAt: Date.now() });
   const {
     config,
@@ -229,17 +273,25 @@ export async function registerHooks(ctx, deps) {
       const root = entry.root || rootFor(sid);
       if (!root) return;
       try {
-        await tasks.bindSession(root, entry.taskId, sid);
-        await tasks.attach(root, entry.taskId, sid);
-        // Same bind-map write as ensureAttachedFromResult so the child resolves.
-        try {
-          const bind = readBind(store);
-          bind[sanitizeRoot(sid)] = root;
-          writeBind(store, bind);
-          resetRootCache(root);
-          knownRoots.add(root);
-        } catch (e) {
-          log("bind write in deterministic attach failed", String((e && e.message) || e));
+        if (entry.role === "reviewer") {
+          const seated = await attachReviewerSession(
+            { ctx, store, tasks, liveness, config },
+            { root, taskId: entry.taskId, sessionID: sid },
+          );
+          if (!seated.ok) log("deterministic reviewer attach failed", String(seated.error || "failed"));
+        } else {
+          await tasks.bindSession(root, entry.taskId, sid);
+          await tasks.attach(root, entry.taskId, sid);
+          // Same bind-map write as ensureAttachedFromResult so the child resolves.
+          try {
+            const bind = readBind(store);
+            bind[sanitizeRoot(sid)] = root;
+            writeBind(store, bind);
+            resetRootCache(root);
+            knownRoots.add(root);
+          } catch (e) {
+            log("bind write in deterministic attach failed", String((e && e.message) || e));
+          }
         }
         log("deterministic attach " + sid + " <- " + ancestor + " task " + entry.taskId);
       } catch (e) {
@@ -281,14 +333,66 @@ export async function registerHooks(ctx, deps) {
     return null;
   };
 
+  // Worker identity wins over reviewer identity; the callers that need a task
+  // object read `.task`, the review gate reads `.role` too.
+  const matchTask = (all, sid) => {
+    if (!Array.isArray(all)) return null;
+    const worker = all.find((t) => t && t.session_id === sid);
+    if (worker) return { task: worker, role: "worker" };
+    const reviewer = all.find(
+      (t) =>
+        t &&
+        (String(t.reviewer_session_id || "") === sid ||
+          (Array.isArray(t.reviewer_session_ids) && t.reviewer_session_ids.map(String).includes(sid))),
+    );
+    return reviewer ? { task: reviewer, role: "reviewer" } : null;
+  };
+
   const taskForSessionID = (sessionID) => {
-    const root = rootFor(sessionID);
-    if (!root) return null;
-    try {
-      return tasks.list(root, {}).find((t) => t && t.session_id === String(sessionID)) || null;
-    } catch {
-      return null;
+    const sid = String(sessionID || "");
+    const root = rootFor(sid);
+    if (root) {
+      let all;
+      try {
+        all = tasks.list(root, {});
+      } catch {
+        all = null;
+      }
+      const hit = matchTask(all, sid);
+      if (hit) return hit;
     }
+    // Identity fallback: a worker can have a task before its bind exists, so
+    // rootFor is null (or points at another root). Scan every known root; on a
+    // match bind the session so later calls take the fast path above.
+    let roots = [];
+    try {
+      roots = typeof rootsFromStore === "function" ? rootsFromStore() : [];
+    } catch {
+      roots = [];
+    }
+    for (const candidate of Array.isArray(roots) ? roots : []) {
+      if (!candidate || candidate === root) continue;
+      let all;
+      try {
+        all = tasks.list(candidate, {});
+      } catch {
+        continue;
+      }
+      const hit = matchTask(all, sid);
+      if (!hit) continue;
+      try {
+        const bind = readBind(store);
+        bind[sanitizeRoot(sid)] = candidate;
+        if (store && typeof store.writeBind === "function") store.writeBind(bind);
+        else writeBind(store, bind);
+        resetRootCache(candidate);
+        knownRoots.add(candidate);
+      } catch (e) {
+        log("bind write in identity fallback failed", String((e && e.message) || e));
+      }
+      return hit;
+    }
+    return null;
   };
 
   // Reload-safe attach: index.js is not re-evaluated on hot reload, so the
@@ -336,6 +440,31 @@ export async function registerHooks(ctx, deps) {
     }
   };
 
+  // Review debt visible to this session: its own review or reviews on tasks it
+  // dispatched. Rides board_* results, never a chat wake (see review_wake).
+  const reviewDebtLine = (root, sessionID) => {
+    if (!root || !sessionID) return null;
+    let all;
+    try {
+      all = tasks.list(root, {});
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(all)) return null;
+    const debt = all.filter((t) => t && String(t.status) === "review");
+    if (debt.length === 0) return null;
+    const owned = [];
+    const self = taskForSessionID(sessionID);
+    if (self && self.task && self.task.id) owned.push(String(self.task.id));
+    const { own } = pendingReviewsFor(debt, String(sessionID));
+    const ids = [...owned, ...own];
+    if (ids.length === 0) return null;
+    const picked = debt.filter((t) => ids.includes(String(t.id)));
+    const timeOf = (t) => Number(t.created_at || t.updated_at || 0) || 0;
+    const oldest = picked.reduce((a, b) => (timeOf(a) <= timeOf(b) ? a : b));
+    return `\n\n[board] ${picked.length} review(s) awaiting verdict; oldest ${oldest.id}. Post board_verdict or dispatch the reviewer.`;
+  };
+
   // ── tool hooks ──────────────────────────────────────────────────────────
   const beforeRegistration = await ctx.tool.hook("execute.before", async (event) => {
     traceHook({
@@ -350,12 +479,35 @@ export async function registerHooks(ctx, deps) {
       if (!event) return;
       await deterministicAttach(event);
       const gateVerdict = reviewGate.beforeTool(event, taskForSessionID(event.sessionID));
+      const identity = taskForSessionID(event.sessionID);
+      logReviewGate({
+        t: new Date().toISOString(),
+        tool: event.tool,
+        sid: event.sessionID,
+        identity: identity
+          ? {
+              id: identity.task && identity.task.id,
+              role: identity.role,
+              status: identity.task && identity.task.status,
+              review_state: identity.task && identity.task.review_state,
+              session_id: identity.task && identity.task.session_id,
+            }
+          : null,
+        blocked: !!(gateVerdict && gateVerdict.block),
+      });
       if (gateVerdict && gateVerdict.block) {
         event.blocked = true;
         event.blockReason = String(gateVerdict.content || "blocked by review gate");
         throw toolError(event.blockReason);
       }
     } catch (e) {
+      logReviewGate({
+        t: new Date().toISOString(),
+        tool: event && event.tool,
+        sid: event && event.sessionID,
+        error: String((e && e.message) || e),
+        isToolError: e instanceof ToolError,
+      });
       if (e instanceof ToolError) throw e;
       log("review gate failed", String((e && e.message) || e));
     }
@@ -422,7 +574,8 @@ export async function registerHooks(ctx, deps) {
       }
       // Status gate runs last, after review gate and admission. It allows
       // board_post and every read-only tool, so a blocked lane can still report.
-      const statusTask = taskForSessionID(event.sessionID);
+      const statusIdentity = taskForSessionID(event.sessionID);
+      const statusTask = statusIdentity && statusIdentity.task;
       const statusVerdict = statusGate.beforeTool(event, statusTask);
       if (statusVerdict && statusVerdict.block) {
         event.blocked = true;
@@ -444,13 +597,26 @@ export async function registerHooks(ctx, deps) {
       tool: event && event.tool,
       sid: event && event.sessionID,
     });
+    let reviewFooterAdded = false;
     try {
       reviewGate.afterTool(event);
     } catch (e) {
       log("review gate.afterTool failed", String((e && e.message) || e));
     }
     try {
-      if (isDispatch(event)) {
+      if (isDispatch(event) && isReviewerSubagent(event)) {
+        const root = rootFor(event.sessionID);
+        const input = event.input || {};
+        const parsed = parseHeader(typeof input.prompt === "string" ? input.prompt : "");
+        const sessionId = extractSessionId(event.result);
+        if (root && parsed && parsed.ok && sessionId && event.status !== "failed") {
+          const seated = await attachReviewerSession(
+            { ctx, store, tasks, liveness, config },
+            { root, taskId: parsed.taskId, sessionID: sessionId },
+          );
+          if (!seated.ok) log("reviewer attach after subagent", String(seated.error || "failed"));
+        }
+      } else if (isDispatch(event)) {
         const root = rootFor(event.sessionID);
         await ensureAttachedFromResult(event, root);
         const bound = await admission.afterTool({ ...event, root });
@@ -523,9 +689,27 @@ export async function registerHooks(ctx, deps) {
       log("notice failed", String((e && e.message) || e));
     }
     try {
+      // Review debt rides board_* results so the nudge never appears as a chat
+      // message; review_wake (off by default) is the only chat path.
+      if (
+        event &&
+        typeof event.tool === "string" &&
+        event.tool.startsWith("board_") &&
+        event.status === "completed" &&
+        event.result
+      ) {
+        const root = rootFor(event.sessionID);
+        const line = reviewDebtLine(root, String(event.sessionID || ""));
+        if (line) reviewFooterAdded = appendText(event.result, line);
+      }
+    } catch (e) {
+      log("review footer failed", String((e && e.message) || e));
+    }
+    try {
       // Pending reminders ride board_* tool results as a footer, so they never
       // appear as a chat message. Rate is the pending_nudge_ms age threshold.
       if (
+        !reviewFooterAdded &&
         event &&
         typeof event.tool === "string" &&
         event.tool.startsWith("board_") &&
@@ -557,7 +741,7 @@ export async function registerHooks(ctx, deps) {
           const lastRead = lastReadSeq(board, sessionID);
           const task = taskForSessionID(sessionID);
           const targets = new Set([sessionID]);
-          if (task && task.id) targets.add(String(task.id));
+          if (task && task.task && task.task.id) targets.add(String(task.task.id));
           const unread = (board.messages || []).filter(
             (m) => m && Number(m.seq) > lastRead && targets.has(String(m.to)),
           );
@@ -635,6 +819,9 @@ export async function registerHooks(ctx, deps) {
       /* fail-open: board errors never break model calls */
     }
   });
+
+  // All three hooks are live; mark the process so a re-setup is a no-op.
+  globalThis.__BOARD_HOOKS_LIVE__ = { pid: process.pid, at: Date.now() };
 
   // ── events -> liveness.ingest ───────────────────────────────────────────
   const controller = new AbortController();

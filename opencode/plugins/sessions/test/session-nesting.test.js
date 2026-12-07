@@ -319,6 +319,44 @@ test("S1i session_prompt clears an injected parent via update", async () => {
   }
 });
 
+// S1j: an absent args.directory defaults to the caller's directory, not the server cwd.
+test("S1j session_prompt defaults the child directory to the caller's directory", async () => {
+  const dir = tempDir();
+  const callerDir = tempDir();
+  const host = makeHost({
+    sessions: [{ id: "ses_root", parentID: null, agent: "asuka", title: "Root", directory: callerDir }],
+  });
+  const { run, cleanup } = await boot(host, dir, { sessionID: "ses_root" });
+  try {
+    const out = await run("session_prompt", { text: "caller dir", notify: false });
+    const value = JSON.parse(out.content);
+    assert.equal(value.created, true);
+    assert.equal(host.calls.create[0].location.directory, path.resolve(callerDir));
+    assert.notEqual(host.calls.create[0].location.directory, process.cwd());
+  } finally {
+    cleanup();
+  }
+});
+
+// S1k: an explicit args.directory beats the caller's directory.
+test("S1k session_prompt honours an explicit directory over the caller's", async () => {
+  const dir = tempDir();
+  const callerDir = tempDir();
+  const explicitDir = tempDir();
+  const host = makeHost({
+    sessions: [{ id: "ses_root", parentID: null, agent: "asuka", title: "Root", directory: callerDir }],
+  });
+  const { run, cleanup } = await boot(host, dir, { sessionID: "ses_root" });
+  try {
+    const out = await run("session_prompt", { text: "explicit dir", directory: explicitDir, notify: false });
+    const value = JSON.parse(out.content);
+    assert.equal(value.created, true);
+    assert.equal(host.calls.create[0].location.directory, path.resolve(explicitDir));
+  } finally {
+    cleanup();
+  }
+});
+
 // S2: a known child is prompted in place; create is not called and parentID is fine.
 test("S2 session_prompt on a known child does not create and does not refuse", async () => {
   const dir = tempDir();
