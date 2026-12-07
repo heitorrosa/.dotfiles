@@ -17,11 +17,13 @@ const savedLogEnv = {
 };
 let logDir;
 beforeEach(() => {
+  delete globalThis.__BOARD_HOOKS_LIVE__;
   logDir = fs.mkdtempSync(path.join(os.tmpdir(), "hooks-logs-"));
   process.env.BOARD_HOOK_TRACE_LOG = path.join(logDir, "hook-trace.log");
   process.env.BOARD_ADMISSION_LOG = path.join(logDir, "admission.log");
 });
 afterEach(() => {
+  delete globalThis.__BOARD_HOOKS_LIVE__;
   for (const [key, value] of Object.entries(savedLogEnv)) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -43,6 +45,7 @@ function harness({ reviewGate, admission, statusGate } = {}) {
   const calls = [];
   const hookFns = {};
   let disposer = null;
+  let hookCalls = 0;
   const fakeAdmission =
     admission ||
     {
@@ -56,12 +59,14 @@ function harness({ reviewGate, admission, statusGate } = {}) {
   const ctx = {
     tool: {
       hook: async (name, fn) => {
+        hookCalls += 1;
         hookFns[name] = fn;
         return { dispose: async () => {} };
       },
     },
     session: {
       hook: async (name, fn) => {
+        hookCalls += 1;
         hookFns[name] = fn;
         return { dispose: async () => {} };
       },
@@ -111,7 +116,7 @@ function harness({ reviewGate, admission, statusGate } = {}) {
     resolveRootSync: () => "root1",
     toolError: FakeToolError,
   };
-  return { ctx, deps, calls, hookFns, disposer: () => disposer && disposer() };
+  return { ctx, deps, calls, hookFns, get hookCalls() { return hookCalls; }, disposer: () => disposer && disposer() };
 }
 
 test("hooks: isDispatch recognizes session_prompt bodies in input.text", () => {
@@ -191,8 +196,11 @@ test("hooks: status gate runs last", async () => {
 
 test("hooks: a review block still allows board_verdict", async () => {
   const reviewGate = createReviewGate();
-  reviewGate.note("ses_1", "[board] REVIEW READY t-1");
   const { ctx, deps, calls, hookFns } = harness({ reviewGate });
+  deps.tasks = {
+    list: () => [{ session_id: "ses_1", id: "t-1", status: "review", review_state: "requested" }],
+    get: () => null,
+  };
   await registerHooks(ctx, deps);
 
   const event = { tool: "board_verdict", sessionID: "ses_1", input: { task_id: "t-1" } };
@@ -202,12 +210,15 @@ test("hooks: a review block still allows board_verdict", async () => {
   assert.notEqual(event.blocked, true);
 });
 
-test("hooks: terminal task with pending review is not blocked, running task is", async () => {
+test("hooks: terminal task with pending review is not blocked, review task is", async () => {
   const run = async (status) => {
+    delete globalThis.__BOARD_HOOKS_LIVE__;
     const reviewGate = createReviewGate();
-    reviewGate.note("ses_1", "[board] REVIEW READY t-1");
     const { ctx, deps, hookFns } = harness({ reviewGate });
-    deps.tasks = { list: () => [{ session_id: "ses_1", id: "t-1", status }], get: () => null };
+    deps.tasks = {
+      list: () => [{ session_id: "ses_1", id: "t-1", status, review_state: "requested" }],
+      get: () => null,
+    };
     await registerHooks(ctx, deps);
     const event = { tool: "subagent", sessionID: "ses_1", input: {} };
     let refused = false;
@@ -220,15 +231,75 @@ test("hooks: terminal task with pending review is not blocked, running task is",
     return { refused, event };
   };
 
-  for (const status of ["done", "cancelled", "failed"]) {
+  for (const status of ["done", "cancelled", "failed", "running"]) {
     const { refused, event } = await run(status);
-    assert.equal(refused, false, `terminal status ${status} must not block`);
+    assert.equal(refused, false, `status ${status} is not in review and must not block`);
     assert.notEqual(event.blocked, true);
   }
 
-  const { refused, event } = await run("running");
-  assert.equal(refused, true, "non-terminal task with pending review must block");
+  const { refused, event } = await run("review");
+  assert.equal(refused, true, "a task in pending review must block");
   assert.equal(event.blocked, true);
+});
+
+test("hooks: identity falls back to store roots when rootFor is null", async () => {
+  const reviewGate = createReviewGate();
+  const { ctx, deps, hookFns } = harness({ reviewGate });
+  let written = null;
+  deps.config = { root: null };
+  deps.resolveRootSync = () => null;
+  deps.rootsFromStore = () => ["rootX", "rootY"];
+  deps.store = { writeBind: (bind) => { written = bind; } };
+  deps.tasks = {
+    list: (root) =>
+      root === "rootY"
+        ? [{ id: "t-1", session_id: "ses_orphan", status: "review", review_state: "requested" }]
+        : [],
+    get: () => null,
+  };
+  await registerHooks(ctx, deps);
+
+  const event = { tool: "edit", sessionID: "ses_orphan", input: {} };
+  await assert.rejects(() => hookFns["execute.before"](event), (e) => e instanceof FakeToolError);
+
+  assert.equal(event.blocked, true);
+  assert.match(event.blockReason, /REVIEW REQUIRED/);
+  assert.ok(written && written.ses_orphan === "rootY", "fallback must bind the session to its root");
+});
+
+test("hooks: identity fallback resolves a reviewer seat and blocks mutation", async () => {
+  const reviewGate = createReviewGate();
+  const { ctx, deps, hookFns } = harness({ reviewGate });
+  deps.config = { root: null };
+  deps.resolveRootSync = () => null;
+  deps.rootsFromStore = () => ["rootX"];
+  deps.tasks = {
+    list: (root) =>
+      root === "rootX"
+        ? [{ id: "t-2", status: "review", reviewer_session_ids: ["ses_rev"] }]
+        : [],
+    get: () => null,
+  };
+  await registerHooks(ctx, deps);
+
+  const event = { tool: "write", sessionID: "ses_rev", input: {} };
+  await assert.rejects(() => hookFns["execute.before"](event), (e) => e instanceof FakeToolError);
+  assert.equal(event.blocked, true);
+  assert.match(event.blockReason, /REVIEWER SEAT/);
+});
+
+test("hooks: identity fallback with no match returns null without blocking", async () => {
+  const reviewGate = createReviewGate();
+  const { ctx, deps, hookFns } = harness({ reviewGate });
+  deps.config = { root: null };
+  deps.resolveRootSync = () => null;
+  deps.rootsFromStore = () => ["rootX"];
+  deps.tasks = { list: () => [], get: () => null };
+  await registerHooks(ctx, deps);
+
+  const event = { tool: "edit", sessionID: "ses_none", input: {} };
+  await hookFns["execute.before"](event);
+  assert.notEqual(event.blocked, true);
 });
 
 test("hooks: a non-subagent tool with a header prompt is admitted", async () => {
@@ -294,6 +365,19 @@ test("hooks: admission unavailable refuses the subagent call", async () => {
   );
   assert.equal(event.blocked, true);
   assert.equal(event.blockReason, ADMISSION_UNAVAILABLE);
+});
+
+test("hooks: a second registerHooks in the same process is a no-op", async () => {
+  const h = harness();
+  const first = await registerHooks(h.ctx, h.deps);
+  const second = await registerHooks(h.ctx, h.deps);
+
+  assert.equal(h.hookCalls, 3, "one setup registers execute.before, execute.after, and context");
+  assert.equal(first.registrations.length, 3, "the first setup's registrations stay live");
+  assert.equal(typeof second.dispose, "function", "the skipped setup returns a no-op dispose");
+  await second.dispose();
+  assert.equal(h.hookCalls, 3, "the no-op dispose registers or disposes nothing");
+  assert.equal(first.registrations.length, 3, "the first setup's registrations survive the no-op dispose");
 });
 
 test("hooks: returns registrations and an abort function", async () => {
@@ -602,6 +686,27 @@ test("hooks: board_* tool result gets the pending footer", async () => {
   assert.ok(result.content.endsWith("\n\n[board] 1 pending task(s); post a verdict or resume them."));
 });
 
+test("hooks: board_* tool result gets the review-debt footer once", async () => {
+  const old = Date.now() - 11 * 60000;
+  const { ctx, deps, hookFns } = pendingHarness({
+    list: [
+      { id: "t-new", status: "review", review_state: "requested", session_id: "ses_1", created_at: Date.now() - 60000 },
+      { id: "t-old", status: "review", review_state: "requested", session_id: "ses_1", created_at: old },
+    ],
+  });
+  await registerHooks(ctx, deps);
+  const result = { content: "ok" };
+  await hookFns["execute.after"]({
+    tool: "board_task_list",
+    sessionID: "ses_1",
+    status: "completed",
+    result,
+  });
+  const line = "\n\n[board] 2 review(s) awaiting verdict; oldest t-old. Post board_verdict or dispatch the reviewer.";
+  assert.ok(result.content.endsWith(line));
+  assert.equal(result.content.split("review(s) awaiting verdict").length - 1, 1);
+});
+
 test("hooks: non-board tools never get the pending footer", async () => {
   const old = Date.now() - 120_000;
   const { ctx, deps, hookFns } = pendingHarness({
@@ -622,6 +727,7 @@ test("hooks: no footer when the count is zero or the nudge is off", async () => 
   const fresh = pendingHarness({
     list: [{ id: "t1", status: "ready", updated_at: Date.now() }],
   });
+  delete globalThis.__BOARD_HOOKS_LIVE__;
   await registerHooks(fresh.ctx, fresh.deps);
   const result = { content: "task list" };
   await fresh.hookFns["execute.after"]({
@@ -636,6 +742,7 @@ test("hooks: no footer when the count is zero or the nudge is off", async () => 
     list: [{ id: "t1", status: "ready", updated_at: 1 }],
     pending_nudge_ms: 0,
   });
+  delete globalThis.__BOARD_HOOKS_LIVE__;
   await registerHooks(off.ctx, off.deps);
   const offResult = { content: "task list" };
   await off.hookFns["execute.after"]({
@@ -703,5 +810,61 @@ test("hooks: a child's first call attaches the parent's pending dispatch", async
   assert.equal(current.attached, true);
   assert.equal(getPending("ses_parent"), null, "the pending entry must be consumed");
   assert.equal(deps.store.readBind().ses_child, "root1", "the child bind must be written");
+});
+
+function reviewAutoHarness(overrides = {}) {
+  const reviewGate = createReviewGate({ log: () => {} });
+  const h = harness({ reviewGate });
+  const created = [];
+  const tasks = [
+    {
+      id: "t1",
+      title: "Work one",
+      status: "review",
+      review_state: "requested",
+      review_mode: "subagent",
+      session_id: "ses_child",
+      parent_task_id: null,
+      ...overrides.task,
+    },
+  ];
+  h.deps.tasks = {
+    list: () => tasks,
+    get: (_root, id) => tasks.find((t) => t.id === id) || null,
+    async create(root, args) {
+      const task = { ...args, id: "t-review", status: "ready", root };
+      created.push({ root, args, task });
+      tasks.push(task);
+      return task;
+    },
+  };
+  h.reviewGate = reviewGate;
+  h.created = created;
+  h.tasks = tasks;
+  return h;
+}
+
+const resultPost = {
+  tool: "board_post",
+  sessionID: "ses_parent",
+  taskId: "t1",
+  input: { type: "RESULT", content: "done" },
+  result: { content: "done" },
+  status: "completed",
+};
+
+test("hooks: a RESULT no longer auto-creates a reviewer task", async () => {
+  const h = reviewAutoHarness();
+  await registerHooks(h.ctx, h.deps);
+
+  await h.hookFns["execute.after"]({ ...resultPost });
+
+  assert.equal(h.created.length, 0, "no reviewer task is created automatically");
+  const blocked = h.reviewGate.beforeTool(
+    { sessionID: "ses_child", tool: "subagent", input: {} },
+    h.tasks[0],
+  );
+  assert.equal(blocked.block, true, "the review gate still blocks the parent");
+  assert.doesNotMatch(blocked.content, /is ready to dispatch/);
 });
 

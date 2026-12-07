@@ -38,7 +38,7 @@ src/index.js          Plugin entry: loadConfig, BoardStore, worktrees,
    ├── hooks.js        registerHooks: execute.before, execute.after, context,
    │                   event stream; returns { registrations, abort }.
    ├── gates/review-gate.js  Review state machine (block until verdict).
-   ├── gates/review-policy.js normalizeReview + REVIEW_NOTE_RE + reviewWakeText.
+   ├── gates/review-policy.js normalizeReview, pendingReviewsFor (review debt derived from task state), reviewWakeText.
    ├── gates/status-gate.js  Status cadence state machine.
    ├── tools.js        Barrel (11 lines): named re-exports of tools/* and
    │                   host/binding/ids helpers; exports registerTools.

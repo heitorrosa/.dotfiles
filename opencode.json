@@ -4,8 +4,7 @@
   "plugins": [
     "superpowers@git+https://github.com/obra/superpowers.git",
     "billion-context",
-    "@dietrichgebert/ponytail",
-    "./plugins/gui"
+    "@dietrichgebert/ponytail"
   ],
   "default_agent": "asuka",
   "experimental": {
@@ -62,14 +61,6 @@
       "context7": {
         "type": "remote",
         "url": "https://mcp.context7.com/mcp"
-      },
-      "sequential-thinking": {
-        "type": "local",
-        "command": [
-          "npx",
-          "-y",
-          "@modelcontextprotocol/server-sequential-thinking"
-        ]
       },
       "grep_app": {
         "type": "remote",

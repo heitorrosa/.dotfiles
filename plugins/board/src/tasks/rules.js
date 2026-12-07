@@ -18,6 +18,9 @@ export const STATUSES = [
 
 export const WORKSPACES = ["git", "read", "direct", "shadow"];
 
+export const REVIEW_STATES = ["none", "requested", "active", "verdict_sent", "rework"];
+export const REVIEW_MODES = ["none", "self", "subagent"];
+
 export const TERMINAL = new Set(["done", "failed", "dropped", "cancelled"]);
 export const SLOT_STATUSES = new Set(["dispatching", "running"]);
 // A child in any of these states still has work in flight and must keep its
@@ -58,6 +61,79 @@ export function childrenOf(state, id) {
     if (child.parent_task_id != null && String(child.parent_task_id) === parent) out.push(child);
   }
   return out;
+}
+
+/**
+ * Backfill the review model fields on every task. Idempotent; unknown
+ * review_state/review_mode values fall back to "none".
+ */
+export function applyReviewDefaults(task) {
+  if (!task || typeof task !== "object") return task;
+  if (!REVIEW_STATES.includes(task.review_state)) task.review_state = "none";
+  if (task.reviewer_session_id === undefined) task.reviewer_session_id = null;
+  if (!Array.isArray(task.reviewer_session_ids)) task.reviewer_session_ids = [];
+  const round = Number(task.review_round);
+  task.review_round = Number.isFinite(round) && round >= 0 ? Math.floor(round) : 0;
+  for (const key of ["review_requested_at", "review_started_at", "review_deadline_at"]) {
+    if (task[key] === undefined) task[key] = null;
+  }
+  if (!REVIEW_MODES.includes(task.review_mode)) task.review_mode = "none";
+  return task;
+}
+
+function pushSeat(source, sessionId) {
+  if (sessionId == null || sessionId === "") return;
+  const id = String(sessionId);
+  if (!source.reviewer_session_ids.includes(id)) source.reviewer_session_ids.push(id);
+}
+
+/**
+ * Fold legacy kind=review rows into the seat of the task under review. A
+ * review row is never kept as a live task: after its reviewer seat is merged
+ * it is cancelled, and a review row with no surviving source is cancelled too.
+ * Never creates a row. Runs only on non-terminal rows, so it is idempotent.
+ */
+export function migrateLegacyReviews(state) {
+  if (!state || !state.tasks || !Array.isArray(state.order)) return state;
+  for (const id of state.order) {
+    const task = state.tasks[id];
+    if (!task || task.kind !== "review") continue;
+    if (TERMINAL.has(task.status)) continue;
+
+    const sourceId = task.review_of != null ? String(task.review_of) : null;
+    const source = sourceId ? state.tasks[sourceId] : null;
+    if (source && source !== task) {
+      applyReviewDefaults(source);
+      pushSeat(source, task.session_id);
+      for (const sid of Array.isArray(task.session_ids) ? task.session_ids : []) pushSeat(source, sid);
+
+      const started = Boolean(task.started_at) || ["dispatching", "running", "idle", "waiting"].includes(task.status);
+      const wanted = started ? "active" : "requested";
+      const current = source.review_state;
+      if (current === "none" || current === "requested") source.review_state = wanted;
+      if (source.reviewer_session_id == null && task.session_id != null) {
+        source.reviewer_session_id = String(task.session_id);
+      }
+      if (source.review_requested_at == null) {
+        source.review_requested_at = task.created_at != null ? task.created_at : task.review_requested_at ?? null;
+      }
+      if (started && source.review_started_at == null) {
+        source.review_started_at = task.started_at != null ? task.started_at : task.review_started_at ?? null;
+      }
+      if (source.review_deadline_at == null) {
+        source.review_deadline_at = task.deadline_at != null ? task.deadline_at : task.review_deadline_at ?? null;
+      }
+      const legacyRound = Number(task.review_round ?? task.rounds);
+      if (Number.isFinite(legacyRound) && legacyRound > source.review_round) {
+        source.review_round = Math.floor(legacyRound);
+      }
+      if (source.review_mode === "none" && REVIEW_MODES.includes(task.review_mode) && task.review_mode !== "none") {
+        source.review_mode = task.review_mode;
+      }
+    }
+    task.status = "cancelled";
+  }
+  return state;
 }
 
 export function doneDeps(state, deps) {

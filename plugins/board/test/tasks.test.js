@@ -8,16 +8,17 @@ import { BoardStore } from "../src/store.js";
 import { TaskService } from "../src/tasks/index.js";
 import { taskCreateTool, hooksStale, HOOKS_STALE_WARNING } from "../src/tools/tasks.js";
 import { markLoaded } from "../src/load-state.js";
+import { sanitize } from "../src/ids.js";
 
 const ROOT = "swarm-tasks-attach";
 
-function fixture(t) {
+function fixture(t, maxWorkers = 3) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-tasks-attach-"));
   t.after(() => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
   const store = new BoardStore({ dir });
-  const tasks = new TaskService({ store, config: { max_workers: 3 } });
+  const tasks = new TaskService({ store, config: { max_workers: maxWorkers } });
   return { store, tasks };
 }
 
@@ -81,6 +82,40 @@ test("board_task_create warns while hooks.js is newer than the loaded module", a
   assert.equal(fresh.warning, undefined);
 });
 
+test("descendant-aware admission: P->A->5 children fills P's tree", async (t) => {
+  // P is the root session; A and Q are bound participants.
+  const R = "sesP";
+  const { store, tasks } = fixture(t, 5);
+  store.writeBind({ [sanitize("sesQ")]: R });
+
+  // P dispatches A, then A runs as its own session.
+  const a = await tasks.create(R, { title: "A" });
+  assert.equal((await tasks.admit(R, a.header, "sesP")).ok, true);
+  await tasks.bindSession(R, a.id, "sesA");
+
+  // A dispatches 5 children of its own.
+  for (let i = 0; i < 5; i += 1) {
+    const kid = await tasks.create(R, { title: `k${i}`, parent_task_id: a.id });
+    assert.equal((await tasks.admit(R, kid.header, "sesA")).ok, true, `child ${i} admitted`);
+  }
+
+  // P's subtree now holds A + 5 grandchildren = 6, so a 6th under A is refused.
+  const sixth = await tasks.create(R, { title: "k6", parent_task_id: a.id });
+  const refused = await tasks.admit(R, sixth.header, "sesA");
+  assert.equal(refused.ok, false);
+  assert.match(refused.reason, /worker slots are full, wait for a RESULT/);
+
+  // Transitive count: P's own admission sees the grandchildren via sesA.
+  const p6 = await tasks.create(R, { title: "p6", parent_task_id: a.id });
+  const pRefused = await tasks.admit(R, p6.header, "sesP");
+  assert.equal(pRefused.ok, false, "P's tree is full through descendants");
+  assert.match(pRefused.reason, /worker slots are full, wait for a RESULT/);
+
+  // An unrelated caller Q is unaffected.
+  const q = await tasks.create(R, { title: "q" });
+  assert.equal((await tasks.admit(R, q.header, "sesQ")).ok, true);
+});
+
 test("create persists parent_task_id for any task", async (t) => {
   const { store, tasks } = fixture(t);
   const rootTask = await tasks.create(ROOT, { title: "root" });
@@ -91,3 +126,65 @@ test("create persists parent_task_id for any task", async (t) => {
   const state = store.readTasks(ROOT);
   assert.equal(state.tasks[child.id].parent_task_id, rootTask.id);
 });
+
+const REVIEW_FIELDS = [
+  "review_state",
+  "reviewer_session_id",
+  "reviewer_session_ids",
+  "review_requested_at",
+  "review_started_at",
+  "review_round",
+  "review_deadline_at",
+  "review_mode",
+];
+
+test("create seeds the review model fields", async (t) => {
+  const { tasks } = fixture(t);
+  const task = await tasks.create(ROOT, { title: "model-defaults" });
+
+  assert.equal(task.review_state, "none");
+  assert.equal(task.reviewer_session_id, null);
+  assert.deepEqual(task.reviewer_session_ids, []);
+  assert.equal(task.review_requested_at, null);
+  assert.equal(task.review_started_at, null);
+  assert.equal(task.review_round, 0);
+  assert.equal(task.review_deadline_at, null);
+  assert.equal(task.review_mode, "none");
+});
+
+test("create ignores legacy kind/review_of and never refuses depth", async (t) => {
+  const { tasks } = fixture(t);
+  const work = await tasks.create(ROOT, { title: "work" });
+  const review = await tasks.create(ROOT, {
+    title: "review",
+    parent_task_id: work.id,
+    kind: "review",
+    review_of: work.id,
+  });
+
+  assert.equal(review.parent_task_id, work.id);
+  assert.equal("kind" in review, false);
+  assert.equal("review_of" in review, false);
+
+  // No REVIEW DEPTH refusal: a child of a legacy kind=review task is allowed.
+  const nested = await tasks.create(ROOT, { title: "nested", parent_task_id: review.id, kind: "review" });
+  assert.ok(nested.id);
+});
+
+test("review model fields persist and come back from list/get", async (t) => {
+  const { store, tasks } = fixture(t);
+  const task = await tasks.create(ROOT, { title: "persist", review_mode: "self" });
+
+  const row = store.readTasks(ROOT).tasks[task.id];
+  assert.equal(row.review_state, "none");
+  assert.equal(row.review_mode, "self");
+  for (const key of REVIEW_FIELDS) assert.deepEqual(row[key], task[key], key);
+
+  const fetched = tasks.get(ROOT, task.id);
+  const listed = tasks.list(ROOT).find((item) => item.id === task.id);
+  for (const key of REVIEW_FIELDS) {
+    assert.deepEqual(fetched[key], task[key], `get ${key}`);
+    assert.deepEqual(listed[key], task[key], `list ${key}`);
+  }
+});
+

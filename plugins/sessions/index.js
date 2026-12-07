@@ -558,7 +558,18 @@ function makeTools({ ctx, config, promotedStore, watchIdle, unwatchIdle }) {
       const defaultAgent = (process.env.OPENCODE_ORCHESTRATOR_AGENT || "asuka").trim() || "asuka";
       const agent = forceAgent ? defaultAgent : (str(args.agent).trim() || defaultAgent);
       const title = args.title ? String(args.title) : text.slice(0, 60);
-      const directory = args.directory ? path.resolve(String(args.directory)) : process.cwd();
+      // Default the child to the caller's directory, not the server cwd: a
+      // mismatched directory lands the session on another per-directory server
+      // run with an older plugin instance, so board hooks/gates never fire.
+      let directory = args.directory ? path.resolve(String(args.directory)) : null;
+      if (!directory && callerID && typeof api.get === "function") {
+        try {
+          const caller = unwrapSession(await api.get({ sessionID: callerID }));
+          const d = caller && (caller.directory || (caller.location && caller.location.directory));
+          if (d) directory = path.resolve(String(d));
+        } catch { /* fall back to cwd */ }
+      }
+      if (!directory) directory = process.cwd();
 
       let created;
       try {

@@ -25,6 +25,16 @@ function dueTask(over = {}) {
   };
 }
 
+function reviewTask(over = {}) {
+  return {
+    id: "t-order",
+    status: "review",
+    review_state: "requested",
+    session_id: SID,
+    ...over,
+  };
+}
+
 // Mirrors index.js hook order: review gate first, status gate only if review
 // did not block.
 function chain(reviewGate, statusGate) {
@@ -44,21 +54,45 @@ function gates() {
   };
 }
 
-test("pending review + status due: review blocks first, status is skipped", () => {
+test("own review debt blocks every mutating tool at the review gate", () => {
   const { review, status } = gates();
-  review.note(SID, "[board] REVIEW READY t-order");
   const decide = chain(review, status);
-
-  const verdict = decide({ sessionID: SID, tool: "edit", input: {} }, dueTask());
-  assert.equal(verdict.gate, "review");
-  assert.equal(verdict.block, true);
-  assert.match(verdict.content, /REVIEW REQUIRED: t-order/);
-
-  // The status gate would block on its own; the review gate pre-empts it.
-  assert.equal(status.beforeTool({ sessionID: SID, tool: "edit", input: {} }, dueTask()).block, true);
+  for (const tool of [
+    "edit",
+    "write",
+    "patch",
+    "shell",
+    "subagent",
+    "board_task_create",
+    "board_task_resume",
+    "board_task_cancel",
+  ]) {
+    const verdict = decide({ sessionID: SID, tool, input: {} }, reviewTask());
+    assert.equal(verdict.gate, "review", tool);
+    assert.equal(verdict.block, true, tool);
+    assert.match(verdict.content, /REVIEW REQUIRED: t-order/, tool);
+  }
 });
 
-test("status gate blocks when no review is pending", () => {
+test("review debt allows read and resolution tools", () => {
+  const { review, status } = gates();
+  const decide = chain(review, status);
+  for (const tool of [
+    "board_post",
+    "board_verdict",
+    "board_task_attach",
+    "board_attach",
+    "board_read",
+    "board_digest",
+    "read",
+    "grep",
+    "execute",
+  ]) {
+    assert.equal(decide({ sessionID: SID, tool, input: {} }, reviewTask()), undefined, tool);
+  }
+});
+
+test("status gate blocks a running task with no review debt", () => {
   const { review, status } = gates();
   const decide = chain(review, status);
   const verdict = decide({ sessionID: SID, tool: "edit", input: {} }, dueTask());
@@ -66,35 +100,19 @@ test("status gate blocks when no review is pending", () => {
   assert.match(verdict.content, /STATUS REQUIRED: t-order/);
 });
 
-test("resolution and read tools are allowed under both gates", () => {
+test("review debt owned by another session does not block", () => {
   const { review, status } = gates();
-  review.note(SID, "[board] REVIEW READY t-order");
   const decide = chain(review, status);
-  for (const tool of [
-    "board_post",
-    "board_verdict",
-    "board_task_create",
-    "board_task_cancel",
-    "board_task_resume",
-    "board_task_attach",
-    "board_attach",
-    "board_read",
-    "board_digest",
-    "read",
-    "grep",
-  ]) {
-    assert.equal(decide({ sessionID: SID, tool, input: {} }, dueTask()), undefined, tool);
-  }
+  const task = reviewTask({ session_id: "ses_elsewhere" });
+  assert.equal(decide({ sessionID: SID, tool: "edit", input: {} }, task), undefined);
 });
 
 test("terminal status bypasses both gates", () => {
   for (const state of ["done", "cancelled", "failed"]) {
     const { review, status } = gates();
-    review.note(SID, "[board] REVIEW READY t-order");
     const decide = chain(review, status);
-    const task = dueTask({ status: state });
+    const task = reviewTask({ status: state });
     assert.equal(decide({ sessionID: SID, tool: "edit", input: {} }, task), undefined, state);
-    assert.deepEqual(review.pending(SID), [], state);
   }
 });
 

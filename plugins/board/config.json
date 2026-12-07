@@ -21,5 +21,6 @@
   "cadence_repeat_ms": 60000,
   "rate_limit_per_min": 6,
   "rate_limit_burst": 3,
-  "wake_cooldown_ms": 60000
+  "wake_cooldown_ms": 60000,
+  "review_wake": true
 }
