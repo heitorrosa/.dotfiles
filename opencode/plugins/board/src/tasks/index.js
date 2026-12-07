@@ -2,13 +2,13 @@
 // ESM, Node built-ins only. No plugin imports.
 
 import { headerFor, parseHeader, sanitize, taskId, worktreeIdFor } from "../ids.js";
-import { normalizeReview } from "../gates/review-policy.js";
 import {
   STATUSES,
   WORKSPACES,
   TERMINAL,
   SLOT_STATUSES,
   MSG_TYPES,
+  REVIEW_MODES,
   zeroMetrics,
   rememberSession,
   doneDeps,
@@ -49,8 +49,6 @@ export class TaskService {
       shell = false,
       parent_task_id = null,
       created_by = null,
-      kind = null,
-      review_of = null,
       review_mode = null,
     } = {},
   ) {
@@ -60,7 +58,6 @@ export class TaskService {
       : 2;
     const depList = Array.isArray(deps) ? deps.map(String) : [];
     const files = Array.isArray(files_touched) ? files_touched.map(String) : [];
-    const mode = WORKSPACES.includes(workspace) ? workspace : "git";
 
     return this._mutate(root, async (state) => {
       let id = taskId(at);
@@ -80,12 +77,8 @@ export class TaskService {
           ? brief
           : `.opencode/swarm/briefs/${sanitize(root)}/${id}.md`;
 
-      const targetId = parent_task_id ? String(parent_task_id) : review_of ? String(review_of) : null;
-      const parentTask = targetId ? state.tasks[targetId] || null : null;
-      if (parentTask && parentTask.kind === "review") {
-        throw new Error(`REVIEW DEPTH: ${parentTask.id} is already a review task.`);
-      }
-      const review = normalizeReview({ kind, review_of, parent_task_id, review_mode }, parentTask);
+      const mode = WORKSPACES.includes(workspace) ? workspace : "git";
+      const rmode = REVIEW_MODES.includes(review_mode) ? review_mode : "none";
 
       const task = {
         id,
@@ -97,10 +90,15 @@ export class TaskService {
         files_touched: files,
         workspace: mode,
         shell: Boolean(shell),
-        kind: review.kind,
-        review_of: review.review_of,
-        parent_task_id: review.parent_task_id,
-        review_mode: review.review_mode,
+        parent_task_id: parent_task_id ? String(parent_task_id) : null,
+        review_mode: rmode,
+        review_state: "none",
+        reviewer_session_id: null,
+        reviewer_session_ids: [],
+        review_requested_at: null,
+        review_started_at: null,
+        review_round: 0,
+        review_deadline_at: null,
         dispatched_by: null,
         created_by: created_by ? String(created_by) : null,
         worktree: null,
@@ -254,10 +252,7 @@ export class TaskService {
         return { ok: false, reason: "deps not done" };
       }
       const caller = callerSessionId == null ? null : String(callerSessionId);
-      if (
-        this.runningCountIn(state, { dispatchedBy: caller }) >=
-        this.maxWorkers
-      ) {
+      if (this.runningCountTree(state, caller) >= this.maxWorkers) {
         return {
           ok: false,
           reason: `your ${this.maxWorkers} worker slots are full, wait for a RESULT`,
@@ -290,6 +285,37 @@ export class TaskService {
         if (owner !== byCaller) continue;
       }
       count += 1;
+    }
+    return count;
+  }
+
+  /**
+   * In-flight tasks in the caller's whole dispatch subtree: direct children,
+   * plus children dispatched by the session of any task already in the subtree
+   * (their session_id), transitively. Bounded by task count.
+   */
+  runningCountTree(state, callerSessionId) {
+    const caller = callerSessionId == null ? null : String(callerSessionId);
+    const owners = new Set([caller]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const id of state.order) {
+        const task = state.tasks[id];
+        if (!task || !task.session_id) continue;
+        const owner = task.dispatched_by == null ? null : String(task.dispatched_by);
+        if (owners.has(owner) && !owners.has(String(task.session_id))) {
+          owners.add(String(task.session_id));
+          grew = true;
+        }
+      }
+    }
+    let count = 0;
+    for (const id of state.order) {
+      const task = state.tasks[id];
+      if (!task || !SLOT_STATUSES.has(task.status)) continue;
+      const owner = task.dispatched_by == null ? null : String(task.dispatched_by);
+      if (owners.has(owner)) count += 1;
     }
     return count;
   }

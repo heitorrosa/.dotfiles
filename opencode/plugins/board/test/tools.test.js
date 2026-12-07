@@ -614,4 +614,132 @@ test("board_post runs the wake after the store lock is released", async () => {
   assert.equal(wakeDepths[0], 0, "wake must run with the store lock released");
 });
 
+function reviewAttachDeps(dir, task) {
+  const state = { task: { ...task }, updates: [] };
+  const bind = { ses_rev: "root1" };
+  const store = {
+    dir,
+    async withLock(_root, fn) {
+      return fn();
+    },
+    boardPath: (name) => path.join(dir, "board", `${name}.json`),
+    readBoard: () => ({ messages: [], next_seq: 1, participants: [], dedupe: {} }),
+    writeBoard() {},
+    readJson: () => bind,
+    writeJsonAtomic(_p, next) {
+      Object.assign(bind, next);
+    },
+    isCallerAuthorized: () => false,
+  };
+  const tasks = {
+    get: () => state.task,
+    list: () => [state.task],
+    bindSession: async (_root, _id, sessionID) => {
+      state.task = { ...state.task, session_id: sessionID };
+      return state.task;
+    },
+    claim: async () => state.task,
+    attach: async (_root, _id, sessionID) => {
+      state.task = { ...state.task, session_id: sessionID, attached: true, status: "running" };
+      return state.task;
+    },
+    transition: (_root, _id, status, patch) => {
+      state.task = { ...state.task, ...patch, status };
+      return state.task;
+    },
+    addPost: async () => {},
+  };
+  const ctx = {
+    session: {
+      get: async () => ({ directory: dir }),
+      move: async () => {},
+      update: async (arg) => state.updates.push(arg),
+    },
+  };
+  const tools = new Map();
+  registerTools({ add: (def) => tools.set(def.name, def) }, {
+    ctx,
+    store,
+    tasks,
+    config: { canonical_dir: dir, review_timeout_ms: 5000 },
+    liveness: { seed() {} },
+  });
+  return { tools, state };
+}
+
+function reviewTask(over = {}) {
+  return {
+    id: "t1",
+    header: "[t1;wt-t1]",
+    status: "review",
+    review_state: "requested",
+    review_round: 1,
+    reviewer_session_id: null,
+    reviewer_session_ids: [],
+    session_id: "ses_worker",
+    attached: true,
+    workspace: "direct",
+    worktree: { id: "wt-t1", path: "C:/wt" },
+    ...over,
+  };
+}
+
+test("board_task_attach role=reviewer seats a reviewer on a review task", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-rev-"));
+  const h = reviewAttachDeps(dir, reviewTask());
+  const res = await h.tools.get("board_task_attach").execute(
+    { header: "[t1;wt-t1]", role: "reviewer" },
+    { sessionID: "ses_rev" },
+  );
+  const out = JSON.parse(res.content);
+  assert.equal(out.error, undefined);
+  assert.equal(out.role, "reviewer");
+  assert.equal(out.status, "review");
+  assert.equal(h.state.task.reviewer_session_id, "ses_rev");
+  assert.deepEqual(h.state.task.reviewer_session_ids, ["ses_rev"]);
+  assert.equal(h.state.task.session_id, "ses_worker", "worker session is untouched");
+});
+
+test("board_task_attach role=reviewer refuses a running task with a clear error", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-rev-refuse-"));
+  const h = reviewAttachDeps(dir, reviewTask({ status: "running" }));
+  const res = await h.tools.get("board_task_attach").execute(
+    { header: "[t1;wt-t1]", role: "reviewer" },
+    { sessionID: "ses_rev" },
+  );
+  const out = JSON.parse(res.content);
+  assert.equal(out.error, "Conflict");
+  assert.equal(out.message, "reviewer seat requires status review (got running)");
+  assert.equal(h.state.task.reviewer_session_id, null);
+});
+
+test("board_task_attach default role still takes the worker path", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-worker-"));
+  const board = { messages: [], next_seq: 1, participants: [], dedupe: {} };
+  const h = fakeAttachDeps(dir, {
+    board,
+    task: {
+      id: "t1",
+      header: "[t1;wt-t1]",
+      status: "ready",
+      attached: false,
+      session_id: null,
+      workspace: "direct",
+      worktree: { id: "wt-t1", path: dir },
+    },
+  });
+  h.deps.store.readJson = () => ({ ses_worker: "root1" });
+  const tools = new Map();
+  registerTools({ add: (def) => tools.set(def.name, def) }, h.deps);
+  const res = await tools.get("board_task_attach").execute(
+    { header: "[t1;wt-t1]" },
+    { sessionID: "ses_worker" },
+  );
+  const out = JSON.parse(res.content);
+  assert.equal(out.error, undefined);
+  assert.equal(out.role, undefined, "default role must not take the reviewer seat");
+  assert.equal(out.status, "running");
+  assert.equal(h.deps.tasks.get("root1", "t1").session_id, "ses_worker");
+});
+
 

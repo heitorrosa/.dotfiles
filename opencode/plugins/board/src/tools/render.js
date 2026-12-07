@@ -61,6 +61,14 @@ export function taskPayload(task) {
     attempts: task.attempts || 0,
     dispatched_by: task.dispatched_by == null ? null : String(task.dispatched_by),
     parent_task_id: task.parent_task_id == null ? null : String(task.parent_task_id),
+    review_mode: task.review_mode || "none",
+    review_state: task.review_state || "none",
+    reviewer_session_id: task.reviewer_session_id == null ? null : String(task.reviewer_session_id),
+    reviewer_session_ids: Array.isArray(task.reviewer_session_ids) ? [...task.reviewer_session_ids] : [],
+    review_round: Number.isFinite(Number(task.review_round)) ? Number(task.review_round) : 0,
+    review_requested_at: task.review_requested_at ?? null,
+    review_started_at: task.review_started_at ?? null,
+    review_deadline_at: task.review_deadline_at ?? null,
   };
 }
 

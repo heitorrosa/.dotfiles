@@ -3,6 +3,7 @@
 import path from "node:path";
 import { renderNudge } from "../digest.js";
 import { reviewWakeText } from "../gates/review-policy.js";
+import { resolveWakeTarget } from "../store.js";
 
 export async function persist(ctx, record) {
   const { store, now } = ctx;
@@ -140,16 +141,73 @@ export async function maybeNudge(ctx, record, kind) {
   return payload;
 }
 
+// The session bound to this root, resolved through the store bind map. A root
+// that is itself a session id resolves to itself.
+function rootSessionOf(store, root) {
+  if (!store || !root) return null;
+  let bind = {};
+  try {
+    bind = typeof store.readBind === "function" ? store.readBind() : {};
+  } catch {
+    bind = {};
+  }
+  try {
+    return resolveWakeTarget(root, { bind }) || null;
+  } catch {
+    return null;
+  }
+}
+
+function taskTime(task) {
+  return Number(task && (task.created_at || task.updated_at || task.started_at)) || 0;
+}
+
+// Tasks in review on this root: the debt a root must drain before dispatching.
+function reviewDebt(ctx, root) {
+  const { tasks, store } = ctx;
+  let rows = [];
+  try {
+    if (tasks && typeof tasks.list === "function") rows = tasks.list(root, { status: "review" });
+    else if (store && typeof store.readTasks === "function") {
+      const state = store.readTasks(root) || {};
+      rows = (state.order || Object.keys(state.tasks || {})).map((id) => state.tasks[id]).filter(Boolean);
+    }
+  } catch {
+    rows = [];
+  }
+  return rows.filter((task) => task && String(task.status) === "review");
+}
+
+function reviewDebtText(ctx, root) {
+  const debt = reviewDebt(ctx, root);
+  if (debt.length === 0) return null;
+  const oldest = debt.reduce((a, b) => (taskTime(a) <= taskTime(b) ? a : b));
+  const age = Math.max(0, Math.round((ctx.now() - taskTime(oldest)) / 60000));
+  return `[board] REVIEW DEBT: ${debt.length} task(s) awaiting verdict or reviewer, oldest ${oldest.id} (${age} min). Post board_verdict or dispatch the reviewer.`;
+}
+
 // Wake the router once a successful transition leaves a task in review. The
 // injected wake keeps its own 60s per-session rate limit; no second path.
+// When the task's session is a finished child, also wake the root session so
+// the dispatcher sees the debt instead of a lane that will never act.
 export async function wakeReview(ctx, root, taskId) {
   const { tasks, wake } = ctx;
+  // Review wakes are opt-in: no chat wake by default; board_* results carry
+  // the debt footer instead (hooks.js). Text below stays for opt-in hosts.
+  const cfg = (ctx && (ctx.cfg || ctx.config)) || {};
+  if (cfg.review_wake !== true) return;
   if (typeof wake !== "function" || !taskId) return;
   try {
     const task = tasks && typeof tasks.get === "function" ? await tasks.get(root, taskId) : null;
     if (!task) return;
     const target = task.created_by || task.dispatched_by || root;
     await wake(target, reviewWakeText(task));
+
+    const rootSession = rootSessionOf(ctx.store, root);
+    const taskSession = task.session_id != null ? String(task.session_id) : null;
+    if (!rootSession || !taskSession || taskSession === rootSession || String(target) === rootSession) return;
+    const text = reviewDebtText(ctx, root);
+    if (text) await wake(rootSession, text);
   } catch {
     /* a failed wake must not break the idle handler */
   }

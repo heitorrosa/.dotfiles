@@ -15,11 +15,13 @@ const savedLogEnv = {
 };
 let logDir;
 beforeEach(() => {
+  delete globalThis.__BOARD_HOOKS_LIVE__;
   logDir = fs.mkdtempSync(path.join(os.tmpdir(), "hook-reg-logs-"));
   process.env.BOARD_HOOK_TRACE_LOG = path.join(logDir, "hook-trace.log");
   process.env.BOARD_ADMISSION_LOG = path.join(logDir, "admission.log");
 });
 afterEach(() => {
+  delete globalThis.__BOARD_HOOKS_LIVE__;
   for (const [key, value] of Object.entries(savedLogEnv)) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -85,19 +87,20 @@ test("registerHooks registers exactly one execute.before and one execute.after",
   assert.equal(registry["execute.after"].length, 1, "one execute.after");
 });
 
-test("calling registerHooks twice registers twice, and the second disposer removes only its own pair", async () => {
+test("a second registerHooks in the same process is a no-op and keeps the first pair live", async () => {
   const { ctx, registry } = fakeCtx();
   const deps = fakeDeps(passingAdmission());
 
   await registerHooks(ctx, deps);
   const second = await registerHooks(ctx, deps);
 
-  assert.equal(registry["execute.before"].length, 2, "second call adds a before hook");
-  assert.equal(registry["execute.after"].length, 2, "second call adds an after hook");
+  assert.equal(registry["execute.before"].length, 1, "the second call adds no before hook");
+  assert.equal(registry["execute.after"].length, 1, "the second call adds no after hook");
+  assert.equal(registry["context"].length, 1, "the second call adds no context hook");
 
-  // Dispose only the pair registered by the second call.
-  await second.registrations[0].dispose();
-  await second.registrations[1].dispose();
+  // The skipped setup's disposer is a no-op: the live pair must survive it.
+  assert.equal(typeof second.dispose, "function");
+  await second.dispose();
 
   assert.equal(registry["execute.before"].length, 1, "first pair's before hook survives");
   assert.equal(registry["execute.after"].length, 1, "first pair's after hook survives");

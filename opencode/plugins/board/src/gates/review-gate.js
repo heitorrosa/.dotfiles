@@ -1,17 +1,48 @@
-// Review gate: a session with an unresolved review may only do read-only
-// work plus the board calls that resolve the review.
-// No @opencode/plugin import. No ctx access.
+// Review gate: derive review debt from task state and refuse the tools that do
+// not resolve it. No @opencode/plugin import. No ctx access.
+//
+// Two actors are policed here:
+//  - a worker whose own task is parked in review (review_state requested|active)
+//    may still read and post, but not mutate the tree;
+//  - a reviewer seat may read, execute, post and verdict, but not mutate.
 
-import { REVIEW_NOTE_RE, pendingReviewsFor } from "./review-policy.js";
+import { pendingReviewsFor } from "./review-policy.js";
 
 const READ_TOOLS = new Set([
   "read", "execute",
   "grep",
   "glob",
   "list",
+  "read_shell",
   "session_read",
   "session_metrics",
   "session_list",
+]);
+
+// A worker with unresolved review debt may not change the tree or dispatch.
+const MUTATING = new Set([
+  "edit",
+  "write",
+  "patch",
+  "shell",
+  "subagent",
+  "task",
+  "board_task_create",
+  "board_task_resume",
+  "board_task_cancel",
+]);
+
+// A reviewer seat is read-scoped: no tree edits, no dispatch, no task mutation.
+const REVIEWER_DENIED = new Set([
+  "edit",
+  "write",
+  "patch",
+  "shell",
+  "subagent",
+  "task",
+  "board_task_create",
+  "board_task_resume",
+  "board_task_cancel",
 ]);
 
 // Namespaced tool names (channels.channel_post, mcp__channels__channel_post)
@@ -20,165 +51,62 @@ function lastSegment(tool) {
   return String(tool || "").split(/\.|__/).pop();
 }
 
-function isChannelTool(tool) {
-  return lastSegment(tool).startsWith("channel_");
-}
-
-function isBoardTool(tool) {
-  return lastSegment(tool).startsWith("board_");
-}
-
-const REVIEWER_DONE_RE = /\[board\] REVIEWER DONE [A-Za-z0-9_-]+ for ([A-Za-z0-9_-]+)/;
-
-// A tool result is the board's JSON string ({ok:true,...} or {error,message}),
-// a plain string, or a host part array. Only a successful call resolves debt,
-// so a refusal/error/ok:false must leave the review pending.
-function resultSignalsFailure(result) {
-  const seen = new Set();
-  const visit = (value, depth) => {
-    if (value == null || depth > 6) return false;
-    if (typeof value === "string") {
-      const text = value.trim();
-      if ((text.startsWith("{") && text.endsWith("}")) || (text.startsWith("[") && text.endsWith("]"))) {
-        try {
-          return visit(JSON.parse(text), depth + 1);
-        } catch {
-          /* not JSON; fall through to text markers */
-        }
-      }
-      return (
-        /["']?\bok["']?\s*[:=]\s*false\b/i.test(text) ||
-        /["']?\bsuccess["']?\s*[:=]\s*false\b/i.test(text) ||
-        /["']?\berror["']?\s*[:=]/.test(text) ||
-        /\brefus(?:ed|al)\b/i.test(text)
-      );
-    }
-    if (Array.isArray(value)) return value.some((item) => visit(item, depth + 1));
-    if (typeof value === "object") {
-      if (seen.has(value)) return false;
-      seen.add(value);
-      if (value.ok === false || value.success === false) return true;
-      if (value.refused === true || value.refusal === true) return true;
-      if (value.error != null && value.error !== false && value.error !== "") return true;
-      for (const key of ["content", "text", "value", "result", "output", "data", "parts", "message"]) {
-        if (value[key] != null && visit(value[key], depth + 1)) return true;
-      }
-      return false;
-    }
-    return false;
-  };
-  return visit(result, 0);
-}
-
-function failed(event) {
-  if (!event) return false;
-  if (event.status === "failed" || event.status === "error" || event.error) return true;
-  return resultSignalsFailure(event.result);
-}
-
-// Terminal task states never hold a session for review; a pending id that
-// reached one of these is stale and must not block.
-const TERMINAL = new Set(["done", "cancelled", "failed"]);
-
-// The host may wrap tool arguments in {input}/{args}/{arguments}, sometimes nested.
-function argValue(event, key) {
-  const roots = [event?.input, event?.args, event?.arguments];
-  const seen = new Set();
-  for (const root of roots) {
-    if (!root || typeof root !== "object" || seen.has(root)) continue;
-    seen.add(root);
-    if (root[key] != null) return root[key];
-    for (const nested of [root.args, root.input, root.arguments]) {
-      if (nested && typeof nested === "object" && nested[key] != null) return nested[key];
-    }
+// beforeTool's second argument is the caller's task ({id,...}) or a context
+// object ({task, role, tasks}). Accept both so hooks can hand over whatever it
+// has without a second constructor surface.
+function contextOf(data) {
+  if (!data || typeof data !== "object") return { task: null, role: null, tasks: null };
+  if (data.task !== undefined || data.role !== undefined || data.tasks !== undefined) {
+    return {
+      task: data.task && typeof data.task === "object" ? data.task : null,
+      role: data.role != null ? String(data.role) : null,
+      tasks: Array.isArray(data.tasks) ? data.tasks : null,
+    };
   }
-  return undefined;
+  return { task: data.id != null ? data : null, role: null, tasks: null };
 }
 
 export function createReviewGate({ log } = {}) {
-  // Map<sessionID, Map<taskID, record>>; record keeps review_of/parent_task_id
-  // so debt can be classified as the session's own or a child's.
-  const state = new Map();
-
-  function records(sessionID) {
-    return state.get(sessionID) || new Map();
-  }
-
-  function pending(sessionID) {
-    return [...records(sessionID).keys()];
-  }
-
-  function note(sessionID, text) {
-    const sid = String(sessionID || "");
-    if (!sid) return;
-    const body = String(text || "");
-    const match = REVIEW_NOTE_RE.exec(body);
-    if (!match) return;
-    const id = match[1];
-    const done = REVIEWER_DONE_RE.exec(body);
-    let map = state.get(sid);
-    if (!map) state.set(sid, (map = new Map()));
-    const prev = map.get(id) || {};
-    map.set(id, { ...prev, id, review_of: done ? done[1] : prev.review_of ?? null });
-  }
-
-  function clear(sessionID, taskID) {
-    const map = state.get(sessionID);
-    if (!map || taskID == null) return;
-    map.delete(String(taskID));
-    if (map.size === 0) state.delete(sessionID);
-  }
-
-  function beforeTool(event, task) {
+  function beforeTool(event, data) {
     if (!event) return undefined;
     const sid = String(event.sessionID || "");
-    const all = records(sid);
-    if (all.size === 0) return undefined;
+    if (!sid) return undefined;
+    const { task, role, tasks } = contextOf(data);
+    const tool = lastSegment(event.tool);
 
-    // A terminal task cannot be reviewed anymore: drop it and stop blocking.
-    if (task && task.id != null && TERMINAL.has(String(task.status || ""))) {
-      clear(sid, task.id);
-      if (records(sid).size === 0) return undefined;
+    // Reviewer seat: allow the read/verdict surface, refuse mutation.
+    if (role === "reviewer") {
+      if (REVIEWER_DENIED.has(tool)) {
+        if (typeof log === "function") log("review gate blocked reviewer", tool, "session", sid);
+        return {
+          block: true,
+          content: `[board] REVIEWER SEAT: ${tool} is not allowed. Read, execute, board_read, board_post, board_verdict only.`,
+        };
+      }
+      return undefined;
     }
 
-    const tool = String(event.tool || "");
-    if (READ_TOOLS.has(tool) || isChannelTool(tool) || isBoardTool(tool)) return undefined;
+    // Worker debt: tasks in review whose session_id is this caller.
+    const pool = tasks || (task ? [task] : []);
+    const { own } = pendingReviewsFor(pool, sid);
+    if (own.length === 0) return undefined;
+    if (!MUTATING.has(tool)) return undefined;
 
-    // The session's tasks: the one it is attached to plus any REVIEW READY ids
-    // (those are work items, not reviews, so they carry no review_of).
-    const owned = [...records(sid).values()].filter((r) => !r.review_of).map((r) => r.id);
-    if (task && task.id != null) owned.push(String(task.id));
-    const { own, child } = pendingReviewsFor(records(sid), owned);
-
-    // Child review debt may still dispatch work; own debt may not.
-    if (lastSegment(tool) === "subagent" && own.length === 0 && child.length > 0) return undefined;
-
-    const ids = pending(sid);
-    if (typeof log === "function") log("review gate blocked", tool, "session", sid, "pending", ids.join(","));
+    if (typeof log === "function") log("review gate blocked", tool, "session", sid, "pending", own.join(","));
     return {
       block: true,
-      content: `[board] REVIEW REQUIRED: ${ids.join(", ")}. Post board_verdict, create a reviewer task with parent_task_id, cancel, or resume.`,
+      content: `[board] REVIEW REQUIRED: ${own.join(", ")}. Post board_verdict, wait for the reviewer, cancel, or resume.`,
     };
   }
 
-  function afterTool(event) {
-    if (!event || event.status !== "completed") return;
-    const sid = String(event.sessionID || "");
-    if (!sid || !state.has(sid)) return;
-    // An error, refusal, or ok:false result is not a resolution: keep the debt.
-    if (failed(event)) return;
-    // Namespaced tools (mcp__board__board_verdict, board.board_verdict) must
-    // resolve to the same bare tool name as the direct call.
-    const tool = lastSegment(event.tool);
-    const key =
-      tool === "board_task_create"
-        ? argValue(event, "parent_task_id")
-        : tool === "board_verdict" || tool === "board_task_cancel" || tool === "board_task_resume"
-          ? argValue(event, "task_id")
-          : null;
-    if (key != null) clear(sid, key);
+  // Kept for the hook pipeline. Debt is state-derived, so a successful
+  // verdict/cancel/resume has already changed the task; nothing to clear here.
+  function afterTool() {}
+
+  // No memory map remains; retained so legacy callers do not throw.
+  function pending() {
+    return [];
   }
 
-  return { note, beforeTool, afterTool, pending };
+  return { beforeTool, afterTool, pending };
 }
-

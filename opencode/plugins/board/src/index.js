@@ -39,6 +39,16 @@ function log(...a) {
   }
 }
 
+const HOOK_LIFE_LOG = "C:/Users/Administrator/.local/share/opencode/board/hook-life.log";
+
+function hookLife(entry) {
+  try {
+    fs.appendFileSync(HOOK_LIFE_LOG, JSON.stringify(entry) + "\n");
+  } catch {
+    /* lifecycle logging must never break setup */
+  }
+}
+
 function rootsFromStore(store, boardDir) {
   try {
     return fs
@@ -54,6 +64,8 @@ function rootsFromStore(store, boardDir) {
 export default Plugin.define({
   id: "board",
   async setup(ctx) {
+    let registrationCount = 0;
+    hookLife({ t: new Date().toISOString(), pid: process.pid, ev: "setup-start", hooks: registrationCount });
     // Tear down the previous setup before registering anything. The disposer
     // is idempotent, so a late host cleanup calling it again is harmless.
     const previous = globalThis[DISPOSER_KEY];
@@ -63,6 +75,35 @@ export default Plugin.define({
       } catch (e) {
         log("previous disposer failed", String((e && e.message) || e));
       }
+    }
+
+    // Wrap the hook registrar so every registration and its disposer is visible
+    // in hook-life.log; the registration behaviour itself is unchanged.
+    try {
+      if (ctx.tool && typeof ctx.tool.hook === "function") {
+        const originalHook = ctx.tool.hook.bind(ctx.tool);
+        ctx.tool.hook = async (name, handler) => {
+          registrationCount += 1;
+          hookLife({ t: new Date().toISOString(), pid: process.pid, ev: "hook-registered", name });
+          let registration = await originalHook(name, handler);
+          if (typeof registration === "function") {
+            const originalDispose = registration;
+            registration = (...args) => {
+              hookLife({ t: new Date().toISOString(), pid: process.pid, ev: "dispose", name });
+              return originalDispose(...args);
+            };
+          } else if (registration && typeof registration.dispose === "function") {
+            const originalDispose = registration.dispose.bind(registration);
+            registration.dispose = async (...args) => {
+              hookLife({ t: new Date().toISOString(), pid: process.pid, ev: "dispose", name });
+              return originalDispose(...args);
+            };
+          }
+          return registration;
+        };
+      }
+    } catch {
+      /* instrumentation must never break setup */
     }
 
     const config = loadConfig(ctx);
@@ -102,7 +143,6 @@ export default Plugin.define({
       try {
         const sid = resolveTarget(target);
         if (!sid) return;
-        gate.note(sid, text);
         const now = Date.now();
         if (now - (lastWake.get(sid) || 0) < 60_000) return;
         lastWake.set(sid, now);
@@ -238,6 +278,7 @@ export default Plugin.define({
       }
     };
     globalThis[DISPOSER_KEY] = disposer;
+    hookLife({ t: new Date().toISOString(), pid: process.pid, ev: "setup-end", hooks: registrationCount });
     return disposer;
   },
 });

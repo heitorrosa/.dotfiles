@@ -97,7 +97,7 @@ function livenessHarness({ messages, task = { id: "t-x", status: "running" }, no
         transitions.push({ id, status });
       },
     },
-    config: { root: ROOT },
+    config: { root: ROOT, review_wake: true },
     wake,
     now,
   });

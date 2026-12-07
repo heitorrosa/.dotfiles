@@ -1,16 +1,11 @@
-// Review policy: one place that decides whether a task is work or a review,
-// who reviews it, and the board line that wakes the next actor. Pure functions,
-// no I/O, no plugin imports.
+// Review policy: one place that decides the review-mode defaults and the
+// board line a wake carries. Pure functions, no I/O, no plugin imports.
 
-// Matches a review wake line and captures the task id. Shared by the wake and
-// the review gate so the two cannot drift.
-export const REVIEW_NOTE_RE = /\[board\] (?:REVIEW READY|REVIEWER DONE) ([A-Za-z0-9_-]+)/;
+export const REVIEW_NOTE_RE = /\[board\]\s*REVIEW (?:READY|REQUIRED|DEBT)?[^\n]*/i;
 
 /**
- * Normalize the review fields of a task patch.
- * - kind "review" when patch.kind is "review" or a review_of is given.
- * - review_of defaults to the parent task for review tasks.
- * - review_mode defaults to "self" for reviews, "subagent" for normal tasks.
+ * Normalize the review fields of a task patch. Legacy `kind`/`review_of` are
+ * still accepted for old callers; new rows ignore them and use `review_mode`.
  */
 export function normalizeReview(patch = {}, parentTask = null) {
   const p = patch && typeof patch === "object" ? patch : {};
@@ -30,8 +25,8 @@ export function normalizeReview(patch = {}, parentTask = null) {
   return { kind, review_of, parent_task_id, review_mode };
 }
 
-/** Statuses after which a pending review can no longer block anyone. */
-const TERMINAL_REVIEW = new Set(["done", "cancelled", "failed"]);
+/** Review states that still hold the worker until a verdict lands. */
+const PENDING_STATES = new Set(["requested", "active"]);
 
 function asList(value) {
   if (value == null) return [];
@@ -42,32 +37,25 @@ function asList(value) {
 }
 
 /**
- * Split pending reviews into debt this session owns and debt on its children.
+ * Review debt derived from task state (never from wake text or memory maps).
  *
- * `state` is the gate's pending record map (or any iterable of records); each
- * record carries `{ id, review_of?, parent_task_id?, status? }`. A review whose
- * review_of/parent_task_id names one of this session's `taskIds` is child debt;
- * a review whose own id is one of this session's tasks is own debt. Terminal
- * records are stale and never count.
+ * A row is pending debt when it is status `review` and review_state is
+ * `requested` or `active`. `own` is the subset whose `session_id` is the
+ * caller: those are the reviews that block the caller's own mutating tools.
+ * `total` is the board-wide pending count the footer reports.
  */
-export function pendingReviewsFor(state, taskIds = []) {
-  const owned = new Set(asList(taskIds).map((id) => String(id)));
-  const own = [];
-  const child = [];
-  for (const raw of asList(state)) {
-    const rec = typeof raw === "string" ? { id: raw } : raw;
-    if (!rec || rec.id == null) continue;
-    if (rec.status && TERMINAL_REVIEW.has(String(rec.status))) continue;
-    const id = String(rec.id);
-    const parentId =
-      rec.parent_task_id != null ? String(rec.parent_task_id) : rec.review_of != null ? String(rec.review_of) : null;
-    if (parentId != null && parentId !== id && owned.has(parentId) && !owned.has(id)) {
-      child.push(id);
-    } else if (owned.has(id) || (parentId != null && owned.has(parentId))) {
-      own.push(id);
-    }
-  }
-  return { own, child };
+export function pendingReviewsFor(tasks, sessionId) {
+  const all = asList(tasks).filter((t) => t && typeof t === "object");
+  const sid = sessionId == null || sessionId === "" ? null : String(sessionId);
+  const debt = all.filter(
+    (t) => String(t.status) === "review" && PENDING_STATES.has(String(t.review_state)),
+  );
+  const own = sid
+    ? debt
+        .filter((t) => t.session_id != null && String(t.session_id) === sid)
+        .map((t) => String(t.id))
+    : [];
+  return { own, total: debt.length };
 }
 
 /** The board line a wake carries for this task. */

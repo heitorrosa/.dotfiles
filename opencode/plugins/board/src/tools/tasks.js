@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parseHeader, worktreeIdFor } from "../ids.js";
-import { canonicalBasis, autoAttachSession } from "../host/binding.js";
+import { attachReviewerSession, canonicalBasis, autoAttachSession } from "../host/binding.js";
 import {
   ctxBoard,
   headerFor,
@@ -58,6 +58,14 @@ export function briefTask(task) {
     session_id: task.session_id || null,
     worktree: task.worktree ? task.worktree.path || task.worktree.id : null,
     parent_task_id: task.parent_task_id == null ? null : String(task.parent_task_id),
+    review_mode: task.review_mode || "none",
+    review_state: task.review_state || "none",
+    reviewer_session_id: task.reviewer_session_id == null ? null : String(task.reviewer_session_id),
+    reviewer_session_ids: Array.isArray(task.reviewer_session_ids) ? [...task.reviewer_session_ids] : [],
+    review_round: Number.isFinite(Number(task.review_round)) ? Number(task.review_round) : 0,
+    review_requested_at: task.review_requested_at ?? null,
+    review_started_at: task.review_started_at ?? null,
+    review_deadline_at: task.review_deadline_at ?? null,
   };
 }
 
@@ -118,8 +126,6 @@ export function taskCreateTool(deps, config) {
         },
         shell: { type: "boolean", description: "Allow shell in direct mode (default false)" },
         parent_task_id: { type: "string", description: "Optional parent task id (metadata only)" },
-        kind: { type: "string", enum: ["task", "review"], description: "Task kind: task (default) or review" },
-        review_of: { type: "string", description: "Task id under review; implies kind=review" },
         review_mode: { type: "string", enum: ["self", "subagent"], description: "Who reviews: self or subagent" },
       },
       required: ["title"],
@@ -133,16 +139,6 @@ export function taskCreateTool(deps, config) {
       const files = normalizeList(args && args.files_touched);
       const maxAttempts = Number(args && args.max_attempts);
       const parentTaskId = args && args.parent_task_id ? String(args.parent_task_id) : null;
-      const reviewOf = args && args.review_of ? String(args.review_of) : null;
-      const targetId = parentTaskId || reviewOf;
-      if (targetId) {
-        const target = deps.tasks.get(root, targetId);
-        if (target && target.kind === "review") {
-          return {
-            content: errJson(`${TAG} REVIEW DEPTH: ${target.id || targetId} is already a review task.`),
-          };
-        }
-      }
       const task = await deps.tasks.create(root, {
         title,
         deps: depsList,
@@ -153,8 +149,6 @@ export function taskCreateTool(deps, config) {
         workspace: String((args && args.workspace) || "git"),
         shell: (args && args.shell) === true,
         parent_task_id: parentTaskId,
-        kind: args && args.kind ? String(args.kind) : null,
-        review_of: reviewOf,
         review_mode: args && args.review_mode ? String(args.review_mode) : null,
         created_by: (context && context.sessionID) || null,
       });
@@ -233,7 +227,14 @@ export function taskAttachTool(deps) {
       " Call with the header from the BOARD BLOCK.",
     input: {
       type: "object",
-      properties: { header: { type: "string", description: "[<task-id>;<worktree-id>] from the prompt" } },
+      properties: {
+        header: { type: "string", description: "[<task-id>;<worktree-id>] from the prompt" },
+        role: {
+          type: "string",
+          enum: ["worker", "reviewer"],
+          description: "reviewer takes the review seat; it never touches session_id, attach, or worktree",
+        },
+      },
       required: ["header"],
       additionalProperties: false,
     },
@@ -244,6 +245,36 @@ export function taskAttachTool(deps) {
       if (!parsed.ok)
         return { content: errJson("`header` must be exactly [<task-id>;<worktree-id>] on the first line.") };
       const root = await resolveRoot(deps.ctx, sessionID, deps.store);
+      if (args && args.role === "reviewer") {
+        if (!root || root === "default") return { content: errJson("No board root for this session.") };
+        const current = deps.tasks.get(root, parsed.taskId);
+        if (!current) return { content: errJson("Unknown task '" + parsed.taskId + "'.") };
+        if (String(current.status) !== "review")
+          return { content: errJson("reviewer seat requires status review (got " + current.status + ")") };
+        const res = await attachReviewerSession(deps, {
+          root,
+          taskId: parsed.taskId,
+          sessionID,
+          header: (args && args.header) || "",
+        });
+        if (!res.ok) return { content: errJson(res.error) };
+        const task = res.task || {};
+        return {
+          content: okJson({
+            ok: true,
+            role: "reviewer",
+            task_id: parsed.taskId,
+            worktree_id: (task.worktree && task.worktree.id) || worktreeIdFor(parsed.taskId),
+            worktree: res.worktree || (task.worktree && task.worktree.path) || null,
+            workspace: task.workspace || "git",
+            brief: absoluteBrief(task),
+            status: "review",
+            review_state: task.review_state || "active",
+            review_deadline_at: task.review_deadline_at || null,
+            protocol: "Attached as reviewer. Verdict with board_verdict; a RESULT from this seat never transitions the task.",
+          }),
+        };
+      }
       const result = await autoAttachSession(deps, {
         root,
         taskId: parsed.taskId,
@@ -390,22 +421,42 @@ export function taskVerdictTool(deps) {
     async execute(args, context) {
       const sessionID = (context && context.sessionID) || "";
       const root = await resolveRoot(deps.ctx, sessionID, deps.store);
-      if (!deps.store.isCallerAuthorized(root, sessionID))
-        return { content: errJson("Only the root ('main') session can issue verdicts. Call board_read first.") };
       const id = String((args && args.task_id) || "").trim();
       const verdict = String((args && args.verdict) || "");
       const evidence = String((args && args.evidence) || "").trim();
-      if (!id || !evidence) return { content: errJson("`task_id` and `evidence` are required.") };
+      if (!id || !evidence) return { content: errJson("`task_id` and `evidence` are required."), isError: true };
       if (verdict !== "done" && verdict !== "rework")
-        return { content: errJson("`verdict` must be 'done' or 'rework'.") };
+        return { content: errJson("`verdict` must be 'done' or 'rework'."), isError: true };
       const task = deps.tasks.get(root, id);
-      if (!task) return { content: errJson("Unknown task '" + id + "'.") };
+      if (!task) return { content: errJson("Unknown task '" + id + "'."), isError: true };
+      const isReviewer = task.reviewer_session_id != null && String(task.reviewer_session_id) === sessionID;
+      const isSelfMain =
+        task.review_mode === "self" &&
+        typeof deps.store.isCallerAuthorized === "function" &&
+        deps.store.isCallerAuthorized(root, sessionID);
+      // Main fills the seat only when no reviewer is seated and review is requested.
+      const isMainFallback =
+        task.reviewer_session_id == null &&
+        String(task.review_state || "none") === "requested" &&
+        typeof deps.store.isCallerAuthorized === "function" &&
+        deps.store.isCallerAuthorized(root, sessionID);
+      if (!isReviewer && !isSelfMain && !isMainFallback)
+        return { content: errJson("Only the assigned reviewer, or main on a self-reviewed task, can issue a verdict."), isError: true };
+      if (task.status !== "review")
+        return { content: errJson("Task '" + id + "' is " + task.status + ", not review."), isError: true };
+      const state = String(task.review_state || "none");
+      if (state !== "active" && !(state === "requested" && (task.review_mode === "self" || isMainFallback)))
+        return { content: errJson("Task '" + id + "' review is " + state + "; no verdict is due."), isError: true };
+      const now = Date.now();
       let next;
       if (verdict === "done") {
         next = await deps.tasks.transition(root, id, "done", {
           evidence,
-          ended_at: Date.now(),
+          ended_at: now,
           last_verdict: "done",
+          review_state: "none",
+          reviewer_session_id: null,
+          review_deadline_at: null,
         });
         try {
           if (typeof deps.tasks.promoteReady === "function") await deps.tasks.promoteReady(root);
@@ -416,7 +467,10 @@ export function taskVerdictTool(deps) {
         next = await deps.tasks.transition(root, id, "ready", {
           evidence,
           last_verdict: "rework",
-          attempts: (task.attempts || 0) + 1,
+          review_state: "rework",
+          reviewer_session_id: null,
+          review_deadline_at: null,
+          review_round: (Number(task.review_round) || 0) + 1,
           session_id: null,
         });
       }

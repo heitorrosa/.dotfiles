@@ -111,6 +111,7 @@ export function worktreePermissions(directory, mode = "git", files = [], opts = 
  * and post the ACK once. Shared by board_task_attach and the host hook.
  */
 export async function autoAttachSession(deps, opts = {}) {
+  if (opts && opts.role === "reviewer") return attachReviewerSession(deps, opts);
   const { root, taskId, sessionID, header, postAck = true } = opts;
   if (!sessionID) return { ok: false, error: "autoAttachSession needs a session id." };
   if (sessionID === root)
@@ -202,6 +203,66 @@ export async function autoAttachSession(deps, opts = {}) {
       error: String((e && e.message) || e),
       task: latestTask() || claimed || null,
     };
+  }
+}
+
+/**
+ * Attach a reviewer seat. Read-only permissions and a board bind only: never
+ * session.move, never a worktree claim, never session_id/attached/worktree.
+ * Idempotent for the same reviewer; a second live reviewer is refused.
+ */
+export async function attachReviewerSession(deps, opts = {}) {
+  const { root, taskId, sessionID, header } = opts;
+  if (!sessionID) return { ok: false, error: "reviewer attach needs a session id." };
+  if (sessionID === root)
+    return { ok: false, error: "refusing to seat the board root session as a reviewer." };
+  const task = deps.tasks.get(root, taskId);
+  if (!task) return { ok: false, error: "Unknown task '" + taskId + "'." };
+  if (String(task.status) !== "review")
+    return { ok: false, error: "A reviewer seat requires the task status to be review." };
+  if (header) {
+    const h = headerOk(task, header);
+    if (!h.ok) return { ok: false, error: h.reason };
+  }
+
+  const sid = String(sessionID);
+  const previous = task.reviewer_session_id ? String(task.reviewer_session_id) : null;
+  if (previous && previous !== sid && (task.review_state === "requested" || task.review_state === "active"))
+    return { ok: false, error: "This task already has a reviewer; wait for its verdict." };
+
+  const sessionApi = deps.ctx && deps.ctx.session;
+  if (!sessionApi || typeof sessionApi.update !== "function")
+    return { ok: false, error: "session.update is unavailable in this host." };
+  let directory = task.worktree && task.worktree.path;
+  if (!directory) {
+    try {
+      directory = await canonicalBasis(deps, sid);
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) };
+    }
+  }
+
+  try {
+    await sessionApi.update({ sessionID: sid, permissions: worktreePermissions(directory, "read") });
+    const seatIds = Array.isArray(task.reviewer_session_ids) ? task.reviewer_session_ids.map(String) : [];
+    if (!seatIds.includes(sid)) seatIds.push(sid);
+    const reviewState = task.review_state === "requested" || task.review_state === "none" ? "active" : task.review_state;
+    let bound = task;
+    if (typeof deps.tasks.transition === "function") {
+      bound = await deps.tasks.transition(root, taskId, "review", {
+        reviewer_session_id: sid,
+        reviewer_session_ids: seatIds,
+        review_state: reviewState,
+        review_started_at: task.review_started_at || Date.now(),
+      });
+    }
+    const bind = readBind(deps.store);
+    bind[sanitizeRoot(sid)] = root;
+    writeBind(deps.store, bind);
+    rootCache.set(sid, root);
+    return { ok: true, role: "reviewer", already: previous === sid, task: bound || task, worktree: directory };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
   }
 }
 

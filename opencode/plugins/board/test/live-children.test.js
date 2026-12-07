@@ -7,7 +7,7 @@ import { onSessionIdle } from "../src/liveness/tick.js";
 import { childrenOf } from "../src/tasks/rules.js";
 
 function harness({ messages = [], children = [] } = {}) {
-  const calls = { transitions: [], wakes: [] };
+  const calls = { transitions: [], wakes: [], creates: [] };
   const parent = { id: "parent", status: "running", attached: true, created_by: "root1" };
   const state = {
     order: children.map((c) => c.id),
@@ -25,7 +25,7 @@ function harness({ messages = [], children = [] } = {}) {
     idle_at: 0,
   };
   const ctx = {
-    cfg: { no_message_quiet_ms: 0, stall_idle_ms: 1e9 },
+    cfg: { no_message_quiet_ms: 0, stall_idle_ms: 1e9, review_wake: true },
     sessions: new Map([["ses_parent", record]]),
     store: {
       readBoard: async () => ({ messages }),
@@ -36,6 +36,10 @@ function harness({ messages = [], children = [] } = {}) {
       transition: async (root, id, status, patch) => {
         calls.transitions.push({ root, id, status, patch });
         parent.status = status;
+      },
+      create: async (root, input) => {
+        calls.creates.push({ root, input });
+        throw new Error("tick must not create a review task");
       },
     },
     now: () => 100000,
@@ -89,6 +93,7 @@ test("no post: terminal children do not block review", async () => {
   await onSessionIdle(ctx, "ses_parent");
   assert.equal(lastTransition(calls).status, "review");
   assert.equal(calls.wakes.length, 1);
+  assert.equal(calls.creates.length, 0, "tick must not create a review task");
 });
 
 test("status post: a running child keeps the parent out of review", async () => {
