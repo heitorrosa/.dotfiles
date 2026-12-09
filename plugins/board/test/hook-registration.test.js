@@ -15,13 +15,13 @@ const savedLogEnv = {
 };
 let logDir;
 beforeEach(() => {
-  delete globalThis.__BOARD_HOOKS_LIVE__;
+  delete globalThis.__BOARD_HOOKS_REGISTRY__;
   logDir = fs.mkdtempSync(path.join(os.tmpdir(), "hook-reg-logs-"));
   process.env.BOARD_HOOK_TRACE_LOG = path.join(logDir, "hook-trace.log");
   process.env.BOARD_ADMISSION_LOG = path.join(logDir, "admission.log");
 });
 afterEach(() => {
-  delete globalThis.__BOARD_HOOKS_LIVE__;
+  delete globalThis.__BOARD_HOOKS_REGISTRY__;
   for (const [key, value] of Object.entries(savedLogEnv)) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -87,23 +87,44 @@ test("registerHooks registers exactly one execute.before and one execute.after",
   assert.equal(registry["execute.after"].length, 1, "one execute.after");
 });
 
-test("a second registerHooks in the same process is a no-op and keeps the first pair live", async () => {
+test("a second registerHooks for the same root replaces the first pair", async () => {
   const { ctx, registry } = fakeCtx();
   const deps = fakeDeps(passingAdmission());
 
-  await registerHooks(ctx, deps);
+  const first = await registerHooks(ctx, deps);
   const second = await registerHooks(ctx, deps);
 
-  assert.equal(registry["execute.before"].length, 1, "the second call adds no before hook");
-  assert.equal(registry["execute.after"].length, 1, "the second call adds no after hook");
-  assert.equal(registry["context"].length, 1, "the second call adds no context hook");
+  assert.equal(registry["execute.before"].length, 1, "the first before hook is replaced, not duplicated");
+  assert.equal(registry["execute.after"].length, 1, "the first after hook is replaced, not duplicated");
+  assert.equal(registry["context"].length, 1, "the first context hook is replaced, not duplicated");
 
-  // The skipped setup's disposer is a no-op: the live pair must survive it.
+  // The second setup owns the live pair: disposing it empties the registry.
+  assert.equal(typeof first.dispose, "function");
   assert.equal(typeof second.dispose, "function");
   await second.dispose();
 
-  assert.equal(registry["execute.before"].length, 1, "first pair's before hook survives");
-  assert.equal(registry["execute.after"].length, 1, "first pair's after hook survives");
+  assert.equal(registry["execute.before"].length, 0, "the live before hook is disposed");
+  assert.equal(registry["execute.after"].length, 0, "the live after hook is disposed");
+  assert.equal(registry["context"].length, 0, "the live context hook is disposed");
+});
+
+test("two different roots each keep their own live registration", async () => {
+  const a = fakeCtx();
+  const b = fakeCtx();
+  const depsA = { ...fakeDeps(passingAdmission()), config: { root: "rootA" } };
+  const depsB = { ...fakeDeps(passingAdmission()), config: { root: "rootB" } };
+
+  const hooksA = await registerHooks(a.ctx, depsA);
+  const hooksB = await registerHooks(b.ctx, depsB);
+
+  assert.equal(a.registry["execute.before"].length, 1, "rootA has a live before hook");
+  assert.equal(b.registry["execute.before"].length, 1, "rootB has a live before hook");
+
+  await hooksA.dispose();
+  assert.equal(a.registry["execute.before"].length, 0, "rootA is disposed");
+  assert.equal(b.registry["execute.before"].length, 1, "disposing rootA must not touch rootB");
+
+  await hooksB.dispose();
 });
 
 test("a dispatch event with a header is passed to admission beforeTool", async () => {
