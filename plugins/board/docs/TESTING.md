@@ -16,9 +16,9 @@ node --test test/*.test.js
 Baseline (measured with Node v26.13.1 on this fork):
 
 ```
-tests 113
+tests 239
 suites 0
-pass 113
+pass 239
 fail 0
 cancelled 0
 skipped 0
@@ -26,7 +26,7 @@ todo 0
 duration_ms ~410
 ```
 
-The board records lane minimums of 113 passing in the hooks and tools lanes; the
+The board records lane minimums of 239 passing in the hooks and tools lanes; the
 full run above is the authority. Re-measure after adding tests.
 
 There is no `npm test` script by design; the command above is the contract. A
