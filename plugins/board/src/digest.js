@@ -92,6 +92,26 @@ export function renderBoardBlock(snapshot) {
   return out;
 }
 
+/**
+ * Structured stall rows for board_digest: one entry per stalled task.
+ * flag is the liveness stall kind (or the first recorded stall flag);
+ * age_ms counts from the stall stamp, falling back to the task's last update.
+ */
+export function stallEntries(tasks, now = Date.now) {
+  const at = typeof now === "function" ? now() : Number(now) || Date.now();
+  return asArray(tasks)
+    .filter((t) => t && t.status === "stalled")
+    .map((t) => {
+      const flags = Array.isArray(t.stall_flags) ? t.stall_flags : [];
+      const since = Number(t.stalled_at || t.updated_at || t.created_at) || 0;
+      return {
+        task_id: t.id || null,
+        flag: t.stall_kind || flags[0] || "stalled",
+        age_ms: since ? Math.max(0, at - since) : 0,
+      };
+    });
+}
+
 /** One protocol line, never multi-line, capped. */
 export function renderNudge(kind, snapshot) {
   const s = snapshot && typeof snapshot === "object" ? snapshot : {};
