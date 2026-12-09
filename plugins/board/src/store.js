@@ -7,13 +7,27 @@ import path from "node:path";
 
 import { sanitize } from "./ids.js";
 import { applyReviewDefaults, migrateLegacyReviews } from "./tasks/rules.js";
+import { LOCK_LEASE_DEFAULT_MS, loadConfig } from "./config.js";
 
 const LOCK_WAIT_MS = 20;
 const LOCK_RETRIES = 250;
 const LOCK_STALE_MS = 10_000;
+const LEASE_FILE = "lease.json";
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Guarded existence probe: EPERM means the process exists but is not ours.
+function pidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === "EPERM");
+  }
 }
 
 function blankBoard(root) {
@@ -119,11 +133,15 @@ export function markRead(board, sessionID, seq) {
 }
 
 export class BoardStore {
-  constructor({ dir } = {}) {
+  constructor({ dir, lock_lease_ms: leaseMs } = {}) {
     this.dir =
       dir && typeof dir === "string"
         ? dir
         : path.join(os.homedir(), ".local", "share", "opencode", "board");
+    const configured = leaseMs == null ? loadConfig({}).lock_lease_ms : leaseMs;
+    const n = Number(configured);
+    this.lockLeaseMs =
+      configured != null && Number.isFinite(n) && n >= 0 ? n : LOCK_LEASE_DEFAULT_MS;
   }
 
   boardPath(root) {
@@ -288,9 +306,89 @@ export class BoardStore {
     return owner !== null && owner === caller;
   }
 
+  leasePath(root) {
+    return path.join(this.lockPath(root), LEASE_FILE);
+  }
+
+  readLease(dir) {
+    const value = this.readJson(path.join(dir, LEASE_FILE), null);
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const pid = Number(value.pid);
+    const heartbeat = Number(value.heartbeat_at);
+    if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(heartbeat)) return null;
+    return {
+      pid,
+      hostname: String(value.hostname == null ? "" : value.hostname),
+      acquired_at: Number(value.acquired_at) || heartbeat,
+      heartbeat_at: heartbeat,
+    };
+  }
+
+  writeLease(dir, lease) {
+    this.writeJsonAtomic(path.join(dir, LEASE_FILE), lease);
+  }
+
+  // Refresh the heartbeat of the lease this process holds. Safe to call from
+  // inside a critical section; a no-op when the lock is not ours.
+  renewLease(root) {
+    const dir = this.lockPath(root);
+    const current = this.readLease(dir);
+    if (!current || current.pid !== process.pid) return null;
+    const now = Date.now();
+    this.writeLease(dir, { ...current, heartbeat_at: now });
+    return now;
+  }
+
+  // True when the lock dir was stale and has been removed.
+  tryTakeOver(dir) {
+    const lease = this.readLease(dir);
+    if (lease) {
+      const sameHost = lease.hostname === os.hostname();
+      const expired = Date.now() - lease.heartbeat_at > this.lockLeaseMs;
+      // A dead owner is safe to displace at once; a live owner is never
+      // displaced on this host, even with a stale heartbeat. Across hosts the
+      // pid cannot be probed, so only an expired heartbeat decides.
+      const canTake = sameHost ? !pidAlive(lease.pid) : expired;
+      if (!canTake) return false;
+    } else {
+      // Older locks without a lease file keep the mtime rule.
+      try {
+        const stat = fs.statSync(dir);
+        if (Date.now() - stat.mtimeMs <= LOCK_STALE_MS) return false;
+      } catch {
+        return true; // Lock vanished; retry immediately.
+      }
+    }
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return true;
+    } catch {
+      return false; // another process may have released it
+    }
+  }
+
+  releaseLock(dir) {
+    try {
+      fs.rmSync(path.join(dir, LEASE_FILE), { force: true });
+    } catch {
+      /* lease already gone */
+    }
+    try {
+      fs.rmdirSync(dir);
+    } catch {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        /* lock already gone */
+      }
+    }
+  }
+
   /**
-   * mkdir-based mutex per root. Stale locks (older than LOCK_STALE_MS) are
-   * taken over. Returns the awaited result of fn.
+   * mkdir-based mutex per root, guarded by a heartbeat lease. A lock is taken
+   * over only when its owner is provably gone: the lease heartbeat expired
+   * (cross-host) or the owner pid is dead (same host). Locks without a lease
+   * file fall back to the old mtime rule. Returns the awaited result of fn.
    */
   async withLock(root, fn) {
     const dir = this.lockPath(root);
@@ -310,21 +408,7 @@ export class BoardStore {
         }
       }
 
-      try {
-        const stat = fs.statSync(dir);
-        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
-          try {
-            fs.rmSync(dir, { recursive: true, force: true });
-          } catch {
-            /* another process may have released it */
-          }
-          continue;
-        }
-      } catch {
-        // Lock vanished; retry immediately.
-        continue;
-      }
-
+      if (this.tryTakeOver(dir)) continue;
       await sleep(LOCK_WAIT_MS);
     }
 
@@ -334,14 +418,29 @@ export class BoardStore {
       throw err;
     }
 
+    const now = Date.now();
+    const lease = {
+      pid: process.pid,
+      hostname: os.hostname(),
+      acquired_at: now,
+      heartbeat_at: now,
+    };
     try {
+      this.writeLease(dir, lease);
+    } catch {
+      /* the lock dir still serializes us */
+    }
+
+    try {
+      // Critical section entry: refresh before running the caller's work.
+      try {
+        this.writeLease(dir, { ...lease, heartbeat_at: Date.now() });
+      } catch {
+        /* best effort */
+      }
       return await fn();
     } finally {
-      try {
-        fs.rmSync(dir, { recursive: true, force: true });
-      } catch {
-        /* lock already gone */
-      }
+      this.releaseLock(dir);
     }
   }
 }

@@ -34,6 +34,10 @@ export const DEFAULT_CONFIG = {
   review_wake: true,
 };
 
+// Lock lease default. Kept out of DEFAULT_CONFIG because config.json (not owned
+// by every lane) must stay in key parity with loadConfig({}) output.
+export const LOCK_LEASE_DEFAULT_MS = 30000;
+
 const NUMERIC = [
   "max_workers",
   "max_attempts",
@@ -52,6 +56,7 @@ const NUMERIC = [
   "rate_limit_per_min",
   "rate_limit_burst",
   "wake_cooldown_ms",
+  "lock_lease_ms",
 ];
 
 function log(...a) {
@@ -86,10 +91,12 @@ export function loadConfig(ctx) {
   const merged = { ...DEFAULT_CONFIG, ...fileConfig, ...optionConfig };
 
   for (const key of NUMERIC) {
+    if (!(key in merged)) continue; // optional knob, default lives with its consumer
     const n = Number(merged[key]);
     if (!Number.isFinite(n) || n < 0) {
-      log("invalid numeric config", key + "=" + String(merged[key]) + ", using", DEFAULT_CONFIG[key]);
-      merged[key] = DEFAULT_CONFIG[key];
+      const fallback = DEFAULT_CONFIG[key] ?? LOCK_LEASE_DEFAULT_MS;
+      log("invalid numeric config", key + "=" + String(merged[key]) + ", using", fallback);
+      merged[key] = fallback;
     } else {
       merged[key] = n;
     }
