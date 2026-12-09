@@ -215,8 +215,11 @@ test("hooks: status gate runs last", async () => {
 test("hooks: a review block still allows board_verdict", async () => {
   const reviewGate = createReviewGate();
   const { ctx, deps, calls, hookFns } = harness({ reviewGate });
+  // The verdict surface belongs to the review seat; ses_1 holds it on t-1.
   deps.tasks = {
-    list: () => [{ session_id: "ses_1", id: "t-1", status: "review", review_state: "requested" }],
+    list: () => [
+      { id: "t-1", status: "review", review_state: "requested", reviewer_session_id: "ses_1" },
+    ],
     get: () => null,
   };
   await registerHooks(ctx, deps);
@@ -226,6 +229,36 @@ test("hooks: a review block still allows board_verdict", async () => {
 
   assert.deepEqual(calls, ["status"]);
   assert.notEqual(event.blocked, true);
+});
+
+test("hooks: the role gate refuses a worker verdict and an unbound task create", async () => {
+  const { ctx, deps, hookFns } = harness();
+  deps.tasks = {
+    list: () => [{ id: "t1", session_id: "ses_w", status: "running" }],
+    get: () => null,
+  };
+  await registerHooks(ctx, deps);
+
+  const verdict = { tool: "board_verdict", sessionID: "ses_w", input: { task_id: "t1" } };
+  await assert.rejects(
+    () => hookFns["execute.before"](verdict),
+    (e) => e instanceof FakeToolError && /ROLE DENIED/.test(e.message),
+  );
+  assert.equal(verdict.blocked, true);
+
+  const post = { tool: "board_post", sessionID: "ses_w", input: {} };
+  await hookFns["execute.before"](post);
+  assert.notEqual(post.blocked, true, "a worker may still report");
+
+  const create = { tool: "board_task_create", sessionID: "ses_unbound", input: {} };
+  await assert.rejects(
+    () => hookFns["execute.before"](create),
+    (e) => e instanceof FakeToolError && /ROLE DENIED/.test(e.message),
+  );
+
+  const read = { tool: "board_read", sessionID: "ses_unbound", input: {} };
+  await hookFns["execute.before"](read);
+  assert.notEqual(read.blocked, true, "reading stays open to an unbound session");
 });
 
 test("hooks: terminal task with pending review is not blocked, review task is", async () => {

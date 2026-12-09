@@ -96,7 +96,7 @@ test("the old [task;wt-task] header still admits, and the key header admits", as
   assert.equal((await tasks.admit(ROOT, keyed.header, ROOT)).ok, true);
 });
 
-test("role is metadata only and both fields stay absent when not given", async (t) => {
+test("role is recorded as task metadata and both fields stay absent when not given", async (t) => {
   const { tasks } = fixture(t);
   const reviewer = await tasks.create(ROOT, { title: "r", role: "reviewer" });
   assert.equal(reviewer.role, "reviewer");

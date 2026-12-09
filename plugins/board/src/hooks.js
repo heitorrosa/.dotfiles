@@ -12,6 +12,7 @@ import { loadAdmission } from "./admission/index.js";
 import { readBind, writeBind, resetRootCache, sanitizeRoot } from "./tools/context.js";
 import { STATUS_NUDGE_TEXT } from "./gates/status-gate.js";
 import { pendingReviewsFor } from "./gates/review-policy.js";
+import { createRoleGate } from "./roles.js";
 import { pendingSummary } from "./scheduler.js";
 import { lastReadSeq } from "./store.js";
 import { admissionLogPath, hookTraceLogPath, appendLog, logPath } from "./load-state.js";
@@ -231,6 +232,10 @@ export async function registerHooks(ctx, deps) {
   // Child sessions bound by admission.afterTool but not attached yet; the
   // next tool call auto-attaches, and a 10-minute prune bounds the map.
   const pendingAttach = new Map();
+
+  // Board-tool role matrix: the bound role (conductor/reviewer/worker/unbound)
+  // decides which board tools this session may call. Default deny.
+  const roleGate = createRoleGate({ store, ctx, log });
 
   // Deterministic attach: a child's first tool call walks its parent chain and
   // consumes the dispatch admission recorded on the parent, so attachment does
@@ -536,6 +541,19 @@ export async function registerHooks(ctx, deps) {
         );
         if (attached.ok) pendingAttach.delete(event.sessionID);
         else log("auto attach pending", String(attached.error || "failed"));
+      }
+      // Role gate: after attach, so a child's first call already has its task
+      // identity. Board tools only; anything outside the bound role's
+      // allowlist is refused (the matrix defaults to deny).
+      const roleIdentity = taskForSessionID(event.sessionID);
+      const roleVerdict = await roleGate.beforeTool(event, {
+        root: rootFor(event.sessionID),
+        identity: roleIdentity,
+      });
+      if (roleVerdict && roleVerdict.block) {
+        event.blocked = true;
+        event.blockReason = String(roleVerdict.content);
+        throw toolError(event.blockReason);
       }
       if (isDispatch(event)) {
         try {

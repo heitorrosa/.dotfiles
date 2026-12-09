@@ -134,7 +134,7 @@ export function taskCreateTool(deps, config) {
         },
         role: {
           type: "string",
-          description: "Metadata only (worker, reviewer, ...): never changes admission, slots, or the worktree",
+          description: "Recorded metadata (worker, reviewer, ...): permissions come from the session's bound role, never from this field",
         },
       },
       required: ["title"],
