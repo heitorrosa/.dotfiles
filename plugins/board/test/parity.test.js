@@ -46,6 +46,7 @@ const EXPECTED_TOOLS = [
   "board_task_resume",
   "board_task_cancel",
   "board_worktree_remove",
+  "board_merge",
   "board_verdict",
   "board_digest",
 ];
@@ -63,7 +64,7 @@ function srcFiles() {
   return out;
 }
 
-test("parity: registerTools yields the 14 tool names in order", () => {
+test("parity: registerTools yields the 15 tool names in order", () => {
   const names = [];
   const editor = { add: (tool) => names.push(tool.name) };
   const deps = {
@@ -77,7 +78,7 @@ test("parity: registerTools yields the 14 tool names in order", () => {
   };
   registerTools(editor, deps);
   assert.deepEqual(names, EXPECTED_TOOLS);
-  assert.equal(names.length, 14);
+  assert.equal(names.length, 15);
 });
 
 test("parity: loadConfig({}) matches config.json plus only board_dir", () => {
