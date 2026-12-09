@@ -6,7 +6,7 @@ import path from "node:path";
 
 import { BoardStore } from "../src/store.js";
 import { TaskService } from "../src/tasks/index.js";
-import { taskCreateTool, hooksStale, HOOKS_STALE_WARNING } from "../src/tools/tasks.js";
+import { taskCreateTool, taskVerdictTool, hooksStale, HOOKS_STALE_WARNING } from "../src/tools/tasks.js";
 import { markLoaded } from "../src/load-state.js";
 import { sanitize } from "../src/ids.js";
 
@@ -188,3 +188,69 @@ test("review model fields persist and come back from list/get", async (t) => {
   }
 });
 
+
+
+// --- board_verdict authorization -------------------------------------------
+
+async function reviewRow(tasks, over = {}) {
+  const task = await tasks.create(ROOT, { title: "verdict" });
+  return tasks.transition(ROOT, task.id, "review", {
+    review_state: "active",
+    review_mode: "subagent",
+    reviewer_session_id: null,
+    reviewer_session_ids: [],
+    ...over,
+  });
+}
+
+function verdictTool(store, tasks) {
+  return taskVerdictTool({ ctx: { session: { get: async () => null } }, store, tasks });
+}
+
+test("board_verdict: the root (main) session may verdict even with a reviewer seated", async (t) => {
+  const { store, tasks } = fixture(t);
+  const row = await reviewRow(tasks, { reviewer_session_id: "ses-rev", reviewer_session_ids: ["ses-rev"] });
+  const out = await verdictTool(store, tasks).execute(
+    { task_id: row.id, verdict: "done", evidence: "main checked" },
+    { sessionID: ROOT },
+  );
+  assert.ok(!JSON.parse(out.content).error, out.content);
+  assert.equal(tasks.get(ROOT, row.id).status, "done");
+});
+
+test("board_verdict: a seated reviewer may verdict", async (t) => {
+  const { store, tasks } = fixture(t);
+  store.writeBind({ [sanitize("ses-rev")]: ROOT });
+  const row = await reviewRow(tasks, { reviewer_session_id: "ses-rev", reviewer_session_ids: ["ses-rev"] });
+  const out = await verdictTool(store, tasks).execute(
+    { task_id: row.id, verdict: "done", evidence: "reviewed" },
+    { sessionID: "ses-rev" },
+  );
+  assert.ok(!JSON.parse(out.content).error, out.content);
+  assert.equal(tasks.get(ROOT, row.id).status, "done");
+});
+
+test("board_verdict: the task's own worker is refused", async (t) => {
+  const { store, tasks } = fixture(t);
+  store.writeBind({ [sanitize("ses-w")]: ROOT });
+  const row = await reviewRow(tasks, { session_id: "ses-w" });
+  const out = await verdictTool(store, tasks).execute(
+    { task_id: row.id, verdict: "done", evidence: "trust me" },
+    { sessionID: "ses-w" },
+  );
+  assert.equal(out.isError, true);
+  assert.match(JSON.parse(out.content).message, /worker cannot verdict itself/);
+  assert.equal(tasks.get(ROOT, row.id).status, "review");
+});
+
+test("board_verdict: an unrelated bound session is refused", async (t) => {
+  const { store, tasks } = fixture(t);
+  store.writeBind({ [sanitize("ses-x")]: ROOT });
+  const row = await reviewRow(tasks, { reviewer_session_id: "ses-rev", reviewer_session_ids: ["ses-rev"] });
+  const out = await verdictTool(store, tasks).execute(
+    { task_id: row.id, verdict: "done", evidence: "not mine" },
+    { sessionID: "ses-x" },
+  );
+  assert.equal(out.isError, true);
+  assert.equal(tasks.get(ROOT, row.id).status, "review");
+});

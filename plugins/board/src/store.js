@@ -239,6 +239,26 @@ export class BoardStore {
     return false;
   }
 
+  // True when a caller is a participant bound to the root but is not the root
+  // session itself: a bind entry for the root, or the session of any task under
+  // it. Used to keep bound participants from acting as "main" on a verdict.
+  isSessionBoundToRoot(root, callerSessionId) {
+    const caller = String(callerSessionId == null ? "" : callerSessionId);
+    if (!caller || caller === String(root)) return false;
+    const entry = this.readBind()[sanitize(caller)];
+    if (entry === root || (entry && typeof entry === "object" && entry.root === root)) return true;
+    try {
+      const state = this.readTasks(root);
+      for (const id of state.order || Object.keys(state.tasks)) {
+        const task = state.tasks[id];
+        if (task && task.session_id === caller) return true;
+      }
+    } catch {
+      /* unreadable tasks: treat as unbound */
+    }
+    return false;
+  }
+
   /**
    * mkdir-based mutex per root. Stale locks (older than LOCK_STALE_MS) are
    * taken over. Returns the awaited result of fn.

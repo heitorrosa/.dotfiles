@@ -429,23 +429,40 @@ export function taskVerdictTool(deps) {
         return { content: errJson("`verdict` must be 'done' or 'rework'."), isError: true };
       const task = deps.tasks.get(root, id);
       if (!task) return { content: errJson("Unknown task '" + id + "'."), isError: true };
-      const isReviewer = task.reviewer_session_id != null && String(task.reviewer_session_id) === sessionID;
-      const isSelfMain =
-        task.review_mode === "self" &&
-        typeof deps.store.isCallerAuthorized === "function" &&
-        deps.store.isCallerAuthorized(root, sessionID);
+      const caller = String(sessionID || "");
+      const isRoot = caller !== "" && caller === String(root);
+      const isWorker = task.session_id != null && String(task.session_id) === caller;
+      const seats = [];
+      if (task.reviewer_session_id != null) seats.push(String(task.reviewer_session_id));
+      if (Array.isArray(task.reviewer_session_ids))
+        for (const seat of task.reviewer_session_ids) seats.push(String(seat));
+      const isSeated = !isWorker && seats.includes(caller);
+      // A participant bound to the root may not act as main; only a seat on
+      // this task lets it verdict.
+      const isBound =
+        typeof deps.store.isSessionBoundToRoot === "function" &&
+        deps.store.isSessionBoundToRoot(root, caller);
       // Main fills the seat only when no reviewer is seated and review is requested.
       const isMainFallback =
+        !isRoot &&
+        !isWorker &&
+        !isSeated &&
+        !isBound &&
         task.reviewer_session_id == null &&
         String(task.review_state || "none") === "requested" &&
         typeof deps.store.isCallerAuthorized === "function" &&
-        deps.store.isCallerAuthorized(root, sessionID);
-      if (!isReviewer && !isSelfMain && !isMainFallback)
-        return { content: errJson("Only the assigned reviewer, or main on a self-reviewed task, can issue a verdict."), isError: true };
+        deps.store.isCallerAuthorized(root, caller);
+      if (!isRoot && !isSeated && !isMainFallback)
+        return {
+          content: errJson(
+            "Only the assigned reviewer, or the root ('main') session, can issue a verdict; a task's own worker cannot verdict itself.",
+          ),
+          isError: true,
+        };
       if (task.status !== "review")
         return { content: errJson("Task '" + id + "' is " + task.status + ", not review."), isError: true };
       const state = String(task.review_state || "none");
-      if (state !== "active" && !(state === "requested" && (task.review_mode === "self" || isMainFallback)))
+      if (!isRoot && state !== "active" && !(state === "requested" && (task.review_mode === "self" || isMainFallback)))
         return { content: errJson("Task '" + id + "' review is " + state + "; no verdict is due."), isError: true };
       const now = Date.now();
       let next;
