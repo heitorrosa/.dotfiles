@@ -140,6 +140,24 @@ export { DEFAULT_ADMISSION_LOG as ADMISSION_LOG } from "./load-state.js";
 // fresh board-dir scan.
 export const knownRoots = new Set();
 
+// Per-root registry of live registrations. It lives on globalThis because hot
+// reload re-runs setup in the same process but re-evaluates this module. Keyed
+// by root and pid: a re-setup for the same root replaces its registration (it
+// must never silently skip), while a different root keeps its own live hooks.
+const HOOK_REGISTRY_KEY = "__BOARD_HOOKS_REGISTRY__";
+
+function hookRegistry() {
+  const existing = globalThis[HOOK_REGISTRY_KEY];
+  if (existing instanceof Map) return existing;
+  const registry = new Map();
+  globalThis[HOOK_REGISTRY_KEY] = registry;
+  return registry;
+}
+
+function hookRegistryKey(root) {
+  return process.pid + "\u0000" + (root == null ? "" : String(root));
+}
+
 // Footers ride the context hook's system injection instead of tool results, so
 // board text never leaks into what the user sees as tool output. One bounded
 // buffer per session, flushed (and cleared) before the model's next call.
@@ -174,18 +192,6 @@ function flushFooters(sessionID, system) {
 
 export async function registerHooks(ctx, deps) {
   logHookLife({ t: new Date().toISOString(), pid: process.pid, ev: "registerHooks-enter", trace: true });
-  // Hooks are process-global: once a setup is live, a second setup (hot reload
-  // re-running index.js) must leave the first registration untouched, else its
-  // disposal removes the only live pair and no events are delivered.
-  if (globalThis.__BOARD_HOOKS_LIVE__) {
-    logHookLife({
-      t: new Date().toISOString(),
-      pid: process.pid,
-      ev: "register-skip",
-      live: globalThis.__BOARD_HOOKS_LIVE__,
-    });
-    return { dispose() {}, registrations: [], abort() {} };
-  }
   traceHook({ t: new Date().toISOString(), pid: process.pid, phase: "register", loadedAt: Date.now() });
   const {
     config,
@@ -208,6 +214,25 @@ export async function registerHooks(ctx, deps) {
     if (err && err.message !== message) err.message = message;
     return err;
   };
+
+  // One live registration per root. A re-setup for the same root disposes the
+  // previous one first, so a hot reload never leaves stale hook code running.
+  const registry = hookRegistry();
+  const registryKey = hookRegistryKey(config.root);
+  const previousRegistration = registry.get(registryKey);
+  if (typeof previousRegistration === "function") {
+    logHookLife({
+      t: new Date().toISOString(),
+      pid: process.pid,
+      ev: "register-replace",
+      root: config.root == null ? null : String(config.root),
+    });
+    try {
+      await previousRegistration();
+    } catch (e) {
+      log("previous hook registration dispose failed", String((e && e.message) || e));
+    }
+  }
 
   // index.js is not re-evaluated on hot reload, so deps.admission is frozen at
   // process start. Rebuild it from a cache-busted import so admission edits
@@ -833,9 +858,6 @@ export async function registerHooks(ctx, deps) {
     }
   });
 
-  // All three hooks are live; mark the process so a re-setup is a no-op.
-  globalThis.__BOARD_HOOKS_LIVE__ = { pid: process.pid, at: Date.now() };
-
   // ── events -> liveness.ingest ───────────────────────────────────────────
   const controller = new AbortController();
   const subscription = (async () => {
@@ -877,8 +899,43 @@ export async function registerHooks(ctx, deps) {
   })();
   void subscription;
 
+  // The registry owns this setup's disposer: the next setup for the same root
+  // calls it before registering its own hooks. abort() also releases the slot
+  // so an explicit teardown (index.js cleanup) does not leave a stale entry.
+  let disposed = false;
+  let dispose;
+  const abort = () => {
+    try {
+      controller.abort();
+    } catch {
+      /* already closed */
+    }
+    if (registry.get(registryKey) === dispose) registry.delete(registryKey);
+  };
+  dispose = async () => {
+    if (disposed) return;
+    disposed = true;
+    abort();
+    for (const reg of [beforeRegistration, afterRegistration, contextRegistration]) {
+      try {
+        if (typeof reg === "function") await reg();
+        else if (reg && typeof reg.dispose === "function") await reg.dispose();
+      } catch {
+        /* registration already gone */
+      }
+    }
+    logHookLife({
+      t: new Date().toISOString(),
+      pid: process.pid,
+      ev: "register-dispose",
+      root: config.root == null ? null : String(config.root),
+    });
+  };
+  registry.set(registryKey, dispose);
+
   return {
     registrations: [beforeRegistration, afterRegistration, contextRegistration],
-    abort: () => controller.abort(),
+    abort,
+    dispose,
   };
 }

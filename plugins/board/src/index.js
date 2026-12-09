@@ -26,10 +26,19 @@ import { createStatusGate } from "./gates/status-gate.js";
 
 const TAG = "[board]";
 
-// Process-wide slot for the live setup's disposer. Hot reload runs setup again
-// in the same process; without this, every reload would add another timer and
+// Per-root registry of live setup disposers. Hot reload runs setup again in
+// the same process; without this, every reload would add another timer and
 // event subscription, and the extra writes could retrigger the reload loop.
-const DISPOSER_KEY = "__opencode_board_plugin_disposer";
+// Keyed by root and pid so a second root does not tear down the first one.
+const DISPOSER_KEY = "__opencode_board_plugin_disposers";
+
+function disposerRegistry() {
+  const existing = globalThis[DISPOSER_KEY];
+  if (existing instanceof Map) return existing;
+  const registry = new Map();
+  globalThis[DISPOSER_KEY] = registry;
+  return registry;
+}
 
 function log(...a) {
   try {
@@ -66,9 +75,13 @@ export default Plugin.define({
   async setup(ctx) {
     let registrationCount = 0;
     hookLife({ t: new Date().toISOString(), pid: process.pid, ev: "setup-start", hooks: registrationCount });
-    // Tear down the previous setup before registering anything. The disposer
-    // is idempotent, so a late host cleanup calling it again is harmless.
-    const previous = globalThis[DISPOSER_KEY];
+    const config = loadConfig(ctx);
+    const disposers = disposerRegistry();
+    const disposerKey = process.pid + "\u0000" + (config.root == null ? "" : String(config.root));
+    // Tear down the previous setup for this root before registering anything.
+    // The disposer is idempotent, so a late host cleanup calling it again is
+    // harmless.
+    const previous = disposers.get(disposerKey);
     if (typeof previous === "function") {
       try {
         await previous();
@@ -106,7 +119,6 @@ export default Plugin.define({
       /* instrumentation must never break setup */
     }
 
-    const config = loadConfig(ctx);
     const store = new BoardStore({ dir: config.board_dir });
     const worktrees = createWorktrees(ctx, config);
     const tasks = new TaskService({ store, config, worktrees });
@@ -248,7 +260,7 @@ export default Plugin.define({
     const disposer = async () => {
       if (disposed) return;
       disposed = true;
-      if (globalThis[DISPOSER_KEY] === disposer) delete globalThis[DISPOSER_KEY];
+      if (disposers.get(disposerKey) === disposer) disposers.delete(disposerKey);
       try {
         scheduler.stop();
       } catch {
@@ -277,7 +289,7 @@ export default Plugin.define({
         }
       }
     };
-    globalThis[DISPOSER_KEY] = disposer;
+    disposers.set(disposerKey, disposer);
     hookLife({ t: new Date().toISOString(), pid: process.pid, ev: "setup-end", hooks: registrationCount });
     return disposer;
   },

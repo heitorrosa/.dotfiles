@@ -17,13 +17,13 @@ const savedLogEnv = {
 };
 let logDir;
 beforeEach(() => {
-  delete globalThis.__BOARD_HOOKS_LIVE__;
+  delete globalThis.__BOARD_HOOKS_REGISTRY__;
   logDir = fs.mkdtempSync(path.join(os.tmpdir(), "hooks-logs-"));
   process.env.BOARD_HOOK_TRACE_LOG = path.join(logDir, "hook-trace.log");
   process.env.BOARD_ADMISSION_LOG = path.join(logDir, "admission.log");
 });
 afterEach(() => {
-  delete globalThis.__BOARD_HOOKS_LIVE__;
+  delete globalThis.__BOARD_HOOKS_REGISTRY__;
   for (const [key, value] of Object.entries(savedLogEnv)) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -46,6 +46,12 @@ function harness({ reviewGate, admission, statusGate } = {}) {
   const hookFns = {};
   let disposer = null;
   let hookCalls = 0;
+  let disposeCount = 0;
+  const registration = () => ({
+    dispose: async () => {
+      disposeCount += 1;
+    },
+  });
   const fakeAdmission =
     admission ||
     {
@@ -61,14 +67,14 @@ function harness({ reviewGate, admission, statusGate } = {}) {
       hook: async (name, fn) => {
         hookCalls += 1;
         hookFns[name] = fn;
-        return { dispose: async () => {} };
+        return registration();
       },
     },
     session: {
       hook: async (name, fn) => {
         hookCalls += 1;
         hookFns[name] = fn;
-        return { dispose: async () => {} };
+        return registration();
       },
     },
     event: {
@@ -116,7 +122,19 @@ function harness({ reviewGate, admission, statusGate } = {}) {
     resolveRootSync: () => "root1",
     toolError: FakeToolError,
   };
-  return { ctx, deps, calls, hookFns, get hookCalls() { return hookCalls; }, disposer: () => disposer && disposer() };
+  return {
+    ctx,
+    deps,
+    calls,
+    hookFns,
+    get hookCalls() {
+      return hookCalls;
+    },
+    get disposeCount() {
+      return disposeCount;
+    },
+    disposer: () => disposer && disposer(),
+  };
 }
 
 test("hooks: isDispatch recognizes session_prompt bodies in input.text", () => {
@@ -212,7 +230,7 @@ test("hooks: a review block still allows board_verdict", async () => {
 
 test("hooks: terminal task with pending review is not blocked, review task is", async () => {
   const run = async (status) => {
-    delete globalThis.__BOARD_HOOKS_LIVE__;
+    delete globalThis.__BOARD_HOOKS_REGISTRY__;
     const reviewGate = createReviewGate();
     const { ctx, deps, hookFns } = harness({ reviewGate });
     deps.tasks = {
@@ -367,17 +385,58 @@ test("hooks: admission unavailable refuses the subagent call", async () => {
   assert.equal(event.blockReason, ADMISSION_UNAVAILABLE);
 });
 
-test("hooks: a second registerHooks in the same process is a no-op", async () => {
+const blockIdentity = (root) => ({ root, taskId: "t-" + root, worktreeId: "wt-" + root });
+
+test("hooks: a second registerHooks for the same root replaces the first", async () => {
   const h = harness();
+  h.deps.liveness.snapshot = () => blockIdentity("root1");
   const first = await registerHooks(h.ctx, h.deps);
   const second = await registerHooks(h.ctx, h.deps);
 
-  assert.equal(h.hookCalls, 3, "one setup registers execute.before, execute.after, and context");
-  assert.equal(first.registrations.length, 3, "the first setup's registrations stay live");
-  assert.equal(typeof second.dispose, "function", "the skipped setup returns a no-op dispose");
-  await second.dispose();
-  assert.equal(h.hookCalls, 3, "the no-op dispose registers or disposes nothing");
-  assert.equal(first.registrations.length, 3, "the first setup's registrations survive the no-op dispose");
+  assert.equal(h.hookCalls, 6, "each setup registers execute.before, execute.after, and context");
+  assert.equal(first.registrations.length, 3);
+  assert.equal(second.registrations.length, 3);
+  assert.equal(h.disposeCount, 3, "the first setup's three registrations are disposed, not skipped");
+
+  const event = { sessionID: "ses_1", system: [] };
+  await h.hookFns["context"](event);
+  assert.match(event.system.map((p) => p.text).join("\n"), /<board>/);
+});
+
+test("hooks: different roots each keep their own live hooks", async () => {
+  const a = harness();
+  a.deps.config = { root: "rootA" };
+  a.deps.liveness.snapshot = () => blockIdentity("rootA");
+  const b = harness();
+  b.deps.config = { root: "rootB" };
+  b.deps.liveness.snapshot = () => blockIdentity("rootB");
+
+  await registerHooks(a.ctx, a.deps);
+  await registerHooks(b.ctx, b.deps);
+
+  assert.equal(a.disposeCount, 0, "registering rootB must not dispose rootA");
+  assert.equal(b.disposeCount, 0, "registering rootB starts with nothing to dispose");
+
+  const eventA = { sessionID: "ses_a", system: [] };
+  await a.hookFns["context"](eventA);
+  const eventB = { sessionID: "ses_b", system: [] };
+  await b.hookFns["context"](eventB);
+  assert.match(eventA.system.map((p) => p.text).join("\n"), /root=rootA/);
+  assert.match(eventB.system.map((p) => p.text).join("\n"), /root=rootB/);
+});
+
+test("hooks: a re-register after dispose still delivers the board block", async () => {
+  const h = harness();
+  h.deps.liveness.snapshot = () => blockIdentity("root1");
+  const first = await registerHooks(h.ctx, h.deps);
+  await first.dispose();
+  assert.equal(h.disposeCount, 3, "dispose tears down all three registrations");
+
+  const second = await registerHooks(h.ctx, h.deps);
+  assert.equal(second.registrations.length, 3);
+  const event = { sessionID: "ses_1", system: [] };
+  await h.hookFns["context"](event);
+  assert.match(event.system.map((p) => p.text).join("\n"), /root=root1/);
 });
 
 test("hooks: returns registrations and an abort function", async () => {
@@ -386,6 +445,7 @@ test("hooks: returns registrations and an abort function", async () => {
 
   assert.equal(hooks.registrations.length, 3);
   assert.equal(typeof hooks.abort, "function");
+  assert.equal(typeof hooks.dispose, "function");
   assert.doesNotThrow(() => hooks.abort());
 });
 
