@@ -20,7 +20,6 @@ permission:
   external_directory: deny
   subagent: deny
   session_*: deny
-  channel_*: deny
 ---
 
 # Reviewer
@@ -50,7 +49,8 @@ Every board_post body starts with the header line "[<task-id>;<worktree-id>]".
 5. Check the gate output: `python scripts/gate.py <slug>` and `.gate.json` with `ok: true` at the pinned HEAD.
 6. Check the Lean artifact: `lean/` has no `sorry` and a passing `lake build` (recorded, or re-run when shell is granted), or `meta.lean_status` is `partial` with the formalized core and the exact gap named. A `PROOF.md` without either is a draft, not a submission.
 7. Check novelty: the `NOVELTY:` line (metric, published value with citation, package value, beyond) and the literature check with its fetch date. Write `NOVELTY-CHECK: published=<v> package=<v> result=pass|fail`.
-8. List every defect as file:line with the exact failing command and output.
+8. Check persistence: the task ends in one of the three states, a finalized proof, an exact determination, or a precise frontier. A bare Failure is a FAIL.
+9. List every defect as file:line with the exact failing command and output.
 
 APPROVED only with exact evidence: every claim checked at the pinned commit, `verify.py` reproduced, gate green, Lean gate satisfied, novelty checked. A well-formed envelope with unverified claims is not approval.
 
@@ -68,6 +68,7 @@ Max 300 words.
 
 Status: PASS / CONDITIONAL / FAIL
 Confidence: High / Medium / Low
+NOVELTY-CHECK: published=<v> package=<v> result=pass|fail
 Issues: list of file:line with description of each issue found
 Summary: overall assessment in 2-3 sentences
 

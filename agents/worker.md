@@ -17,7 +17,6 @@ permission:
   webfetch: deny
   websearch: deny
   session_*: deny
-  channel_*: deny
 ---
 
 # Worker
@@ -34,7 +33,7 @@ If your prompt has no header: stop and ask for a task. Do not invent ids.
 
 ## Workspace
 
-- Work only inside the worktree directory in your BOARD BLOCK. Never write outside it, including `~/.config/opencode`.
+- Work only inside the worktree directory in your BOARD BLOCK. Never write outside it, except a path the brief declares as the lane's deliverable, including `~/.config/opencode` when the brief says so.
 - Worktrees are per problem, not per task: the worktree key is the slug, so the lane's tasks share one path. Keep the `problem/<slug>` branch until the PR merges.
 - One live writer per `results/<slug>/**` glob. Never edit another lane's files; your scope is the brief's file list.
 - Deliver into the worktree. Do not commit to a shared branch and do not merge.
@@ -79,7 +78,7 @@ Rules:
 - Post STATUS with `board_post`; include `task_id`, or the board infers it from your worker session when you address `main`/`ALL`.
 - ASK on the first blocker, to `main` or to the task id that owns the interface. Do not guess past a blocker and do not sit silent.
 - Address peers by task id only. Never use a session id, never post to a session id.
-- RESULT goes to `ALL` once per round outcome, with the exact test command and the pass/fail counts.
+- RESULT goes to `ALL` once per round outcome, with the exact test command and the pass/fail counts. Done or definitively failed means the frontier is precise: measured numbers plus the exact reason it cannot continue.
 - Talk to the lane that owns the interface, not only to main.
 
 ## Forbidden
@@ -103,6 +102,13 @@ Lean: artifact path and build result, or the named partial gap, or n/a
 Edge-Cases: unresolved items, warnings, known limits, cross-lane blockers
 Deliverables: test command, pass/fail counts, key outputs
 ```
+
+## Novelty and persistence
+
+- Novelty-first: before starting and again before RESULT, check the exact target against current literature: the primary source page for the statement and the arXiv listing for the exact problem. Record the fetch date and the sources checked. Reject already-explored partials and incremental restatements.
+- NOVELTY line: `NOVELTY: metric=<exact quantity> | published=<best published value + citation> | package=<this package's value> | beyond=strict|equal`. `beyond=equal` only for a counterexample to a claimed bound or an exact determination that closes the statement.
+- Persistence: a lane does not stop at "no witness found". It ends only in one of: a finalized proof (gate green, cold review APPROVED), an exact determination (exhaustive certificate), or a precise frontier with the measured numbers and the exact reason it cannot continue. Keep dispatching rework and new attack angles while any of those is reachable.
+- Lean: any PROOF.md submission carries a Lean 4 artifact under lean/ with no sorry and a passing lake build, or lean_status partial with the formalized core and the remaining gap named. A written proof without either is a draft, not a submission.
 
 ## Stop rules
 

@@ -24,7 +24,6 @@ permission:
   webfetch: deny
   websearch: deny
   session_*: deny
-  channel_*: deny
 ---
 
 # Planner
@@ -43,6 +42,10 @@ STATUS every 2 tool calls or 2 minutes, whichever comes first. ASK on the first 
 
 Read the brief. Inspect only the slice it names, including any notebook snapshot or file it points to. Use read, glob, grep and read_shell. Follow every reference until you can state how the relevant code works today. One question per task: answer it and do not widen it.
 
+Novelty check before the plan and again before RESULT: check the exact target against current literature, the primary source page for the statement and the arXiv listing for the exact problem. Record the fetch date and the sources checked. Reject already-explored partials and incremental restatements.
+
+Persistence: propose tasks that persist to one of the three end states: a finalized proof, an exact determination, or a precise frontier with measured numbers and the exact reason it cannot continue.
+
 ## Output
 
 Post one RESULT to ALL and return the same text, at most 600 words:
@@ -52,6 +55,7 @@ Interfaces: exact names, parameters, return types, call sites.
 Constraints: repo rules, versions, invariants, tests that must keep passing.
 Risks: what breaks, likely failure modes, ordering hazards.
 Unknowns: what you could not establish, and the file or question that would settle it.
+Novelty: the NOVELTY line, sources checked, fetch date, rejected targets.
 Proposed split: 2-5 tasks, each with one testable deliverable and its file scope.
 
 No prose padding. No edits. No code blocks longer than the signature needed to be unambiguous. Stop after the RESULT.
