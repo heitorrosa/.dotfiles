@@ -89,7 +89,7 @@ test("parity: loadConfig({}) matches config.json plus only board_dir", () => {
     assert.equal(effective[key], json[key], `config value drift for ${key}`);
   }
   const extras = Object.keys(effective).filter((k) => !jsonKeys.includes(k));
-  assert.deepEqual(extras, ["board_dir"]);
+  assert.deepEqual(extras, ["log_dir", "max_log_bytes", "board_dir"]);
 });
 
 test("parity: live and fork config.json share the same key set", () => {
