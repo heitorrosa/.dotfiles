@@ -12,6 +12,11 @@ import {
   zeroMetrics,
   rememberSession,
   doneDeps,
+  headerWorktreeIds,
+  liveWorktreeSiblings,
+  normalizeRole,
+  normalizeWorktreeKey,
+  worktreeIdOf,
 } from "./rules.js";
 
 export class TaskService {
@@ -50,6 +55,8 @@ export class TaskService {
       parent_task_id = null,
       created_by = null,
       review_mode = null,
+      worktree_key = null,
+      role = null,
     } = {},
   ) {
     const at = this.now();
@@ -58,6 +65,8 @@ export class TaskService {
       : 2;
     const depList = Array.isArray(deps) ? deps.map(String) : [];
     const files = Array.isArray(files_touched) ? files_touched.map(String) : [];
+    const key = normalizeWorktreeKey(worktree_key);
+    const roleValue = normalizeRole(role);
 
     return this._mutate(root, async (state) => {
       let id = taskId(at);
@@ -70,7 +79,7 @@ export class TaskService {
           break;
         }
       }
-      const wid = worktreeIdFor(id);
+      const wid = key ? worktreeIdFor(key) : worktreeIdFor(id);
       const status = doneDeps(state, depList) ? "ready" : "queued";
       const briefPath =
         typeof brief === "string" && brief.trim() !== ""
@@ -119,6 +128,8 @@ export class TaskService {
         last_read_seq: 0,
         rounds: 0,
         metrics: zeroMetrics(at),
+        ...(key ? { worktree_key: key } : {}),
+        ...(roleValue ? { role: roleValue } : {}),
       };
 
       state.tasks[id] = task;
@@ -183,7 +194,29 @@ export class TaskService {
       if (task.worktree && task.worktree.path && !task.worktree.removed) {
         return task;
       }
-      const wid = task.worktree?.id || worktreeIdFor(task.id);
+      const key = task.worktree_key ? String(task.worktree_key) : null;
+      const at = this.now();
+
+      // One key is one worktree: a sibling that already claimed it wins, so
+      // both tasks resolve to the same path and branch.
+      let shared = null;
+      if (key) {
+        for (const otherId of state.order) {
+          const other = state.tasks[otherId];
+          if (!other || other.id === task.id || String(other.worktree_key || "") !== key) continue;
+          if (other.worktree && other.worktree.path && !other.worktree.removed) {
+            shared = other.worktree;
+            break;
+          }
+        }
+      }
+      if (shared) {
+        task.worktree = { ...shared };
+        task.updated_at = at;
+        return task;
+      }
+
+      const wid = (task.worktree && task.worktree.id) || worktreeIdOf(task);
       const declared = WORKSPACES.includes(task.workspace) ? task.workspace : "git";
       const mode = WORKSPACES.includes(opts.workspace) ? opts.workspace : declared;
       const baseDir =
@@ -191,7 +224,6 @@ export class TaskService {
         this.config.canonical_dir ||
         this.config.checkout ||
         process.cwd();
-      const at = this.now();
 
       // read/direct borrow the canonical checkout: no host worktree, no move.
       if (mode === "read" || mode === "direct") {
@@ -216,7 +248,7 @@ export class TaskService {
       task.worktree = {
         id: wid,
         path: created.directory,
-        branch: created.branch || `swarm/${task.id}`,
+        branch: created.branch || (key ? `problem/${key}` : `swarm/${task.id}`),
         base: created.base || this.config.worktree_base || "HEAD",
         mode,
         owned: mode === "git",
@@ -224,6 +256,35 @@ export class TaskService {
       };
       task.updated_at = at;
       return task;
+    });
+  }
+
+  /**
+   * Remove a task's worktree under the store lock. Refuses while a sibling
+   * task sharing the worktree (same path or same worktree_key) is live.
+   */
+  async removeWorktree(root, id, force = false) {
+    if (!this.worktrees) throw new Error("TaskService.removeWorktree requires worktrees");
+    return this._mutate(root, async (state) => {
+      const task = state.tasks[id];
+      if (!task) return { ok: false, reason: `unknown task '${id}'` };
+      const wt = task.worktree;
+      if (!wt || !wt.path || wt.removed) {
+        return { ok: false, reason: `task '${id}' has no worktree to remove` };
+      }
+      const live = liveWorktreeSiblings(state, task);
+      if (live.length) {
+        return {
+          ok: false,
+          reason: `worktree is shared with live sibling task(s) ${live.map((t) => t.id).join(", ")}; finish or cancel them first`,
+          siblings: live.map((t) => t.id),
+        };
+      }
+      if (typeof this.worktrees.remove !== "function") throw new Error("worktrees.remove is unavailable");
+      await this.worktrees.remove(wt.path, Boolean(force));
+      task.worktree = { ...wt, removed: true, owned: false };
+      task.updated_at = this.now();
+      return { ok: true, removed: wt.path, task };
     });
   }
 
@@ -242,7 +303,7 @@ export class TaskService {
       const state = this.store.readTasks(root);
       const task = state.tasks[parsed.taskId];
       if (!task) return { ok: false, reason: "unknown task" };
-      if (parsed.worktreeId !== (task.worktree?.id || worktreeIdFor(task.id))) {
+      if (!headerWorktreeIds(task).includes(parsed.worktreeId)) {
         return { ok: false, reason: "header does not match task" };
       }
       if (task.status !== "ready") {

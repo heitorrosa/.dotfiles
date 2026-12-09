@@ -18,17 +18,19 @@ export function worktreeRemoveTool(deps) {
     async execute(args, context) {
       const { root } = await ctxBoard(deps, context);
       const id = String((args && args.task_id) || "").trim();
-      const task = deps.tasks.get(root, id);
-      if (!task) return { content: errJson("Unknown task '" + id + "'.") };
-      const wt = task.worktree;
-      if (!wt || !wt.path) return { content: errJson("Task '" + id + "' has no worktree to remove.") };
-      if (!deps.worktrees || typeof deps.worktrees.remove !== "function")
-        return { content: errJson("worktrees.remove is unavailable.") };
-      await deps.worktrees.remove(wt.path, !!(args && args.force));
-      const next = await deps.tasks.transition(root, id, task.status, {
-        worktree: { ...wt, removed: true, owned: false },
-      });
-      return { content: okJson({ ok: true, task_id: id, removed: wt.path, task: taskPayload(next) }) };
+      if (!id) return { content: errJson("`task_id` is required.") };
+      if (!deps.tasks || typeof deps.tasks.removeWorktree !== "function")
+        return { content: errJson("tasks.removeWorktree is unavailable.") };
+      let res;
+      try {
+        res = await deps.tasks.removeWorktree(root, id, !!(args && args.force));
+      } catch (e) {
+        return { content: errJson(String((e && e.message) || e)) };
+      }
+      if (!res || res.ok === false) return { content: errJson((res && res.reason) || "worktree removal failed.") };
+      return {
+        content: okJson({ ok: true, task_id: id, removed: res.removed, task: taskPayload(res.task) }),
+      };
     },
   };
 }
