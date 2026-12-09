@@ -259,6 +259,35 @@ export class BoardStore {
     return false;
   }
 
+  // True when the caller may act as "main" for this root. The root is often a
+  // board name, not a session id, so equality alone is not enough: a top-level
+  // session (no parentID) bound to the root, or the root's recorded owner, also
+  // counts. parentID comes from the host session record, never the bind map, so
+  // a child cannot pass by claiming the root. Without that record we refuse.
+  async isCallerMain(root, callerSessionId, getSession) {
+    const caller = String(callerSessionId == null ? "" : callerSessionId);
+    const r = String(root == null ? "" : root);
+    if (!caller) return false;
+    if (caller === r) return true;
+    let record = null;
+    if (typeof getSession === "function") {
+      try {
+        record = await getSession(caller);
+      } catch {
+        record = null;
+      }
+    }
+    if (!record || typeof record !== "object") return false;
+    const inner = record.data && typeof record.data === "object" ? record.data : record;
+    const parent = inner.parentID || inner.parentId || inner.parent_id || inner.parent || null;
+    if (parent) return false;
+    const entry = this.readBind()[sanitize(caller)];
+    if (entry === r || (entry && typeof entry === "object" && entry.root === r)) return true;
+    const board = this.readBoard(r);
+    const owner = board && board.owner != null ? String(board.owner) : null;
+    return owner !== null && owner === caller;
+  }
+
   /**
    * mkdir-based mutex per root. Stale locks (older than LOCK_STALE_MS) are
    * taken over. Returns the awaited result of fn.

@@ -404,6 +404,19 @@ export function taskCancelTool(deps) {
   };
 }
 
+// "Main" for a root: the root itself, a top-level session bound to it, or its
+// recorded owner. Falls back to equality-only (then refusal) without a lookup.
+async function callerIsMain(deps, root, caller) {
+  if (!caller) return false;
+  if (typeof deps.store.isCallerMain !== "function") return caller === String(root);
+  const getSession = async (sessionID) => {
+    const api = deps.ctx && deps.ctx.session;
+    if (!api || typeof api.get !== "function") return null;
+    return api.get({ sessionID });
+  };
+  return deps.store.isCallerMain(root, caller, getSession);
+}
+
 export function taskVerdictTool(deps) {
   return {
     name: "board_verdict",
@@ -432,6 +445,8 @@ export function taskVerdictTool(deps) {
       const caller = String(sessionID || "");
       const isRoot = caller !== "" && caller === String(root);
       const isWorker = task.session_id != null && String(task.session_id) === caller;
+      const isMain = !isWorker && (await callerIsMain(deps, root, caller));
+      const isMainAuthority = isRoot || isMain;
       const seats = [];
       if (task.reviewer_session_id != null) seats.push(String(task.reviewer_session_id));
       if (Array.isArray(task.reviewer_session_ids))
@@ -452,7 +467,7 @@ export function taskVerdictTool(deps) {
         String(task.review_state || "none") === "requested" &&
         typeof deps.store.isCallerAuthorized === "function" &&
         deps.store.isCallerAuthorized(root, caller);
-      if (!isRoot && !isSeated && !isMainFallback)
+      if (!isMainAuthority && !isSeated && !isMainFallback)
         return {
           content: errJson(
             "Only the assigned reviewer, or the root ('main') session, can issue a verdict; a task's own worker cannot verdict itself.",
@@ -462,7 +477,7 @@ export function taskVerdictTool(deps) {
       if (task.status !== "review")
         return { content: errJson("Task '" + id + "' is " + task.status + ", not review."), isError: true };
       const state = String(task.review_state || "none");
-      if (!isRoot && state !== "active" && !(state === "requested" && (task.review_mode === "self" || isMainFallback)))
+      if (!isMainAuthority && state !== "active" && !(state === "requested" && (task.review_mode === "self" || isMainFallback)))
         return { content: errJson("Task '" + id + "' review is " + state + "; no verdict is due."), isError: true };
       const now = Date.now();
       let next;

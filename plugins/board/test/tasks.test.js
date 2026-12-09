@@ -193,8 +193,12 @@ test("review model fields persist and come back from list/get", async (t) => {
 // --- board_verdict authorization -------------------------------------------
 
 async function reviewRow(tasks, over = {}) {
-  const task = await tasks.create(ROOT, { title: "verdict" });
-  return tasks.transition(ROOT, task.id, "review", {
+  return reviewRowAt(tasks, ROOT, over);
+}
+
+async function reviewRowAt(tasks, root, over = {}) {
+  const task = await tasks.create(root, { title: "verdict" });
+  return tasks.transition(root, task.id, "review", {
     review_state: "active",
     review_mode: "subagent",
     reviewer_session_id: null,
@@ -205,6 +209,14 @@ async function reviewRow(tasks, over = {}) {
 
 function verdictTool(store, tasks) {
   return taskVerdictTool({ ctx: { session: { get: async () => null } }, store, tasks });
+}
+
+function verdictToolWithSessions(store, tasks, sessions) {
+  return taskVerdictTool({
+    ctx: { session: { get: async ({ sessionID }) => (sessions && sessions[sessionID]) || null } },
+    store,
+    tasks,
+  });
 }
 
 test("board_verdict: the root (main) session may verdict even with a reviewer seated", async (t) => {
@@ -253,4 +265,101 @@ test("board_verdict: an unrelated bound session is refused", async (t) => {
   );
   assert.equal(out.isError, true);
   assert.equal(tasks.get(ROOT, row.id).status, "review");
+});
+
+// --- board_verdict with a board-name root -----------------------------------
+
+const NAME_ROOT = "swarm-build";
+
+test("board_verdict: a top-level bound session is main when the root is a name", async (t) => {
+  const { store, tasks } = fixture(t);
+  store.writeBind({ [sanitize("ses-name-main")]: NAME_ROOT });
+  const row = await reviewRowAt(tasks, NAME_ROOT, {
+    reviewer_session_id: "ses-rev",
+    reviewer_session_ids: ["ses-rev"],
+  });
+  const out = await verdictToolWithSessions(store, tasks, { "ses-name-main": {} }).execute(
+    { task_id: row.id, verdict: "done", evidence: "main checked" },
+    { sessionID: "ses-name-main" },
+  );
+  assert.ok(!JSON.parse(out.content).error, out.content);
+  assert.equal(tasks.get(NAME_ROOT, row.id).status, "done");
+});
+
+test("board_verdict: a child session cannot pass as main by holding the root bind", async (t) => {
+  const { store, tasks } = fixture(t);
+  store.writeBind({ [sanitize("ses-name-child")]: NAME_ROOT });
+  const row = await reviewRowAt(tasks, NAME_ROOT, {
+    reviewer_session_id: "ses-rev",
+    reviewer_session_ids: ["ses-rev"],
+  });
+  const out = await verdictToolWithSessions(store, tasks, {
+    "ses-name-child": { parentID: "ses-name-main" },
+  }).execute({ task_id: row.id, verdict: "done", evidence: "child" }, { sessionID: "ses-name-child" });
+  assert.equal(out.isError, true);
+  assert.match(JSON.parse(out.content).message, /Only the assigned reviewer/);
+  assert.equal(tasks.get(NAME_ROOT, row.id).status, "review");
+});
+
+test("board_verdict: the task's own worker is refused even when top-level", async (t) => {
+  const { store, tasks } = fixture(t);
+  store.writeBind({ [sanitize("ses-name-w")]: NAME_ROOT });
+  const row = await reviewRowAt(tasks, NAME_ROOT, { session_id: "ses-name-w" });
+  const out = await verdictToolWithSessions(store, tasks, { "ses-name-w": {} }).execute(
+    { task_id: row.id, verdict: "done", evidence: "trust me" },
+    { sessionID: "ses-name-w" },
+  );
+  assert.equal(out.isError, true);
+  assert.match(JSON.parse(out.content).message, /worker cannot verdict itself/);
+  assert.equal(tasks.get(NAME_ROOT, row.id).status, "review");
+});
+
+test("board_verdict: a seated reviewer is allowed when the root is a name", async (t) => {
+  const { store, tasks } = fixture(t);
+  store.writeBind({ [sanitize("ses-name-rev")]: NAME_ROOT });
+  const row = await reviewRowAt(tasks, NAME_ROOT, {
+    reviewer_session_id: "ses-name-rev",
+    reviewer_session_ids: ["ses-name-rev"],
+  });
+  const out = await verdictToolWithSessions(store, tasks, {
+    "ses-name-rev": { parentID: "ses-name-main" },
+  }).execute({ task_id: row.id, verdict: "done", evidence: "reviewed" }, { sessionID: "ses-name-rev" });
+  assert.ok(!JSON.parse(out.content).error, out.content);
+  assert.equal(tasks.get(NAME_ROOT, row.id).status, "done");
+});
+
+test("board_verdict: the root's recorded owner is main", async (t) => {
+  const { store } = fixture(t);
+  store.writeBoard(NAME_ROOT, {
+    root: NAME_ROOT,
+    next_seq: 1,
+    messages: [],
+    participants: [],
+    dedupe: {},
+    read_cursors: {},
+    owner: "ses-name-owner",
+  });
+  const topLevel = async () => ({});
+  assert.equal(await store.isCallerMain(NAME_ROOT, "ses-name-owner", topLevel), true);
+  assert.equal(await store.isCallerMain(NAME_ROOT, "ses-name-other", topLevel), false);
+  // A child never passes, owner or not.
+  assert.equal(
+    await store.isCallerMain(NAME_ROOT, "ses-name-owner", async () => ({ parentID: "ses-name-main" })),
+    false,
+  );
+});
+
+test("board_verdict: unavailable session lookup falls back to refusing", async (t) => {
+  const { store, tasks } = fixture(t);
+  store.writeBind({ [sanitize("ses-name-nolookup")]: NAME_ROOT });
+  const row = await reviewRowAt(tasks, NAME_ROOT, {
+    reviewer_session_id: "ses-rev",
+    reviewer_session_ids: ["ses-rev"],
+  });
+  const out = await verdictTool(store, tasks).execute(
+    { task_id: row.id, verdict: "done", evidence: "no lookup" },
+    { sessionID: "ses-name-nolookup" },
+  );
+  assert.equal(out.isError, true);
+  assert.equal(tasks.get(NAME_ROOT, row.id).status, "review");
 });
