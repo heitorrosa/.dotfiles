@@ -8,7 +8,7 @@ import { BoardStore } from "../src/store.js";
 import { TaskService } from "../src/tasks/index.js";
 import { taskCreateTool, taskVerdictTool, hooksStale, HOOKS_STALE_WARNING } from "../src/tools/tasks.js";
 import { markLoaded } from "../src/load-state.js";
-import { sanitize } from "../src/ids.js";
+import { sanitize, taskId } from "../src/ids.js";
 
 const ROOT = "swarm-tasks-attach";
 
@@ -362,4 +362,119 @@ test("board_verdict: unavailable session lookup falls back to refusing", async (
   );
   assert.equal(out.isError, true);
   assert.equal(tasks.get(NAME_ROOT, row.id).status, "review");
+});
+
+// --- DAG correctness -------------------------------------------------------
+
+function deterministicFixture(t, at = 1_000_000) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-tasks-dag-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new BoardStore({ dir });
+  const tasks = new TaskService({ store, config: { max_workers: 3 }, now: () => at });
+  return { store, tasks, at };
+}
+
+function pinRandom(value = 0) {
+  const original = Math.random;
+  Math.random = () => value;
+  return () => {
+    Math.random = original;
+  };
+}
+
+test("create rejects a self-dependency", async (t) => {
+  const { tasks, at } = deterministicFixture(t);
+  const restore = pinRandom();
+  try {
+    const id = taskId(at);
+    await assert.rejects(tasks.create(ROOT, { title: "self", deps: [id] }), /cannot depend on itself/);
+    assert.equal(tasks.list(ROOT).length, 0, "nothing was created");
+  } finally {
+    restore();
+  }
+});
+
+test("create rejects a dependency cycle A->B->A", async (t) => {
+  const { tasks, at } = deterministicFixture(t);
+  const restore = pinRandom();
+  try {
+    const bId = taskId(at + 1); // B's id after the collision salt on A
+    const a = await tasks.create(ROOT, { title: "A", deps: [bId] });
+    assert.equal(a.status, "queued", "missing dep keeps A queued");
+    await assert.rejects(tasks.create(ROOT, { title: "B", deps: [a.id] }), /dependency cycle/);
+  } finally {
+    restore();
+  }
+});
+
+test("a valid dependency chain still promotes", async (t) => {
+  const { tasks } = fixture(t);
+  const a = await tasks.create(ROOT, { title: "A" });
+  const b = await tasks.create(ROOT, { title: "B", deps: [a.id] });
+  assert.equal(a.status, "ready");
+  assert.equal(b.status, "queued");
+
+  await tasks.transition(ROOT, a.id, "done");
+  const promoted = await tasks.promoteReady(ROOT);
+  assert.deepEqual(promoted, [b.id]);
+  assert.equal(tasks.get(ROOT, b.id).status, "ready");
+});
+
+// --- dispatch attempt records ---------------------------------------------
+
+test("admission opens an attempt and binds the worker session", async (t) => {
+  const { tasks } = fixture(t);
+  const task = await tasks.create(ROOT, { title: "attempts" });
+  assert.equal((await tasks.admit(ROOT, task.header, ROOT)).ok, true);
+  await tasks.bindSession(ROOT, task.id, "ses-worker");
+
+  const summary = tasks.metrics(ROOT, task.id).attempt_log;
+  assert.equal(summary.count, 1);
+  assert.deepEqual(summary.by_outcome, { open: 1 });
+  assert.equal(summary.last.attempt, 1);
+  assert.equal(summary.last.session_id, "ses-worker");
+});
+
+test("attempt records close on done, rework, cancel and stall", async (t) => {
+  const { tasks } = fixture(t);
+  const cases = [
+    ["done", (id) => tasks.transition(ROOT, id, "done")],
+    [
+      "rework",
+      async (id) => {
+        await tasks.transition(ROOT, id, "review");
+        await tasks.transition(ROOT, id, "ready", { last_verdict: "rework" });
+      },
+    ],
+    ["cancelled", (id) => tasks.transition(ROOT, id, "cancelled")],
+    ["stalled", (id) => tasks.transition(ROOT, id, "stalled")],
+  ];
+  for (const [outcome, act] of cases) {
+    const task = await tasks.create(ROOT, { title: outcome });
+    await tasks.admit(ROOT, task.header, ROOT);
+    await act(task.id);
+    const summary = tasks.metrics(ROOT, task.id).attempt_log;
+    assert.deepEqual(summary.by_outcome, { [outcome]: 1 }, outcome);
+    assert.equal(summary.last.outcome, outcome);
+  }
+});
+
+// --- skip unchanged writes -------------------------------------------------
+
+test("_mutate skips the tasks write when nothing changed", async (t) => {
+  const { store, tasks } = fixture(t);
+  const task = await tasks.create(ROOT, { title: "noop" });
+
+  let writes = 0;
+  const original = store.writeTasks.bind(store);
+  store.writeTasks = (...args) => {
+    writes += 1;
+    return original(...args);
+  };
+
+  await tasks.promoteReady(ROOT); // nothing queued: state is unchanged
+  assert.equal(writes, 0, "unchanged mutation does not rewrite");
+
+  await tasks.transition(ROOT, task.id, "running"); // real change
+  assert.equal(writes, 1, "changed mutation rewrites once");
 });

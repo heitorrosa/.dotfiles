@@ -142,3 +142,77 @@ export function doneDeps(state, deps) {
     return Boolean(dep) && dep.status === "done";
   });
 }
+
+/**
+ * True when giving task `taskId` the dependencies `deps` would close a cycle:
+ * a dep (or anything it depends on, transitively) already reaches taskId.
+ * Missing dep tasks are ignored; they cannot close a cycle on their own.
+ */
+export function wouldCycle(state, taskId, deps) {
+  const target = String(taskId);
+  const seen = new Set();
+  const stack = (deps || []).map(String);
+  while (stack.length) {
+    const id = stack.pop();
+    if (id === target) return true;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const task = state.tasks[id];
+    if (!task || !Array.isArray(task.deps)) continue;
+    for (const next of task.deps) stack.push(String(next));
+  }
+  return false;
+}
+
+/** Open a dispatch attempt: { attempt, at, session_id, outcome: null }. */
+export function openAttempt(task, { at, session_id = null } = {}) {
+  if (!Array.isArray(task.attempt_log)) task.attempt_log = [];
+  const entry = {
+    attempt: (Number(task.attempts) || 0) + 1,
+    at,
+    session_id: session_id == null ? null : String(session_id),
+    outcome: null,
+  };
+  task.attempt_log.push(entry);
+  return entry;
+}
+
+/** Fill session_id on the newest open attempt, if it is still empty. */
+export function bindAttempt(task, sessionId) {
+  if (sessionId == null) return null;
+  const log = Array.isArray(task.attempt_log) ? task.attempt_log : [];
+  for (let i = log.length - 1; i >= 0; i -= 1) {
+    const entry = log[i];
+    if (!entry || entry.outcome != null) continue;
+    if (entry.session_id == null) entry.session_id = String(sessionId);
+    return entry;
+  }
+  return null;
+}
+
+/** Close the newest open attempt with `outcome`. No-op when none is open. */
+export function closeAttempt(task, outcome) {
+  const log = Array.isArray(task.attempt_log) ? task.attempt_log : [];
+  for (let i = log.length - 1; i >= 0; i -= 1) {
+    const entry = log[i];
+    if (!entry || entry.outcome != null) continue;
+    entry.outcome = String(outcome);
+    return entry;
+  }
+  return null;
+}
+
+/** Compact view of a task's attempt log: counts per outcome plus the last entry. */
+export function attemptSummary(task) {
+  const log = Array.isArray(task && task.attempt_log) ? task.attempt_log : [];
+  const by_outcome = {};
+  for (const entry of log) {
+    const outcome = entry && entry.outcome != null ? String(entry.outcome) : "open";
+    by_outcome[outcome] = (by_outcome[outcome] || 0) + 1;
+  }
+  return {
+    count: log.length,
+    by_outcome,
+    last: log.length ? { ...log[log.length - 1] } : null,
+  };
+}
