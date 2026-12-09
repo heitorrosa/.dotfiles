@@ -12,6 +12,11 @@ import {
   zeroMetrics,
   rememberSession,
   doneDeps,
+  wouldCycle,
+  openAttempt,
+  bindAttempt,
+  closeAttempt,
+  attemptSummary,
 } from "./rules.js";
 
 export class TaskService {
@@ -30,8 +35,11 @@ export class TaskService {
   async _mutate(root, fn) {
     return this.store.withLock(root, async () => {
       const state = this.store.readTasks(root);
+      // The scheduler calls promoteReady every second per root: skip the
+      // rewrite when the mutation left the serialized state unchanged.
+      const before = JSON.stringify(state);
       const result = await fn(state);
-      this.store.writeTasks(root, state);
+      if (JSON.stringify(state) !== before) this.store.writeTasks(root, state);
       return result;
     });
   }
@@ -69,6 +77,14 @@ export class TaskService {
           id = `${taskId(at)}-${state.next_task.toString(36)}`;
           break;
         }
+      }
+      // DAG correctness: no self-edge and no dependency that loops back here.
+      // doneDeps stays the readiness authority; this only rejects bad graphs.
+      if (depList.includes(id)) {
+        throw new Error(`task '${id}' cannot depend on itself`);
+      }
+      if (wouldCycle(state, id, depList)) {
+        throw new Error(`dependency cycle: '${id}' would reach itself through ${depList.join(", ")}`);
       }
       const wid = worktreeIdFor(id);
       const status = doneDeps(state, depList) ? "ready" : "queued";
@@ -108,6 +124,7 @@ export class TaskService {
         session_ids: [],
         attached: false,
         attempts: 0,
+        attempt_log: [],
         max_attempts: maxAttempts,
         deadline_at: null,
         created_at: at,
@@ -264,6 +281,7 @@ export class TaskService {
       task.dispatched_by = caller;
       task.updated_at = at;
       task.metrics.last_event_at = at;
+      openAttempt(task, { at });
       this.store.writeTasks(root, state);
       return { ok: true, task };
     });
@@ -330,6 +348,7 @@ export class TaskService {
       rememberSession(task, sessionId);
       task.session_id = String(sessionId);
       task.status = "running";
+      bindAttempt(task, sessionId);
       if (!task.started_at) task.started_at = this.now();
       task.updated_at = this.now();
       return task;
@@ -357,6 +376,7 @@ export class TaskService {
       task.session_id = String(sessionId);
       task.status = "running";
       task.attached = true;
+      bindAttempt(task, sessionId);
       if (!task.started_at) task.started_at = at;
       task.updated_at = at;
       task.metrics.last_event_at = at;
@@ -383,6 +403,10 @@ export class TaskService {
       }
       merged.metrics = merged.metrics || zeroMetrics(at);
       merged.metrics.last_event_at = at;
+      if (status === "done") closeAttempt(merged, "done");
+      else if (status === "cancelled") closeAttempt(merged, "cancelled");
+      else if (status === "stalled") closeAttempt(merged, "stalled");
+      else if (status === "ready" && patch && patch.last_verdict === "rework") closeAttempt(merged, "rework");
       state.tasks[id] = merged;
       return merged;
     });
@@ -404,6 +428,7 @@ export class TaskService {
       task.metrics.last_event_at = at;
       if (task.status === "failed") task.ended_at = at;
       else task.ended_at = null;
+      closeAttempt(task, task.status === "failed" ? "failed" : "released");
       return task;
     });
   }
@@ -490,6 +515,7 @@ export class TaskService {
       task_id: task.id,
       status: task.status,
       ...task.metrics,
+      attempt_log: attemptSummary(task),
       msgs: { ...task.metrics.msgs },
       tokens: { ...task.metrics.tokens },
     };

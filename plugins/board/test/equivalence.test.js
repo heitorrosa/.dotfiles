@@ -51,6 +51,9 @@ const EXPORT_MODULES = [
 
 let cases = 0;
 
+// Fixed clock shared by the lifecycle run and its expected snapshot.
+const CLOCK = 9000000;
+
 function tmpDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-equivalence-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -182,7 +185,7 @@ test("equivalence: admission decisions", { skip: !HAVE_OLD && "pre-split tree no
 });
 
 async function runTasks(TaskService, BoardStore, storeDir, baseDir) {
-  const clock = 9000000;
+  const clock = CLOCK;
   const store = new BoardStore({ dir: storeDir });
   // read workspaces borrow the canonical dir; the stub only satisfies the
   // claim() guard that a worktree surface was injected.
@@ -225,6 +228,13 @@ function toReviewModel(run) {
       review_round: 0,
       review_deadline_at: null,
     });
+    // attempt_log is an intentional persisted field the pre-split tree lacks:
+    // admission opens one entry, bindSession fills its session, and review
+    // neither closes nor reopens it.
+    next.attempt_log =
+      step === "afterCreate"
+        ? []
+        : [{ attempt: 1, at: CLOCK, session_id: step === "claimed" ? null : "ses-eq", outcome: null }];
     out[step] = next;
   }
   return out;
