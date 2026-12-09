@@ -140,27 +140,36 @@ export { DEFAULT_ADMISSION_LOG as ADMISSION_LOG } from "./load-state.js";
 // fresh board-dir scan.
 export const knownRoots = new Set();
 
-// Append `text` to a tool result's string or text-part content, or push a new
-// part when none exists. Returns false when there is nothing to append to.
-export function appendText(result, text) {
-  if (!result) return false;
-  const content = result.content;
-  if (typeof content === "string") {
-    if (content.includes(text)) return false;
-    result.content = content + text;
-    return true;
+// Footers ride the context hook's system injection instead of tool results, so
+// board text never leaks into what the user sees as tool output. One bounded
+// buffer per session, flushed (and cleared) before the model's next call.
+const FOOTER_BUFFER_MAX = 20;
+const footerBuffers = new Map();
+
+function bufferFooter(sessionID, text) {
+  const sid = String(sessionID || "");
+  if (!sid || !text) return;
+  let lines = footerBuffers.get(sid);
+  if (!lines) {
+    lines = [];
+    footerBuffers.set(sid, lines);
   }
-  if (Array.isArray(content)) {
-    const lastText = [...content].reverse().find((c) => c && c.type === "text");
-    if (!lastText) {
-      result.content = [...content, { type: "text", text: text.trimStart() }];
-      return true;
-    }
-    if (String(lastText.text || "").includes(text)) return false;
-    lastText.text = String(lastText.text || "") + text;
-    return true;
+  for (const raw of String(text).split(/\r?\n/)) {
+    const line = raw.trimEnd();
+    if (!line) continue;
+    if (lines.length > 0 && lines[lines.length - 1] === line) continue;
+    lines.push(line);
   }
-  return false;
+  if (lines.length > FOOTER_BUFFER_MAX) lines.splice(0, lines.length - FOOTER_BUFFER_MAX);
+}
+
+function flushFooters(sessionID, system) {
+  const sid = String(sessionID || "");
+  const lines = footerBuffers.get(sid);
+  if (!lines || lines.length === 0) return;
+  if (!Array.isArray(system)) return; // keep them for the next context event
+  system.push({ type: "text", text: lines.join("\n") });
+  footerBuffers.delete(sid);
 }
 
 export async function registerHooks(ctx, deps) {
@@ -683,14 +692,14 @@ export async function registerHooks(ctx, deps) {
         event.status === "completed" &&
         event.result
       ) {
-        appendText(event.result, NOTICE_TEXT);
+        bufferFooter(event.sessionID, NOTICE_TEXT);
       }
     } catch (e) {
       log("notice failed", String((e && e.message) || e));
     }
     try {
-      // Review debt rides board_* results so the nudge never appears as a chat
-      // message; review_wake (off by default) is the only chat path.
+      // Review debt is buffered for the context hook so the nudge never appears
+      // as a chat message; review_wake (off by default) is the only chat path.
       if (
         event &&
         typeof event.tool === "string" &&
@@ -700,13 +709,16 @@ export async function registerHooks(ctx, deps) {
       ) {
         const root = rootFor(event.sessionID);
         const line = reviewDebtLine(root, String(event.sessionID || ""));
-        if (line) reviewFooterAdded = appendText(event.result, line);
+        if (line) {
+          bufferFooter(event.sessionID, line);
+          reviewFooterAdded = true;
+        }
       }
     } catch (e) {
       log("review footer failed", String((e && e.message) || e));
     }
     try {
-      // Pending reminders ride board_* tool results as a footer, so they never
+      // Pending reminders are buffered for the context hook, so they never
       // appear as a chat message. Rate is the pending_nudge_ms age threshold.
       if (
         !reviewFooterAdded &&
@@ -719,15 +731,15 @@ export async function registerHooks(ctx, deps) {
       ) {
         const root = rootFor(event.sessionID);
         const pending = await pendingSummary({ tasks, config, root });
-        if (pending.count > 0) appendText(event.result, "\n\n" + pending.text);
+        if (pending.count > 0) bufferFooter(event.sessionID, pending.text);
       }
     } catch (e) {
       log("pending footer failed", String((e && e.message) || e));
     }
     try {
       // Unread footer: a post returns the count and up-to-5 preview of messages
-      // addressed to this session (or its task) past its read cursor. The
-      // cursor never moves here; only an explicit board_read advances it.
+      // addressed to this session (or its task) past its read cursor. Buffered
+      // for the context hook; the cursor never moves here, only board_read does.
       if (
         event &&
         event.tool === "board_post" &&
@@ -750,9 +762,9 @@ export async function registerHooks(ctx, deps) {
               (m) => m.seq + " | " + m.from + " | " + m.type + " | " + oneLine(m.body, UNREAD_CHARS),
             );
             const more = unread.length > UNREAD_SHOW ? "\n…" + (unread.length - UNREAD_SHOW) + " more" : "";
-            appendText(
-              event.result,
-              "\n\n[board] " +
+            bufferFooter(
+              sessionID,
+              "[board] " +
                 unread.length +
                 " unread message(s) addressed to you since seq " +
                 lastRead +
@@ -774,7 +786,7 @@ export async function registerHooks(ctx, deps) {
         const task = sessionID ? taskForSessionID(sessionID) : null;
         if (task) {
           const nudge = statusGate.afterTool(event, task);
-          if (nudge && event.result) appendText(event.result, STATUS_NUDGE_TEXT);
+          if (nudge) bufferFooter(event.sessionID, STATUS_NUDGE_TEXT);
         }
       }
     } catch (e) {
@@ -811,10 +823,11 @@ export async function registerHooks(ctx, deps) {
         }
       }
       const snapshot = liveness.snapshot(sessionID);
-      if (!snapshot) return;
-      const text = digest.renderBoardBlock(snapshot);
+      const text = snapshot ? digest.renderBoardBlock(snapshot) : "";
       if (text && event && Array.isArray(event.system))
         event.system.push({ type: "text", text });
+      // Buffered footer lines ride the same channel, after the board block.
+      flushFooters(sessionID, event && event.system);
     } catch {
       /* fail-open: board errors never break model calls */
     }

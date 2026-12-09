@@ -137,7 +137,7 @@ test("board_read persists the last returned seq as the caller's cursor", async (
   assert.equal(lastReadSeq(store.readBoard(ROOT), SID), 3);
 });
 
-test("a successful board_post appends unread previews addressed to the session or its task", async (t) => {
+test("a successful board_post buffers unread previews for the next context event, not the tool result", async (t) => {
   const { store } = fixture(t);
   seed(store, [
     msg(1, "main", "INFO", "not mine"),
@@ -150,17 +150,22 @@ test("a successful board_post appends unread previews addressed to the session o
   const result = { content: JSON.stringify({ ok: true }) };
   await hookFns["execute.after"]({ tool: "board_post", sessionID: SID, status: "completed", result });
 
-  assert.match(result.content, /2 unread message\(s\) addressed to you since seq 1/);
-  assert.match(result.content, /2 \| ses-unread-2 \| ASK \| hello world/);
-  assert.match(result.content, /3 \| ses-unread-2 \| INFO \| task addressed/);
-  assert.match(result.content, /Call board_read/);
-  assert.doesNotMatch(result.content, /not mine/);
-  assert.doesNotMatch(result.content, /broadcast/);
+  assert.doesNotMatch(result.content, /unread message\(s\)/, "the footer must not leak into the tool result");
+
+  const event = { sessionID: SID, system: [] };
+  await hookFns["context"](event);
+  const injected = event.system.map((p) => p.text).join("\n");
+  assert.match(injected, /2 unread message\(s\) addressed to you since seq 1/);
+  assert.match(injected, /2 \| ses-unread-2 \| ASK \| hello world/);
+  assert.match(injected, /3 \| ses-unread-2 \| INFO \| task addressed/);
+  assert.match(injected, /Call board_read/);
+  assert.doesNotMatch(injected, /not mine/);
+  assert.doesNotMatch(injected, /broadcast/);
   // Reading stays explicit: the hook must not advance the cursor.
   assert.equal(lastReadSeq(store.readBoard(ROOT), SID), 1);
 });
 
-test("unread footer caps previews at 5 and truncates text to 200 chars", async (t) => {
+test("unread previews cap at 5 and truncate text to 200 chars in the context event", async (t) => {
   const { store } = fixture(t);
   const messages = [];
   for (let i = 1; i <= 7; i += 1) messages.push(msg(i, SID, "INFO", i === 1 ? "y".repeat(300) : "note " + i));
@@ -169,13 +174,17 @@ test("unread footer caps previews at 5 and truncates text to 200 chars", async (
   const hookFns = await hooks(t, store);
   const result = { content: "{}" };
   await hookFns["execute.after"]({ tool: "board_post", sessionID: SID, status: "completed", result });
+  assert.doesNotMatch(result.content, /unread message\(s\)/);
 
-  assert.match(result.content, /7 unread message\(s\)/);
-  const rows = result.content.split("\n").filter((l) => /^\d+ \| /.test(l));
+  const event = { sessionID: SID, system: [] };
+  await hookFns["context"](event);
+  const injected = event.system.map((p) => p.text).join("\n");
+  assert.match(injected, /7 unread message\(s\)/);
+  const rows = injected.split("\n").filter((l) => /^\d+ \| /.test(l));
   assert.equal(rows.length, 5);
   assert.ok(rows[0].includes("y".repeat(200)));
   assert.ok(!rows[0].includes("y".repeat(201)), "body must be truncated to 200 chars");
-  assert.match(result.content, /…2 more/);
+  assert.match(injected, /…2 more/);
 });
 
 test("no unread footer when everything addressed to the session is already read", async (t) => {
@@ -187,4 +196,7 @@ test("no unread footer when everything addressed to the session is already read"
   await hookFns["execute.after"]({ tool: "board_post", sessionID: SID, status: "completed", result });
 
   assert.doesNotMatch(result.content, /unread message\(s\)/);
+  const event = { sessionID: SID, system: [] };
+  await hookFns["context"](event);
+  assert.doesNotMatch(event.system.map((p) => p.text).join("\n"), /unread message\(s\)/);
 });

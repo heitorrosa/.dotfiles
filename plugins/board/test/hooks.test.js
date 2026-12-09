@@ -670,7 +670,7 @@ function pendingHarness({ list, pending_nudge_ms = 60000 } = {}) {
   return h;
 }
 
-test("hooks: board_* tool result gets the pending footer", async () => {
+test("hooks: board_* tool result buffers the pending footer for the context event", async () => {
   const old = Date.now() - 120_000;
   const { ctx, deps, hookFns } = pendingHarness({
     list: [{ id: "t1", status: "ready", updated_at: old }],
@@ -683,10 +683,18 @@ test("hooks: board_* tool result gets the pending footer", async () => {
     status: "completed",
     result,
   });
-  assert.ok(result.content.endsWith("\n\n[board] 1 pending task(s); post a verdict or resume them."));
+  assert.equal(result.content, "task list", "the footer must not leak into the tool result");
+  const event = { sessionID: "ses_1", system: [] };
+  await hookFns["context"](event);
+  assert.ok(
+    event.system
+      .map((p) => p.text)
+      .join("\n")
+      .endsWith("[board] 1 pending task(s); post a verdict or resume them."),
+  );
 });
 
-test("hooks: board_* tool result gets the review-debt footer once", async () => {
+test("hooks: board_* tool result buffers the review-debt footer once", async () => {
   const old = Date.now() - 11 * 60000;
   const { ctx, deps, hookFns } = pendingHarness({
     list: [
@@ -702,9 +710,27 @@ test("hooks: board_* tool result gets the review-debt footer once", async () => 
     status: "completed",
     result,
   });
-  const line = "\n\n[board] 2 review(s) awaiting verdict; oldest t-old. Post board_verdict or dispatch the reviewer.";
-  assert.ok(result.content.endsWith(line));
-  assert.equal(result.content.split("review(s) awaiting verdict").length - 1, 1);
+  assert.equal(result.content, "ok", "the footer must not leak into the tool result");
+  const event = { sessionID: "ses_1", system: [] };
+  await hookFns["context"](event);
+  const injected = event.system.map((p) => p.text).join("\n");
+  const line = "[board] 2 review(s) awaiting verdict; oldest t-old. Post board_verdict or dispatch the reviewer.";
+  assert.ok(injected.endsWith(line));
+  assert.equal(injected.split("review(s) awaiting verdict").length - 1, 1);
+});
+
+test("hooks: the status nudge follows the context channel, not the tool result", async () => {
+  const { ctx, deps, hookFns } = harness({
+    statusGate: { beforeTool: () => undefined, afterTool: () => true, dispose() {} },
+  });
+  deps.tasks = { list: () => [{ id: "t1", session_id: "ses_1", status: "running" }], get: () => null };
+  await registerHooks(ctx, deps);
+  const result = { content: "shell output" };
+  await hookFns["execute.after"]({ tool: "bash", sessionID: "ses_1", status: "completed", result });
+  assert.equal(result.content, "shell output", "the nudge must not leak into the tool result");
+  const event = { sessionID: "ses_1", system: [] };
+  await hookFns["context"](event);
+  assert.match(event.system.map((p) => p.text).join("\n"), /STATUS due: post STATUS now \(done, next, blocker\)\./);
 });
 
 test("hooks: non-board tools never get the pending footer", async () => {
