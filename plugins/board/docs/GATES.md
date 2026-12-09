@@ -1,9 +1,10 @@
 # Gates
 
-Two stateful guards live above the tool surface. They are independent modules
-(`src/gates/review-gate.js`, `src/gates/status-gate.js`) so each state machine is small and
-tested in isolation. Both are keyed by session id and both fail open on internal
-error.
+Two guards live above the tool surface. They are independent modules
+(`src/gates/review-gate.js`, `src/gates/status-gate.js`) so each is small and
+tested in isolation. The status gate keeps per-session state; the review gate is
+stateless (it derives debt from task state on every call). Both fail open on
+internal error.
 
 | Gate | Question | Refusal |
 | --- | --- | --- |
@@ -14,70 +15,71 @@ error.
 
 ## Review gate
 
-`createReviewGate({ log })` keeps `Map<sessionID, Set<taskID>>` of review debt:
-the reviewer tasks a session is responsible for resolving.
+`createReviewGate({ log })` returns `{ beforeTool, afterTool, pending }` and
+keeps no memory map. Debt is recomputed from task state on each call by
+`pendingReviewsFor(tasks, sessionId)` (`src/gates/review-policy.js`): a task is
+pending debt when its status is `review` and `review_state` is `requested` or
+`active`. `own` is the subset whose `session_id` is the caller.
 
-### How debt is created
+The gate polices two actors, identified by the role the hook passes in
+(`matchTask` in `src/hooks.js`: a task whose `session_id` matches is `worker`,
+otherwise a seated reviewer is `reviewer`):
 
-Debt is added when a wake message matches:
+### Reviewer seat (`role === "reviewer"`)
 
-```
-/\[board\] (?:REVIEW READY|REVIEWER DONE) ([A-Za-z0-9_-]+)/
-```
-
-`reviewWakeText` (in `src/gates/review-policy.js`) produces those texts:
-
-- `[board] REVIEWER DONE <id> for <review_of>. Post a verdict.`
-- `[board] REVIEW READY <id> mode=self ...`
-- `[board] REVIEW READY <id> mode=subagent. Create a reviewer task with
-  parent_task_id=<id>.`
-
-So the gate only arms when the session is actually told a review is pending; a
-task that merely reaches `review` does not silently block anyone.
-
-### Read allowlist
-
-While debt is outstanding, every tool **not** on this list is blocked:
+A reviewer is read-scoped. These tools are refused with
+`[board] REVIEWER SEAT: ...`:
 
 ```
-read, execute, grep, glob, list, board_read, board_digest, board_verdict,
-board_task_create, board_task_attach, board_task_cancel, board_task_resume,
-board_attach, board_post, session_read, session_metrics, session_list
+edit, write, patch, shell, subagent, task,
+board_task_create, board_task_resume, board_task_cancel
 ```
 
-The list is exactly the set needed to clear debt plus read-only inspection.
-Anything that would mutate the workspace (`edit`, `write`, `patch`, `shell`, …)
-is refused.
+Everything else is allowed, including `board_read`, `board_post`,
+`board_verdict`, `board_digest`, and the read/execute tools.
+
+### Worker debt (`role === "worker"`)
+
+When the caller's own task is parked in `review` with a pending
+`review_state`, these tools are refused with
+`[board] REVIEW REQUIRED: <ids>. ...`:
+
+```
+edit, write, patch, shell, subagent, task,
+board_task_create, board_task_resume, board_task_cancel
+```
+
+This is a deny list, not an allowlist: any tool outside it (reads,
+`board_post`, `board_verdict`, `board_read`, …) stays available, so the worker
+can always report and can always discharge debt.
 
 ### Transition
 
+There is no wake-text arming step. Debt exists exactly while the task is
+`review` + `review_state` in `{requested, active}`:
+
 ```
-            wake text matches NOTE_RE
-  none ─────────────────────────────────▶ pending
-   ▲                                          │
-   │   board_verdict | board_task_cancel      │ any other tool
-   │   board_task_resume | board_task_create  │ (not allowlisted)
-   └──────────────────────────────────────────┘  → ToolError refusal
+task reaches review / review_state requested|active
+        │
+        ▼
+   pending debt ── mutating tool ──▶ refusal
+        │
+        ▼
+   board_verdict | cancel | resume | rework changes the task
+        │
+        ▼
+   debt gone (derived, nothing to clear)
 ```
 
-On `afterTool` with `status === "completed"`, the gate clears the key derived
-from the call:
-
-- `board_task_create` → `input.parent_task_id`
-- `board_verdict` / `board_task_cancel` / `board_task_resume` → `input.task_id`
-
-`argValue` reads `event.input`, `event.args`, or `event.arguments`, including
-nested shapes, so host differences do not break clearing.
+`afterTool` is a no-op: a successful verdict/cancel/resume already changed the
+task, so the next `beforeTool` sees no debt. `pending()` is retained for legacy
+callers and returns `[]`.
 
 ### Deadlock rules
 
 - The session can always read and always call `board_post`, so it can ask for
   help even while blocked.
-- It can always create a reviewer task, cancel, resume, or post a verdict —
-  the four ways to discharge debt.
-- Because debt is keyed per session and cleared by task id, creating a
-  reviewer task clears the parent; the reviewer's own debt arms separately when
-  its wake text arrives.
+- It can always post a verdict, cancel, or resume — the ways to discharge debt.
 - A refusal names the outstanding task ids so the model does not have to guess.
 
 ---
@@ -163,19 +165,23 @@ The review gate takes over at that point.
 
 ## Interaction and ordering
 
-Both gates run in `execute.before`, review first. A session can be in review
-debt and status debt at once; review wins because it is checked first. Since the
-review allowlist includes `board_post`, clearing one does not require passing
-the other. Neither gate mutates task status.
+Both gates run in `execute.before`, in this order: review gate, admission
+(dispatch only, `subagent`/`task`), then status gate. A session can be in review
+debt and status debt at once; review wins because it is checked first. The
+review gate only blocks its deny list, which excludes `board_post`, so clearing
+one does not require passing the other. Neither gate mutates task status.
 
 ## Test invariants
 
 The gate tests encode the contract:
 
-- Review debt arms only from the `[board] REVIEW READY|REVIEWER DONE` note.
-- A non-allowlisted tool is refused with the task ids in the message.
-- `board_verdict`, `board_task_create(parent_task_id)`, cancel, and resume clear
+- Review debt is derived from `status === "review"` + `review_state` in
+  `{requested, active}`; no wake text is involved.
+- A mutating tool is refused with the task ids in the message; a read or
+  `board_post` is not.
+- `board_verdict`, cancel, and resume change the task, so the next call sees no
   debt.
+- A reviewer seat is refused tree edits and task mutation, but may verdict.
 - Status counts only real work, never `board_*`, `subagent`, or `NO_COUNT`
   reads.
 - The block fires at `cadence_block_calls`/`cadence_block_ms`, not before.
