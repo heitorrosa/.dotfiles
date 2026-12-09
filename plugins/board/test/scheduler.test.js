@@ -244,7 +244,7 @@ function nudgeFixture({ list = [], config = { pending_nudge_ms: 60_000 }, start 
   };
 }
 
-test("pendingNudge never wakes, even long after the interval", async () => {
+test("tick never wakes or lists tasks for pending work", async () => {
   const t = nudgeFixture({
     list: [
       { id: "a", status: "ready", dispatched_by: "ses_a", updated_at: 1_000_000 - 600_000 },
@@ -258,7 +258,7 @@ test("pendingNudge never wakes, even long after the interval", async () => {
   await t.scheduler.tick();
 
   assert.deepEqual(t.wakes, [], "the scheduler must never call wake for pending tasks");
-  assert.equal(t.listCalls(), 0, "the tick no longer lists tasks");
+  assert.equal(t.listCalls(), 0, "the tick does not list tasks");
 });
 
 test("pendingSummary counts ready+review older than the interval", async () => {

@@ -60,12 +60,6 @@ export function createScheduler({
     return pendingSummary({ tasks, config: cfg, root, now });
   }
 
-  async function pendingNudge(root) {
-    // Deliberately inert: pending reminders are footers on board_* tool
-    // results (pendingSummary), so nothing is ever delivered as a chat message.
-    return [];
-  }
-
   async function tick() {
     // A slow promote/liveness pass skips the next beat instead of stacking.
     if (running) return false;
@@ -86,13 +80,6 @@ export function createScheduler({
           await liveness.tick();
         } catch (e) {
           warn("liveness.tick failed", e);
-        }
-      }
-      for (const root of list) {
-        try {
-          await pendingNudge(root);
-        } catch (e) {
-          warn("pendingNudge failed", e);
         }
       }
       return true;
