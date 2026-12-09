@@ -109,8 +109,49 @@ export async function tick(ctx) {
         record.lastPostAt = Number(task.last_post_at || 0) || record.lastPostAt;
         if (task.worktree && task.worktree.id) record.worktreeId = task.worktree.id;
         if (task.attached === true) record.attached = true;
+        // Heartbeat: a board tool call from this task-bound session is proof of
+        // life, so stamp the task's seen clock (last_post_at in this schema).
+        if (
+          record.taskId &&
+          record.last_board_at &&
+          record.last_board_at > (Number(task.last_post_at) || 0) &&
+          typeof tasks.heartbeat === "function"
+        ) {
+          try {
+            const stamped = await tasks.heartbeat(ctx.rootOf(record), record.taskId, record.last_board_at);
+            if (stamped) record.lastPostAt = Number(stamped.last_post_at) || record.lastPostAt;
+          } catch {
+            /* fail-open: a heartbeat failure never breaks the tick */
+          }
+        }
       }
       const timestamp = now();
+      // Settlement from the worker lifecycle: the host said the session ended
+      // but no RESULT was posted. Give it stall_idle_ms of quiet before
+      // declaring the task stalled, instead of leaving it running forever.
+      if (task && task.status === "running" && record.ended === true && !record.result_seen) {
+        const endedAt = record.ended_at || record.last_event_at || 0;
+        if (
+          endedAt &&
+          timestamp - endedAt > cfg.stall_idle_ms &&
+          typeof tasks.transition === "function" &&
+          liveChildren(ctx, ctx.rootOf(record), task.id).length === 0
+        ) {
+          try {
+            await tasks.transition(ctx.rootOf(record), task.id, "stalled", {
+              stall_kind: "no_result",
+              stalled_at: timestamp,
+            });
+          } catch {
+            /* derived state only */
+          }
+          record.taskStatus = "stalled";
+          record.stall_kind = "no_result";
+          record.escalated = true;
+          await postWarn(ctx, record, "NO_RESULT");
+          continue;
+        }
+      }
       if (task && task.status === "idle" && !record.escalated) {
         const last = record.last_event_at || task.idle_at || task.last_post_at || record.started_at || 0;
         if (last && timestamp - last > cfg.stall_idle_ms) {
@@ -160,6 +201,11 @@ export async function onSessionIdle(ctx, sessionId) {
   const status = (task && task.status) || record.taskStatus;
   const attached = record.attached === true || Boolean(task && task.attached === true);
   const active = status === "dispatching" || status === "running";
+  // The host reported the worker session ended (completed, error, cancelled).
+  // Without a RESULT that is a settlement, not a review: tick stalls it after
+  // stall_idle_ms. A plain session.idle leaves `ended` false and keeps the old
+  // behaviour.
+  const ended = record.ended === true;
 
   if (!last) {
     // A running lane that went idle with no posts still finished its turn,
@@ -169,7 +215,7 @@ export async function onSessionIdle(ctx, sessionId) {
     record.idle_at = now();
     const quietSince = Math.max(record.started_at || 0, record.last_event_at || 0);
     const quiet = record.idle_at - quietSince >= cfg.no_message_quiet_ms;
-    if (quiet && attached && status === "running" && record.taskId && tasks && typeof tasks.transition === "function") {
+    if (!ended && quiet && attached && status === "running" && record.taskId && tasks && typeof tasks.transition === "function") {
       const patch = { idle_at: record.idle_at };
       const lastPostAt = Number(task && task.last_post_at) || record.lastPostAt || 0;
       if (lastPostAt) patch.last_post_at = lastPostAt;
@@ -213,6 +259,7 @@ export async function onSessionIdle(ctx, sessionId) {
         ) || null;
   }
   const isResult = Boolean(result);
+  if (isResult) record.result_seen = true;
 
   if (record.taskId && tasks && typeof tasks.transition === "function") {
     try {
@@ -242,19 +289,25 @@ export async function onSessionIdle(ctx, sessionId) {
         // verdict when attached even without a RESULT; dispatching keeps idle.
         // Live children hold the parent back from review.
         const children = liveChildren(ctx, root, record.taskId);
-        const target = children.length
-          ? blockedTarget(children)
-          : status === "running" && attached
-            ? "review"
-            : "idle";
-        const patch = { last_post_seq: last.seq, idle_at: now() };
-        if (record.lastPostAt) patch.last_post_at = record.lastPostAt;
-        if (target === "review") Object.assign(patch, reviewPatchFor(task, now(), cfg));
-        await tasks.transition(root, record.taskId, target, patch);
-        record.taskStatus = target;
-        record.idle_at = now();
-        if (target === "review") {
-          await wakeReview(ctx, root, record.taskId);
+        if (ended && status === "running" && children.length === 0) {
+          // The host ended the worker without a RESULT: leave it running so
+          // tick can settle it as stalled/no_result after stall_idle_ms.
+          record.idle_at = now();
+        } else {
+          const target = children.length
+            ? blockedTarget(children)
+            : status === "running" && attached
+              ? "review"
+              : "idle";
+          const patch = { last_post_seq: last.seq, idle_at: now() };
+          if (record.lastPostAt) patch.last_post_at = record.lastPostAt;
+          if (target === "review") Object.assign(patch, reviewPatchFor(task, now(), cfg));
+          await tasks.transition(root, record.taskId, target, patch);
+          record.taskStatus = target;
+          record.idle_at = now();
+          if (target === "review") {
+            await wakeReview(ctx, root, record.taskId);
+          }
         }
       }
     } catch {

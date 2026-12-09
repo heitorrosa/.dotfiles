@@ -449,6 +449,26 @@ export class TaskService {
     });
   }
 
+  /**
+   * Stamps activity from a task-bound session without changing its status.
+   * The schema has no last_seen_at, so last_post_at is the seen clock.
+   * Idempotent and monotonic; returns the task (or null).
+   */
+  async heartbeat(root, id, at) {
+    const when = Number(at);
+    if (!Number.isFinite(when) || when <= 0) return this.get(root, id);
+    return this._mutate(root, async (state) => {
+      const task = state.tasks[id];
+      if (!task) return null;
+      if (Number(task.last_post_at) >= when) return task;
+      task.last_post_at = when;
+      task.metrics = task.metrics || zeroMetrics(when);
+      task.metrics.last_event_at = when;
+      task.updated_at = when;
+      return task;
+    });
+  }
+
   async addRound(root, id) {
     return this._mutate(root, async (state) => {
       const task = state.tasks[id];
