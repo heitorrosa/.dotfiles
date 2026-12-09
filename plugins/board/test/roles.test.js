@@ -36,7 +36,6 @@ test("each role gets exactly its allowlist and nothing else", () => {
       "board_digest",
       "board_task_list",
       "board_task_metrics",
-      "board_post",
       "board_verdict",
     ],
     worker: [
@@ -82,11 +81,12 @@ test("worker: may post/read/digest/attach, never verdict or task lifecycle", () 
   }
 });
 
-test("reviewer: may verdict and read/post, no task lifecycle or worktree removal", () => {
-  for (const tool of ["board_verdict", "board_post", "board_read", "board_digest"]) {
+test("reviewer: may verdict and read, no posts, lifecycle, role switch, or merge", () => {
+  for (const tool of ["board_verdict", "board_read", "board_digest", "board_task_list"]) {
     assert.equal(can("reviewer", tool), true, tool);
   }
   for (const tool of [
+    "board_post",
     "board_task_create",
     "board_task_cancel",
     "board_task_claim",
@@ -193,6 +193,17 @@ test("role gate: worker verdict is blocked, worker post and reviewer verdict pas
     ),
     undefined,
   );
+  const reviewerPost = await gate.beforeTool(
+    { tool: "board_post", sessionID: "ses_r" },
+    { root: "root", identity: { task: { id: "t1" }, role: "reviewer" } },
+  );
+  assert.equal(reviewerPost.block, true);
+  assert.match(reviewerPost.content, /ROLE DENIED/);
+  const reviewerMerge = await gate.beforeTool(
+    { tool: "board_merge", sessionID: "ses_r" },
+    { root: "root", identity: { task: { id: "t1" }, role: "reviewer" } },
+  );
+  assert.equal(reviewerMerge.block, true);
 });
 
 test("role gate: unbound mutation is denied, read passes, conductor creates", async () => {

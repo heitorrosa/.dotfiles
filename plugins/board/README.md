@@ -18,7 +18,9 @@ second scheduler tick inside the plugin process.
 - **Liveness**: detects idle, looping, silent, unattached, and stalled sessions
   and nudges or escalates them.
 - **Gates**: the review gate forces a verdict after a reviewer finishes; the
-  status gate forces periodic `STATUS` posts while a worker mutates files.
+  status gate forces periodic `STATUS` posts while a worker mutates files. A
+  reviewer seat is always independent: a task's own worker session is refused
+  it, and the seat may only read and `board_verdict`.
 
 The plugin ships as an OpenCode plugin (`Plugin.define({ id: "board", setup })`)
 whose default export lives at `src/index.js`.

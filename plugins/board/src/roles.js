@@ -31,9 +31,11 @@ export const BOARD_TOOLS = [
 export const ROLE_TOOLS = {
   // The board root / main ("prime") session: the whole surface.
   conductor: [...BOARD_TOOLS],
-  // A review seat: read, report, and verdict the task under review. The
-  // verdict tool still checks that the caller really holds the seat.
-  reviewer: [...READ_TOOLS, "board_post", "board_verdict"],
+  // A review seat: reads and verdicts the task under review. board_verdict
+  // checks that the caller really holds the seat for that task. No board_post
+  // (the worker channel), no task lifecycle, no board_task_attach (role
+  // switching), no worktree removal, no merge.
+  reviewer: [...READ_TOOLS, "board_verdict"],
   // A task's own session: read, report, and (re)attach itself. No verdict,
   // no task lifecycle, no worktree removal.
   worker: [...READ_TOOLS, "board_post", "board_task_attach"],

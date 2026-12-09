@@ -255,6 +255,63 @@ test("reviewer attach refuses a task that is not in review", async () => {
   assert.match(JSON.parse(out.content).message, /reviewer seat requires status review \(got running\)/);
 });
 
+test("reviewer attach refuses the task's own worker session (self-review)", async () => {
+  const tasks = fakeTasks([
+    workerTask({
+      status: "review",
+      review_state: "requested",
+      review_round: 1,
+      worktree: { id: "wt-t1", path: "C:/wt" },
+      attached: true,
+    }),
+  ]);
+  const binds = {};
+  const deps = {
+    ctx: { session: { update() {} } },
+    config: {},
+    tasks,
+    store: {
+      boardPath: () => "C:/tmp/review-transitions/board.json",
+      readJson: () => binds,
+      writeJsonAtomic(_path, next) {
+        Object.assign(binds, next);
+      },
+      isCallerAuthorized: () => false,
+    },
+  };
+  const out = await taskAttachTool(deps).execute({ header: "[t1;wt-t1]", role: "reviewer" }, { sessionID: "w1" });
+  assert.match(JSON.parse(out.content).message, /Self-review refused/);
+  assert.equal(tasks.rows.get("t1").reviewer_session_id, null);
+  assert.deepEqual(binds, {});
+});
+
+test("a seated reviewer cannot verdict a different task", async () => {
+  const tasks = fakeTasks([
+    workerTask({ status: "review", review_state: "active", reviewer_session_id: "rev1", review_round: 1 }),
+    workerTask({
+      id: "t2",
+      session_id: "w2",
+      header: "[t2;wt-t2]",
+      status: "review",
+      review_state: "requested",
+      reviewer_session_id: null,
+      review_round: 1,
+    }),
+  ]);
+  const deps = {
+    ctx: {},
+    config: {},
+    tasks,
+    store: { isCallerAuthorized: () => true, isSessionBoundToRoot: () => true },
+  };
+  const out = await taskVerdictTool(deps).execute(
+    { task_id: "t2", verdict: "done", evidence: "not mine to judge" },
+    { sessionID: "rev1" },
+  );
+  assert.match(JSON.parse(out.content).message, /Only the assigned reviewer/);
+  assert.equal(tasks.rows.get("t2").status, "review");
+});
+
 function tickCtx(tasks, timestamp) {
   const record = {
     sessionID: "w1",

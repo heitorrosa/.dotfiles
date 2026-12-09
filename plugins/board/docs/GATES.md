@@ -35,8 +35,13 @@ edit, write, patch, shell, subagent, task,
 board_task_create, board_task_resume, board_task_cancel
 ```
 
-Everything else is allowed, including `board_read`, `board_post`,
-`board_verdict`, `board_digest`, and the read/execute tools.
+Everything else is allowed by this gate, including `board_read`,
+`board_verdict`, `board_digest`, and the read/execute tools. The bound-role
+matrix (`src/roles.js`) is narrower than the gate for the seat: it grants reads
+plus `board_verdict` only, so `board_post`, `board_task_attach` (role
+switching), `board_merge`, and `board_task_create` are refused there too. The
+seat itself is refused to a task's own worker sessions (self-review): only an
+independent session may review.
 
 ### Worker debt (`role === "worker"`)
 
