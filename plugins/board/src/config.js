@@ -32,6 +32,8 @@ export const DEFAULT_CONFIG = {
   rate_limit_burst: 3,
   wake_cooldown_ms: 60000,
   review_wake: true,
+  log_dir: "C:/Users/Administrator/.local/share/opencode/board",
+  max_log_bytes: 1048576,
 };
 
 // Lock lease default. Kept out of DEFAULT_CONFIG because config.json (not owned
@@ -57,6 +59,7 @@ const NUMERIC = [
   "rate_limit_burst",
   "wake_cooldown_ms",
   "lock_lease_ms",
+  "max_log_bytes",
 ];
 
 function log(...a) {

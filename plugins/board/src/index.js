@@ -19,7 +19,7 @@ import * as metrics from "./metrics.js";
 import * as digest from "./digest.js";
 import { registerTools, resolveRootSync } from "./tools.js";
 import { registerHooks, digestCache, knownRoots } from "./hooks.js";
-import { markLoaded } from "./load-state.js";
+import { markLoaded, logPath, appendLog } from "./load-state.js";
 import { loadConfig } from "./config.js";
 import { createReviewGate } from "./gates/review-gate.js";
 import { createStatusGate } from "./gates/status-gate.js";
@@ -48,14 +48,8 @@ function log(...a) {
   }
 }
 
-const HOOK_LIFE_LOG = "C:/Users/Administrator/.local/share/opencode/board/hook-life.log";
-
-function hookLife(entry) {
-  try {
-    fs.appendFileSync(HOOK_LIFE_LOG, JSON.stringify(entry) + "\n");
-  } catch {
-    /* lifecycle logging must never break setup */
-  }
+function hookLife(config, entry) {
+  appendLog(logPath("hook-life.log", config), JSON.stringify(entry) + "\n", config && config.max_log_bytes);
 }
 
 function rootsFromStore(store, boardDir) {
@@ -74,8 +68,8 @@ export default Plugin.define({
   id: "board",
   async setup(ctx) {
     let registrationCount = 0;
-    hookLife({ t: new Date().toISOString(), pid: process.pid, ev: "setup-start", hooks: registrationCount });
     const config = loadConfig(ctx);
+    hookLife(config, { t: new Date().toISOString(), pid: process.pid, ev: "setup-start", hooks: registrationCount });
     const disposers = disposerRegistry();
     const disposerKey = process.pid + "\u0000" + (config.root == null ? "" : String(config.root));
     // Tear down the previous setup for this root before registering anything.
@@ -97,18 +91,18 @@ export default Plugin.define({
         const originalHook = ctx.tool.hook.bind(ctx.tool);
         ctx.tool.hook = async (name, handler) => {
           registrationCount += 1;
-          hookLife({ t: new Date().toISOString(), pid: process.pid, ev: "hook-registered", name });
+          hookLife(config, { t: new Date().toISOString(), pid: process.pid, ev: "hook-registered", name });
           let registration = await originalHook(name, handler);
           if (typeof registration === "function") {
             const originalDispose = registration;
             registration = (...args) => {
-              hookLife({ t: new Date().toISOString(), pid: process.pid, ev: "dispose", name });
+              hookLife(config, { t: new Date().toISOString(), pid: process.pid, ev: "dispose", name });
               return originalDispose(...args);
             };
           } else if (registration && typeof registration.dispose === "function") {
             const originalDispose = registration.dispose.bind(registration);
             registration.dispose = async (...args) => {
-              hookLife({ t: new Date().toISOString(), pid: process.pid, ev: "dispose", name });
+              hookLife(config, { t: new Date().toISOString(), pid: process.pid, ev: "dispose", name });
               return originalDispose(...args);
             };
           }
@@ -290,7 +284,7 @@ export default Plugin.define({
       }
     };
     disposers.set(disposerKey, disposer);
-    hookLife({ t: new Date().toISOString(), pid: process.pid, ev: "setup-end", hooks: registrationCount });
+    hookLife(config, { t: new Date().toISOString(), pid: process.pid, ev: "setup-end", hooks: registrationCount });
     return disposer;
   },
 });
