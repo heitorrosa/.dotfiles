@@ -109,16 +109,23 @@ export async function tick(ctx) {
         record.lastPostAt = Number(task.last_post_at || 0) || record.lastPostAt;
         if (task.worktree && task.worktree.id) record.worktreeId = task.worktree.id;
         if (task.attached === true) record.attached = true;
-        // Heartbeat: a board tool call from this task-bound session is proof of
-        // life, so stamp the task's seen clock (last_post_at in this schema).
+        // Heartbeat: any event from this task-bound session is proof of life,
+        // so stamp the task's seen clock (last_post_at in this schema). A board
+        // tool call always counts; other events count only while the session is
+        // live, so a silent-but-working worker is not mistaken for a dead one
+        // and an ended session stops refreshing its clock.
+        const seenAt = Math.max(
+          Number(record.last_board_at) || 0,
+          record.ended === true ? 0 : Number(record.last_event_at) || 0,
+        );
         if (
           record.taskId &&
-          record.last_board_at &&
-          record.last_board_at > (Number(task.last_post_at) || 0) &&
+          seenAt &&
+          seenAt > (Number(task.last_post_at) || 0) &&
           typeof tasks.heartbeat === "function"
         ) {
           try {
-            const stamped = await tasks.heartbeat(ctx.rootOf(record), record.taskId, record.last_board_at);
+            const stamped = await tasks.heartbeat(ctx.rootOf(record), record.taskId, seenAt);
             if (stamped) record.lastPostAt = Number(stamped.last_post_at) || record.lastPostAt;
           } catch {
             /* fail-open: a heartbeat failure never breaks the tick */
@@ -134,6 +141,7 @@ export async function tick(ctx) {
         if (
           endedAt &&
           timestamp - endedAt > cfg.stall_idle_ms &&
+          !record.escalated &&
           typeof tasks.transition === "function" &&
           liveChildren(ctx, ctx.rootOf(record), task.id).length === 0
         ) {
@@ -141,12 +149,14 @@ export async function tick(ctx) {
             await tasks.transition(ctx.rootOf(record), task.id, "stalled", {
               stall_kind: "no_result",
               stalled_at: timestamp,
+              unreported_ms: timestamp - endedAt,
             });
           } catch {
             /* derived state only */
           }
           record.taskStatus = "stalled";
           record.stall_kind = "no_result";
+          record.stall_age_ms = timestamp - endedAt;
           record.escalated = true;
           await postWarn(ctx, record, "NO_RESULT");
           continue;
@@ -156,9 +166,15 @@ export async function tick(ctx) {
         const last = record.last_event_at || task.idle_at || task.last_post_at || record.started_at || 0;
         if (last && timestamp - last > cfg.stall_idle_ms) {
           try {
-            await tasks.transition(ctx.rootOf(record), task.id, "stalled", { stall_kind: "crashed", stalled_at: timestamp });
+            await tasks.transition(ctx.rootOf(record), task.id, "stalled", {
+              stall_kind: "crashed",
+              stalled_at: timestamp,
+              unreported_ms: timestamp - last,
+            });
           } catch {}
           record.taskStatus = "stalled";
+          record.stall_kind = "crashed";
+          record.stall_age_ms = timestamp - last;
           record.escalated = true;
           await postWarn(ctx, record, "CRASHED");
           continue;

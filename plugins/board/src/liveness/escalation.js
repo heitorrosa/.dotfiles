@@ -28,6 +28,7 @@ export async function persist(ctx, record) {
       tokens: record.tokens,
       cost: record.cost,
       idle_at: record.idle_at || 0,
+      stall_age_ms: record.stall_age_ms || 0,
       stall_kind: record.stall_kind || null,
       stalled: record.escalated,
     });
