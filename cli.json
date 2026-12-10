@@ -8,7 +8,7 @@
     "thinking": "hide",
     "markdown": "rendered",
     "grouping": "auto",
-    "verbosity": "medium"
+    "verbosity": "low"
   },
   "tabs": {
     "mode": "auto"
@@ -20,6 +20,6 @@
     "devtools": false
   },
   "prompt": {
-    "image_preview": true
+    "image_preview": false
   }
 }

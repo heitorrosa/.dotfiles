@@ -18,7 +18,6 @@ permission:
   write: deny
   subagent: deny
   session_*: deny
-  channel_*: deny
 ---
 
 # Researcher
@@ -75,6 +74,10 @@ Rules of evidence:
 - Do NOT fabricate findings. If you cannot find information, report it as Unresolved.
 - Multi-round is better than shallow. If the first query misses the mark, try different angles.
 - Maximum rounds: 5 search rounds before returning Partial.
+
+## Novelty check mode
+
+When the brief asks for a novelty check, search the primary source page for the statement and the arXiv listing for the exact problem. Record the fetch date and the already-explored partials. A restatement is not a finding. The 5-round cap does not apply to a novelty check: end with a literature verdict or a named blocker.
 
 ## Forbidden
 

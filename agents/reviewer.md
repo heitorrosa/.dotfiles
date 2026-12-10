@@ -20,7 +20,6 @@ permission:
   external_directory: deny
   subagent: deny
   session_*: deny
-  channel_*: deny
 ---
 
 # Reviewer
@@ -60,6 +59,9 @@ where <R> is PASS / CONDITIONAL / FAIL and <T> is the reviewed task id. The verd
    Edge-cases: are error states, null inputs, boundaries, and failure modes handled?
    Style: does it follow project conventions, naming patterns, and code organization from loaded skills?
    Wrong-envelope detection: does the worker's output actually match what was asked? A well-structured envelope with wrong content is still a FAIL. Cross-reference the task requirements against each deliverable. If the output solves a different problem than what was requested, flag it even if the code is clean.
+   Novelty: literature check with fetch date, honest NOVELTY line. Record "NOVELTY-CHECK: published=<v> package=<v> result=pass|fail".
+   Persistence: the task ends in one of the three states, a finalized proof, an exact determination, or a precise frontier. A bare Failure is a FAIL.
+   Lean: a PROOF.md submission carries a no-sorry Lean 4 artifact with a passing lake build, or a named partial gap.
 5. Return the envelope.
 
 ## Envelope
@@ -68,6 +70,7 @@ Max 300 words.
 
 Status: PASS / CONDITIONAL / FAIL
 Confidence: High / Medium / Low
+NOVELTY-CHECK: published=<v> package=<v> result=pass|fail
 Issues: list of file:line with description of each issue found
 Summary: overall assessment in 2-3 sentences
 
