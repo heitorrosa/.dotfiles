@@ -1,7 +1,8 @@
 // Task tools: create, claim, attach, list, resume, cancel, verdict.
 import fs from "node:fs";
 import path from "node:path";
-import { parseHeader, worktreeIdFor } from "../ids.js";
+import { parseHeader } from "../ids.js";
+import { worktreeIdOf } from "../tasks/rules.js";
 import { attachReviewerSession, canonicalBasis, autoAttachSession } from "../host/binding.js";
 import {
   ctxBoard,
@@ -127,6 +128,14 @@ export function taskCreateTool(deps, config) {
         shell: { type: "boolean", description: "Allow shell in direct mode (default false)" },
         parent_task_id: { type: "string", description: "Optional parent task id (metadata only)" },
         review_mode: { type: "string", enum: ["self", "subagent"], description: "Who reviews: self or subagent" },
+        worktree_key: {
+          type: "string",
+          description: "Shared worktree key (problem slug): tasks with one key share one worktree path and branch",
+        },
+        role: {
+          type: "string",
+          description: "Recorded metadata (worker, reviewer, ...): permissions come from the session's bound role, never from this field",
+        },
       },
       required: ["title"],
       additionalProperties: false,
@@ -150,6 +159,8 @@ export function taskCreateTool(deps, config) {
         shell: (args && args.shell) === true,
         parent_task_id: parentTaskId,
         review_mode: args && args.review_mode ? String(args.review_mode) : null,
+        worktree_key: args && args.worktree_key ? String(args.worktree_key) : null,
+        role: args && args.role ? String(args.role) : null,
         created_by: (context && context.sessionID) || null,
       });
       if (!task) return { content: errJson("Task creation failed.") };
@@ -162,7 +173,7 @@ export function taskCreateTool(deps, config) {
         await deps.tasks.setBrief(root, task.id, abs);
         task.brief = abs;
       }
-      const wtId = (task.worktree && task.worktree.id) || worktreeIdFor(task.id);
+      const wtId = worktreeIdOf(task);
       const payload = {
         task_id: task.id,
         worktree_id: wtId,
@@ -264,7 +275,7 @@ export function taskAttachTool(deps) {
             ok: true,
             role: "reviewer",
             task_id: parsed.taskId,
-            worktree_id: (task.worktree && task.worktree.id) || worktreeIdFor(parsed.taskId),
+            worktree_id: worktreeIdOf(task, parsed.taskId),
             worktree: res.worktree || (task.worktree && task.worktree.path) || null,
             workspace: task.workspace || "git",
             brief: absoluteBrief(task),
@@ -290,7 +301,7 @@ export function taskAttachTool(deps) {
           ok: true,
           ...(result.already ? { already: true } : {}),
           task_id: parsed.taskId,
-          worktree_id: (result.task && result.task.worktree && result.task.worktree.id) || worktreeIdFor(parsed.taskId),
+          worktree_id: worktreeIdOf(result.task, parsed.taskId),
           worktree: result.worktree || (result.task && result.task.worktree && result.task.worktree.path) || null,
           workspace: task.workspace || "git",
           brief,

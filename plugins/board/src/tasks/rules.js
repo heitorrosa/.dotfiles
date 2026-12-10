@@ -1,5 +1,7 @@
 // Pure task constants and helpers: no store or state access.
 
+import { sanitize, worktreeIdFor } from "../ids.js";
+
 export const STATUSES = [
   "queued",
   "ready",
@@ -22,6 +24,67 @@ export const REVIEW_STATES = ["none", "requested", "active", "verdict_sent", "re
 export const REVIEW_MODES = ["none", "self", "subagent"];
 
 export const TERMINAL = new Set(["done", "failed", "dropped", "cancelled"]);
+
+// One key is one worktree: tasks sharing a key resolve to the same id/path.
+export const WORKTREE_KEY_MAX = 64;
+export const ROLE_MAX = 64;
+
+export function normalizeWorktreeKey(value) {
+  const raw = value == null ? "" : String(value).trim();
+  if (!raw) return null;
+  return sanitize(raw, WORKTREE_KEY_MAX);
+}
+
+// Role is metadata only: it never changes admission, slots, or the worktree.
+export function normalizeRole(value) {
+  const raw = value == null ? "" : String(value).trim();
+  return raw ? raw.slice(0, ROLE_MAX) : null;
+}
+
+// The worktree id a task resolves to: its claimed worktree, else its key, else
+// the legacy per-task id.
+export function worktreeIdOf(task, fallbackTaskId = null) {
+  if (task && task.worktree && task.worktree.id) return String(task.worktree.id);
+  if (task && task.worktree_key) return worktreeIdFor(task.worktree_key);
+  if (task && task.id) return worktreeIdFor(task.id);
+  return fallbackTaskId == null ? null : worktreeIdFor(fallbackTaskId);
+}
+
+// Every worktree id a task's header may carry: the current (key-derived) one
+// and the legacy per-task one, so old [task;wt-task] headers still admit.
+export function headerWorktreeIds(task) {
+  if (!task) return [];
+  const ids = [];
+  const current = worktreeIdOf(task);
+  if (current) ids.push(current);
+  const legacy = worktreeIdFor(task.id);
+  if (!ids.includes(legacy)) ids.push(legacy);
+  return ids;
+}
+
+// Non-terminal tasks sharing a worktree with `task`: the same claimed path, or
+// the same worktree_key before either has claimed.
+export function liveWorktreeSiblings(state, task) {
+  const order = (state && state.order) || [];
+  const tasks = (state && state.tasks) || {};
+  const self = task && task.id != null ? String(task.id) : null;
+  const key = task && task.worktree_key ? String(task.worktree_key) : null;
+  const pathOf = (t) =>
+    t && t.worktree && t.worktree.path && !t.worktree.removed ? String(t.worktree.path) : null;
+  const path = pathOf(task);
+  const out = [];
+  for (const id of order) {
+    const other = tasks[id];
+    if (!other || String(other.id) === self) continue;
+    if (TERMINAL.has(other.status)) continue;
+    const sameKey = key !== null && other.worktree_key != null && String(other.worktree_key) === key;
+    const otherPath = pathOf(other);
+    const samePath = path !== null && otherPath !== null && otherPath === path;
+    if (sameKey || samePath) out.push(other);
+  }
+  return out;
+}
+
 export const SLOT_STATUSES = new Set(["dispatching", "running"]);
 // A child in any of these states still has work in flight and must keep its
 // parent out of review.
