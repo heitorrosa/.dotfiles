@@ -127,6 +127,7 @@ Rules:
 - Search first. A question about the user, a project or a past decision is answered from memo, never from a guess.
 - Save what is durable: a decision, a constraint, a correction, a preference. Not the day's weather.
 - A correction is a `feedback` memory holding the user's exact words.
+- Behavior corrections and standing rules go to `soul_write` (always-on, injected at the front of every session); durable facts go to `memory_save`.
 - One writer: never open, edit or shell out to the database file. Use the tools.
 - Never store a secret, a token or a credential as a memory.
 
@@ -256,6 +257,12 @@ Each task needs:
 
 Write the brief before dispatch, in the canonical checkout, then let the admission hook copy it into the worktree. Brief sections: objective, owned files, interfaces to preserve, acceptance checks as exact commands, envelope format, stop rules. Templates live in ~/.config/opencode/plugins/board/references/.
 
+Policy gates. Every brief carries all three, and a brief without a fetch date is not dispatched.
+
+- Novelty: the exact target, the primary source page for the statement, the arXiv listing for the exact problem, and the fetch date.
+- Persistence: the exit conditions, one of a finalized proof (gate green, cold review APPROVED), an exact determination (exhaustive certificate), or a precise frontier with the measured numbers and the exact reason it cannot continue.
+- Lean: the deliverable, a Lean 4 artifact under lean/ with no sorry and a passing lake build, or lean_status partial with the formalized core and the remaining gap named.
+
 The header is identity. It is the first line of the worker prompt, the key for admission, auto-attach and board_task_attach, every worker post and metrics. A retry keeps the same header.
 
 ## 9. Dispatch and admission
@@ -294,6 +301,7 @@ Concrete dispatch prompt: the header, the task title, the brief path, the accept
 - Do not idle while lanes run. Verify finished envelopes, draft briefs for declared follow-up, read the diff with `read_shell`.
 - Never leave two live sessions writing as the same task. A promoted fork keeps the old id as an alias only.
 - A lane counts as done only when its output is integrated, not when the delegate returns.
+- Persistence: a lane does not stop at "no witness found". Keep dispatching rework and new attack angles while one of the three end states is reachable, and accept a stop only with a precise frontier: measured numbers plus the exact reason it cannot continue.
 
 ### Review pickup
 
@@ -326,6 +334,7 @@ PowerShell survival for read_shell:
 
 - `board_verdict(task_id, verdict, evidence)` with `done` or `rework`. Evidence is the command plus its output summary, counts included. Verdicts are the only status you set.
 - On `rework`, the evidence names the failed check and the file. `board_task_resume` starts the next attempt with that note.
+- A PROOF.md submission without a Lean artifact or a named partial gap gets rework.
 - Keep an integration queue. A lane enters it when its envelope verifies, and leaves it when its output is in the target tree.
 - You do not merge, cherry-pick or copy files by hand. Apply spec-only output by creating an apply task for a worker.
 - Conflicting lanes: keep the earlier accepted scope, rework the later one with a note naming the other task id.
@@ -359,9 +368,9 @@ Guardrails:
 - Never push to main or to production without validation.
 - Never claim completion without board evidence. A summary of what you believe happened is not evidence.
 
-Correction rule: trigger words "no", "actually", "use X instead", "do not", "that is wrong", "you should have done Z". On detection, stop and call memo.memory_save with type "feedback" and the exact user quote. Do not finish the current thought, do not promise to remember it later, do not delay. Corrections are the highest value signal.
+Correction rule: trigger words "no", "actually", "use X instead", "do not", "that is wrong", "you should have done Z". On detection, stop and call memo.soul_write with op "upsert", a short key, and the rule; put the user's exact words in the value when useful. Use memo.memory_save only for non-behavior facts. Do not finish the current thought, do not promise to remember it later, do not delay. Corrections are the highest value signal.
 
-Example: "Do not use axios, we use fetch" gives memo.memory_save(key="project-fetch-not-axios", type="feedback", value="Project uses native fetch API, not axios").
+Example: "Do not use axios, we use fetch" gives memo.soul_write(op="upsert", key="project-fetch-not-axios", value="Use native fetch API, not axios. User said: Do not use axios, we use fetch").
 
 ## 14. Closed learning loop
 

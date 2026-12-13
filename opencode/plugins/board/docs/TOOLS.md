@@ -1,6 +1,6 @@
 # Tools
 
-The plugin registers 14 tools, in the order below, through
+The plugin registers 15 tools, in the order below, through
 `ctx.tool.transform` → `registerTools` (`src/tools/index.js`). `src/tools.js` is
 only a barrel. Every tool is a normal OpenCode tool: it returns a value the
 model sees, or returns an error object with `{ error: ... }`; it never throws for
@@ -16,8 +16,12 @@ Common behavior:
   `parentID` chain (max 16). An unbound session with no derivable root is
   refused.
 - **Authorization.** `board_reset`, `board_task_resume`, `board_task_cancel`,
-  and `board_verdict` are main/root only (`isCallerAuthorized`). Others are
-  available to any bound participant.
+  and `board_merge` require an authorized caller (`isCallerAuthorized`: the
+  root session, a bound participant, or a session of a task under the root).
+  `board_verdict` is narrower: the root/main session, a reviewer seated on the
+  task, or main as a fallback when review is `requested` and no reviewer is
+  seated; a task's own worker is refused. Other tools are available to any
+  bound participant.
 - **Header.** Worker posts must begin with the session's `[task;wt]` header.
 - **Board text is untrusted.** `HOLD` and `VETO` are advisory; no tool is
   resumed or approved by a message.
@@ -265,6 +269,28 @@ Remove a task's worktree.
 
 ---
 
+## board_merge
+
+Merge a `done` task's committed worktree change into a target checkout.
+
+| Field | Required | Type | Notes |
+| --- | --- | --- | --- |
+| `task_id` | yes | string | Task whose worktree is merged. |
+| `target` | no | string | Checkout to merge into; defaults to `config.canonical_dir`, then `config.checkout`, then `process.cwd()`. |
+
+- **Returns:** `{ ok: true, task_id, target, head, task }` on success.
+- **Side effects:** merges the task worktree's `HEAD` into the target. A shared
+  history uses `git merge --no-ff`; a separate object store (shadow) travels as
+  a `base..HEAD` patch applied with `--3way` and committed. Aborts on conflict
+  and leaves the target untouched.
+- **Who:** an authorized caller (`isCallerAuthorized`), same check as
+  `board_reset`. The tool description and error text say "main only".
+- **Failure:** task not `done`, no worktree, target not a git checkout, target
+  has uncommitted changes, or a merge conflict (the conflicting paths are
+  named).
+
+---
+
 ## board_verdict
 
 Record the router's verdict on a reviewed task.
@@ -278,9 +304,15 @@ Record the router's verdict on a reviewed task.
 - **Returns:** updated task.
 - **Side effects:** `done` → status `done` and `promoteReady` dependents;
   `rework` → status `ready`, `attempts + 1`, clears `session_id`, records
-  `last_verdict`. Also clears review-gate debt for this task.
-- **Who:** main only.
-- **Failure:** unknown verdict, non-review task.
+  `last_verdict`. The task leaves `review`, so the review gate's derived debt
+  clears.
+- **Who:** the root/main session, a reviewer seated on the task
+  (`reviewer_session_id` / `reviewer_session_ids`), or main as a fallback when
+  `review_state` is `requested` and no reviewer is seated. A task's own worker
+  is always refused. A non-main caller may only verdict when the review is
+  `active` (or `requested` in `self` mode / the main fallback).
+- **Failure:** unauthorized caller, unknown verdict, task not in `review`, or
+  no verdict due for the current `review_state`.
 
 ---
 
@@ -313,5 +345,6 @@ No fields.
 | `board_task_resume` | tasks | **yes** |
 | `board_task_cancel` | tasks, session | **yes** |
 | `board_worktree_remove` | worktree | main |
-| `board_verdict` | tasks | **yes** |
+| `board_merge` | target checkout | authorized |
+| `board_verdict` | tasks | conditional (root, seated reviewer, or fallback) |
 | `board_digest` | — | no |

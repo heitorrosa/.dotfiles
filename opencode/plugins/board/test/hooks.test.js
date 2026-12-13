@@ -17,13 +17,13 @@ const savedLogEnv = {
 };
 let logDir;
 beforeEach(() => {
-  delete globalThis.__BOARD_HOOKS_LIVE__;
+  delete globalThis.__BOARD_HOOKS_REGISTRY__;
   logDir = fs.mkdtempSync(path.join(os.tmpdir(), "hooks-logs-"));
   process.env.BOARD_HOOK_TRACE_LOG = path.join(logDir, "hook-trace.log");
   process.env.BOARD_ADMISSION_LOG = path.join(logDir, "admission.log");
 });
 afterEach(() => {
-  delete globalThis.__BOARD_HOOKS_LIVE__;
+  delete globalThis.__BOARD_HOOKS_REGISTRY__;
   for (const [key, value] of Object.entries(savedLogEnv)) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -46,6 +46,12 @@ function harness({ reviewGate, admission, statusGate } = {}) {
   const hookFns = {};
   let disposer = null;
   let hookCalls = 0;
+  let disposeCount = 0;
+  const registration = () => ({
+    dispose: async () => {
+      disposeCount += 1;
+    },
+  });
   const fakeAdmission =
     admission ||
     {
@@ -61,14 +67,14 @@ function harness({ reviewGate, admission, statusGate } = {}) {
       hook: async (name, fn) => {
         hookCalls += 1;
         hookFns[name] = fn;
-        return { dispose: async () => {} };
+        return registration();
       },
     },
     session: {
       hook: async (name, fn) => {
         hookCalls += 1;
         hookFns[name] = fn;
-        return { dispose: async () => {} };
+        return registration();
       },
     },
     event: {
@@ -116,7 +122,19 @@ function harness({ reviewGate, admission, statusGate } = {}) {
     resolveRootSync: () => "root1",
     toolError: FakeToolError,
   };
-  return { ctx, deps, calls, hookFns, get hookCalls() { return hookCalls; }, disposer: () => disposer && disposer() };
+  return {
+    ctx,
+    deps,
+    calls,
+    hookFns,
+    get hookCalls() {
+      return hookCalls;
+    },
+    get disposeCount() {
+      return disposeCount;
+    },
+    disposer: () => disposer && disposer(),
+  };
 }
 
 test("hooks: isDispatch recognizes session_prompt bodies in input.text", () => {
@@ -197,8 +215,11 @@ test("hooks: status gate runs last", async () => {
 test("hooks: a review block still allows board_verdict", async () => {
   const reviewGate = createReviewGate();
   const { ctx, deps, calls, hookFns } = harness({ reviewGate });
+  // The verdict surface belongs to the review seat; ses_1 holds it on t-1.
   deps.tasks = {
-    list: () => [{ session_id: "ses_1", id: "t-1", status: "review", review_state: "requested" }],
+    list: () => [
+      { id: "t-1", status: "review", review_state: "requested", reviewer_session_id: "ses_1" },
+    ],
     get: () => null,
   };
   await registerHooks(ctx, deps);
@@ -210,9 +231,39 @@ test("hooks: a review block still allows board_verdict", async () => {
   assert.notEqual(event.blocked, true);
 });
 
+test("hooks: the role gate refuses a worker verdict and an unbound task create", async () => {
+  const { ctx, deps, hookFns } = harness();
+  deps.tasks = {
+    list: () => [{ id: "t1", session_id: "ses_w", status: "running" }],
+    get: () => null,
+  };
+  await registerHooks(ctx, deps);
+
+  const verdict = { tool: "board_verdict", sessionID: "ses_w", input: { task_id: "t1" } };
+  await assert.rejects(
+    () => hookFns["execute.before"](verdict),
+    (e) => e instanceof FakeToolError && /ROLE DENIED/.test(e.message),
+  );
+  assert.equal(verdict.blocked, true);
+
+  const post = { tool: "board_post", sessionID: "ses_w", input: {} };
+  await hookFns["execute.before"](post);
+  assert.notEqual(post.blocked, true, "a worker may still report");
+
+  const create = { tool: "board_task_create", sessionID: "ses_unbound", input: {} };
+  await assert.rejects(
+    () => hookFns["execute.before"](create),
+    (e) => e instanceof FakeToolError && /ROLE DENIED/.test(e.message),
+  );
+
+  const read = { tool: "board_read", sessionID: "ses_unbound", input: {} };
+  await hookFns["execute.before"](read);
+  assert.notEqual(read.blocked, true, "reading stays open to an unbound session");
+});
+
 test("hooks: terminal task with pending review is not blocked, review task is", async () => {
   const run = async (status) => {
-    delete globalThis.__BOARD_HOOKS_LIVE__;
+    delete globalThis.__BOARD_HOOKS_REGISTRY__;
     const reviewGate = createReviewGate();
     const { ctx, deps, hookFns } = harness({ reviewGate });
     deps.tasks = {
@@ -367,17 +418,58 @@ test("hooks: admission unavailable refuses the subagent call", async () => {
   assert.equal(event.blockReason, ADMISSION_UNAVAILABLE);
 });
 
-test("hooks: a second registerHooks in the same process is a no-op", async () => {
+const blockIdentity = (root) => ({ root, taskId: "t-" + root, worktreeId: "wt-" + root });
+
+test("hooks: a second registerHooks for the same root replaces the first", async () => {
   const h = harness();
+  h.deps.liveness.snapshot = () => blockIdentity("root1");
   const first = await registerHooks(h.ctx, h.deps);
   const second = await registerHooks(h.ctx, h.deps);
 
-  assert.equal(h.hookCalls, 3, "one setup registers execute.before, execute.after, and context");
-  assert.equal(first.registrations.length, 3, "the first setup's registrations stay live");
-  assert.equal(typeof second.dispose, "function", "the skipped setup returns a no-op dispose");
-  await second.dispose();
-  assert.equal(h.hookCalls, 3, "the no-op dispose registers or disposes nothing");
-  assert.equal(first.registrations.length, 3, "the first setup's registrations survive the no-op dispose");
+  assert.equal(h.hookCalls, 6, "each setup registers execute.before, execute.after, and context");
+  assert.equal(first.registrations.length, 3);
+  assert.equal(second.registrations.length, 3);
+  assert.equal(h.disposeCount, 3, "the first setup's three registrations are disposed, not skipped");
+
+  const event = { sessionID: "ses_1", system: [] };
+  await h.hookFns["context"](event);
+  assert.match(event.system.map((p) => p.text).join("\n"), /<board>/);
+});
+
+test("hooks: different roots each keep their own live hooks", async () => {
+  const a = harness();
+  a.deps.config = { root: "rootA" };
+  a.deps.liveness.snapshot = () => blockIdentity("rootA");
+  const b = harness();
+  b.deps.config = { root: "rootB" };
+  b.deps.liveness.snapshot = () => blockIdentity("rootB");
+
+  await registerHooks(a.ctx, a.deps);
+  await registerHooks(b.ctx, b.deps);
+
+  assert.equal(a.disposeCount, 0, "registering rootB must not dispose rootA");
+  assert.equal(b.disposeCount, 0, "registering rootB starts with nothing to dispose");
+
+  const eventA = { sessionID: "ses_a", system: [] };
+  await a.hookFns["context"](eventA);
+  const eventB = { sessionID: "ses_b", system: [] };
+  await b.hookFns["context"](eventB);
+  assert.match(eventA.system.map((p) => p.text).join("\n"), /root=rootA/);
+  assert.match(eventB.system.map((p) => p.text).join("\n"), /root=rootB/);
+});
+
+test("hooks: a re-register after dispose still delivers the board block", async () => {
+  const h = harness();
+  h.deps.liveness.snapshot = () => blockIdentity("root1");
+  const first = await registerHooks(h.ctx, h.deps);
+  await first.dispose();
+  assert.equal(h.disposeCount, 3, "dispose tears down all three registrations");
+
+  const second = await registerHooks(h.ctx, h.deps);
+  assert.equal(second.registrations.length, 3);
+  const event = { sessionID: "ses_1", system: [] };
+  await h.hookFns["context"](event);
+  assert.match(event.system.map((p) => p.text).join("\n"), /root=root1/);
 });
 
 test("hooks: returns registrations and an abort function", async () => {
@@ -386,6 +478,7 @@ test("hooks: returns registrations and an abort function", async () => {
 
   assert.equal(hooks.registrations.length, 3);
   assert.equal(typeof hooks.abort, "function");
+  assert.equal(typeof hooks.dispose, "function");
   assert.doesNotThrow(() => hooks.abort());
 });
 
@@ -670,7 +763,7 @@ function pendingHarness({ list, pending_nudge_ms = 60000 } = {}) {
   return h;
 }
 
-test("hooks: board_* tool result gets the pending footer", async () => {
+test("hooks: board_* tool result buffers the pending footer for the context event", async () => {
   const old = Date.now() - 120_000;
   const { ctx, deps, hookFns } = pendingHarness({
     list: [{ id: "t1", status: "ready", updated_at: old }],
@@ -683,10 +776,18 @@ test("hooks: board_* tool result gets the pending footer", async () => {
     status: "completed",
     result,
   });
-  assert.ok(result.content.endsWith("\n\n[board] 1 pending task(s); post a verdict or resume them."));
+  assert.equal(result.content, "task list", "the footer must not leak into the tool result");
+  const event = { sessionID: "ses_1", system: [] };
+  await hookFns["context"](event);
+  assert.ok(
+    event.system
+      .map((p) => p.text)
+      .join("\n")
+      .endsWith("[board] 1 pending task(s); post a verdict or resume them."),
+  );
 });
 
-test("hooks: board_* tool result gets the review-debt footer once", async () => {
+test("hooks: board_* tool result buffers the review-debt footer once", async () => {
   const old = Date.now() - 11 * 60000;
   const { ctx, deps, hookFns } = pendingHarness({
     list: [
@@ -702,9 +803,27 @@ test("hooks: board_* tool result gets the review-debt footer once", async () => 
     status: "completed",
     result,
   });
-  const line = "\n\n[board] 2 review(s) awaiting verdict; oldest t-old. Post board_verdict or dispatch the reviewer.";
-  assert.ok(result.content.endsWith(line));
-  assert.equal(result.content.split("review(s) awaiting verdict").length - 1, 1);
+  assert.equal(result.content, "ok", "the footer must not leak into the tool result");
+  const event = { sessionID: "ses_1", system: [] };
+  await hookFns["context"](event);
+  const injected = event.system.map((p) => p.text).join("\n");
+  const line = "[board] 2 review(s) awaiting verdict; oldest t-old. Post board_verdict or dispatch the reviewer.";
+  assert.ok(injected.endsWith(line));
+  assert.equal(injected.split("review(s) awaiting verdict").length - 1, 1);
+});
+
+test("hooks: the status nudge follows the context channel, not the tool result", async () => {
+  const { ctx, deps, hookFns } = harness({
+    statusGate: { beforeTool: () => undefined, afterTool: () => true, dispose() {} },
+  });
+  deps.tasks = { list: () => [{ id: "t1", session_id: "ses_1", status: "running" }], get: () => null };
+  await registerHooks(ctx, deps);
+  const result = { content: "shell output" };
+  await hookFns["execute.after"]({ tool: "bash", sessionID: "ses_1", status: "completed", result });
+  assert.equal(result.content, "shell output", "the nudge must not leak into the tool result");
+  const event = { sessionID: "ses_1", system: [] };
+  await hookFns["context"](event);
+  assert.match(event.system.map((p) => p.text).join("\n"), /STATUS due: post STATUS now \(done, next, blocker\)\./);
 });
 
 test("hooks: non-board tools never get the pending footer", async () => {

@@ -80,6 +80,16 @@
         "headers": {
           "Authorization": "Bearer pTFiIIPmN0usToWT4UAan5aB7hBJKH47Yyk4AltFR6o"
         }
+      },
+      "moonlight-desktop": {
+        "type": "local",
+        "command": [
+          "C:\\Program Files\\nodejs\\node.exe",
+          "C:\\Users\\Administrator\\AppData\\Local\\Moonlight Desktop MCP\\app\\src\\index.js"
+        ],
+        "environment": {
+          "MOONLIGHT_MCP_DATA_DIR": "C:\\Users\\Administrator\\AppData\\Local\\Moonlight Desktop MCP"
+        }
       }
     }
   }

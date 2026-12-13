@@ -14,7 +14,16 @@ export function flagsFor(ctx, record, task, timestamp) {
   if (record.same_tool_run >= cfg.loop_threshold) flags.push("LOOP");
   else if (record.stepsWithoutTool >= cfg.no_progress_steps) flags.push("NO_PROGRESS");
   const lastPost = record.lastPostAt || (task && (task.last_post_at || task.started_at || task.created_at)) || 0;
-  if (ACTIVE.has(status) && lastPost && timestamp - lastPost > cfg.stall_board_ms) flags.push("UNREPORTED");
+  const age = lastPost ? timestamp - lastPost : 0;
+  if (ACTIVE.has(status) && lastPost && age > cfg.stall_board_ms) {
+    // The session lifecycle picks the flag. An ended or still-busy session can
+    // no longer post a STATUS, so silence is UNREPORTED; an idle-but-open one
+    // can still act, so silence there is NO_PROGRESS. The age rides along for
+    // the nudge text and the stall patch.
+    const gone = record.ended === true || record.busy === true || record.result_seen === true;
+    flags.push(gone ? "UNREPORTED" : "NO_PROGRESS");
+    record.stall_age_ms = age;
+  }
   if (status === "review" && lastPost && timestamp - lastPost > cfg.await_verdict_ms) flags.push("AWAIT_VERDICT");
   if (
     ACTIVE.has(status) &&
@@ -24,7 +33,7 @@ export function flagsFor(ctx, record, task, timestamp) {
   ) {
     flags.push("UNATTACHED");
   }
-  return flags;
+  return [...new Set(flags)];
 }
 
 export function snapshot(ctx, sessionId) {

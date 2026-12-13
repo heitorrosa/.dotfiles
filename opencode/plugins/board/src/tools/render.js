@@ -1,5 +1,5 @@
 // Response formatting and metric rendering helpers.
-import { worktreeIdFor } from "../ids.js";
+import { worktreeIdOf } from "../tasks/rules.js";
 import { headerFor } from "./context.js";
 
 export function errJson(message) {
@@ -53,9 +53,11 @@ export function taskPayload(task) {
     task_id: task.id,
     status: task.status,
     header: task.header || headerFor(task.id, wt && wt.id),
-    worktree_id: (wt && wt.id) || worktreeIdFor(task.id),
+    worktree_id: worktreeIdOf(task),
     worktree: wt ? wt.path || null : null,
     workspace: task.workspace || "git",
+    worktree_key: task.worktree_key ?? null,
+    role: task.role ?? null,
     brief: task.brief || null,
     session_id: task.session_id || null,
     attempts: task.attempts || 0,

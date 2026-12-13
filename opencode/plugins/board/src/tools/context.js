@@ -7,6 +7,7 @@ import {
   parseHeader,
   worktreeIdFor,
 } from "../ids.js";
+import { headerWorktreeIds } from "../tasks/rules.js";
 
 export const TAG = "[board]";
 export const RECEIPT =
@@ -191,8 +192,8 @@ export function headerOk(task, header) {
   const parsed = parseHeader(header);
   if (!parsed.ok) return { ok: false, reason: "Header must be [<task-id>;<worktree-id>] on the first line." };
   if (task && parsed.taskId !== task.id) return { ok: false, reason: "Header task id does not match this task." };
-  const expectedWt = (task && task.worktree && task.worktree.id) || (task ? worktreeIdFor(task.id) : null);
-  if (expectedWt && parsed.worktreeId !== expectedWt)
+  const expectedWt = task ? headerWorktreeIds(task) : [];
+  if (expectedWt.length && !expectedWt.includes(parsed.worktreeId))
     return { ok: false, reason: "Header worktree id does not match this task." };
   return { ok: true, parsed };
 }

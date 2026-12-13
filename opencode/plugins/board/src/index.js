@@ -19,17 +19,26 @@ import * as metrics from "./metrics.js";
 import * as digest from "./digest.js";
 import { registerTools, resolveRootSync } from "./tools.js";
 import { registerHooks, digestCache, knownRoots } from "./hooks.js";
-import { markLoaded } from "./load-state.js";
+import { markLoaded, logPath, appendLog } from "./load-state.js";
 import { loadConfig } from "./config.js";
 import { createReviewGate } from "./gates/review-gate.js";
 import { createStatusGate } from "./gates/status-gate.js";
 
 const TAG = "[board]";
 
-// Process-wide slot for the live setup's disposer. Hot reload runs setup again
-// in the same process; without this, every reload would add another timer and
+// Per-root registry of live setup disposers. Hot reload runs setup again in
+// the same process; without this, every reload would add another timer and
 // event subscription, and the extra writes could retrigger the reload loop.
-const DISPOSER_KEY = "__opencode_board_plugin_disposer";
+// Keyed by root and pid so a second root does not tear down the first one.
+const DISPOSER_KEY = "__opencode_board_plugin_disposers";
+
+function disposerRegistry() {
+  const existing = globalThis[DISPOSER_KEY];
+  if (existing instanceof Map) return existing;
+  const registry = new Map();
+  globalThis[DISPOSER_KEY] = registry;
+  return registry;
+}
 
 function log(...a) {
   try {
@@ -39,14 +48,8 @@ function log(...a) {
   }
 }
 
-const HOOK_LIFE_LOG = "C:/Users/Administrator/.local/share/opencode/board/hook-life.log";
-
-function hookLife(entry) {
-  try {
-    fs.appendFileSync(HOOK_LIFE_LOG, JSON.stringify(entry) + "\n");
-  } catch {
-    /* lifecycle logging must never break setup */
-  }
+function hookLife(config, entry) {
+  appendLog(logPath("hook-life.log", config), JSON.stringify(entry) + "\n", config && config.max_log_bytes);
 }
 
 function rootsFromStore(store, boardDir) {
@@ -65,10 +68,14 @@ export default Plugin.define({
   id: "board",
   async setup(ctx) {
     let registrationCount = 0;
-    hookLife({ t: new Date().toISOString(), pid: process.pid, ev: "setup-start", hooks: registrationCount });
-    // Tear down the previous setup before registering anything. The disposer
-    // is idempotent, so a late host cleanup calling it again is harmless.
-    const previous = globalThis[DISPOSER_KEY];
+    const config = loadConfig(ctx);
+    hookLife(config, { t: new Date().toISOString(), pid: process.pid, ev: "setup-start", hooks: registrationCount });
+    const disposers = disposerRegistry();
+    const disposerKey = process.pid + "\u0000" + (config.root == null ? "" : String(config.root));
+    // Tear down the previous setup for this root before registering anything.
+    // The disposer is idempotent, so a late host cleanup calling it again is
+    // harmless.
+    const previous = disposers.get(disposerKey);
     if (typeof previous === "function") {
       try {
         await previous();
@@ -84,18 +91,18 @@ export default Plugin.define({
         const originalHook = ctx.tool.hook.bind(ctx.tool);
         ctx.tool.hook = async (name, handler) => {
           registrationCount += 1;
-          hookLife({ t: new Date().toISOString(), pid: process.pid, ev: "hook-registered", name });
+          hookLife(config, { t: new Date().toISOString(), pid: process.pid, ev: "hook-registered", name });
           let registration = await originalHook(name, handler);
           if (typeof registration === "function") {
             const originalDispose = registration;
             registration = (...args) => {
-              hookLife({ t: new Date().toISOString(), pid: process.pid, ev: "dispose", name });
+              hookLife(config, { t: new Date().toISOString(), pid: process.pid, ev: "dispose", name });
               return originalDispose(...args);
             };
           } else if (registration && typeof registration.dispose === "function") {
             const originalDispose = registration.dispose.bind(registration);
             registration.dispose = async (...args) => {
-              hookLife({ t: new Date().toISOString(), pid: process.pid, ev: "dispose", name });
+              hookLife(config, { t: new Date().toISOString(), pid: process.pid, ev: "dispose", name });
               return originalDispose(...args);
             };
           }
@@ -106,7 +113,6 @@ export default Plugin.define({
       /* instrumentation must never break setup */
     }
 
-    const config = loadConfig(ctx);
     const store = new BoardStore({ dir: config.board_dir });
     const worktrees = createWorktrees(ctx, config);
     const tasks = new TaskService({ store, config, worktrees });
@@ -248,7 +254,7 @@ export default Plugin.define({
     const disposer = async () => {
       if (disposed) return;
       disposed = true;
-      if (globalThis[DISPOSER_KEY] === disposer) delete globalThis[DISPOSER_KEY];
+      if (disposers.get(disposerKey) === disposer) disposers.delete(disposerKey);
       try {
         scheduler.stop();
       } catch {
@@ -277,8 +283,8 @@ export default Plugin.define({
         }
       }
     };
-    globalThis[DISPOSER_KEY] = disposer;
-    hookLife({ t: new Date().toISOString(), pid: process.pid, ev: "setup-end", hooks: registrationCount });
+    disposers.set(disposerKey, disposer);
+    hookLife(config, { t: new Date().toISOString(), pid: process.pid, ev: "setup-end", hooks: registrationCount });
     return disposer;
   },
 });

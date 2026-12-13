@@ -40,6 +40,10 @@ export function ensure(ctx, sessionId, taskId) {
       last_nudge_at: 0,
       last_nudge_kind: null,
       escalated: false,
+      ended: false,
+      ended_at: 0,
+      result_seen: false,
+      last_board_at: 0,
       fired: Object.create(null),
       tokens: {},
       cost: 0,
@@ -92,14 +96,22 @@ export function ingest(ctx, event) {
   switch (type) {
     case "session.execution.started":
       record.busy = true;
+      record.ended = false;
+      record.ended_at = 0;
+      record.result_seen = false;
       record.started_at = record.started_at || timestamp;
       record.stepsWithoutTool = 0;
       break;
     case "session.execution.succeeded":
     case "session.execution.failed":
     case "session.execution.interrupted":
+      // The host reports the worker session ended here even when no
+      // session.idle follows (foreground subagents). Keep the stamp so tick can
+      // settle a running task that never posted a RESULT.
       record.busy = false;
       record.outcome = type;
+      record.ended = true;
+      record.ended_at = timestamp;
       break;
     case "session.step.started":
       record.busy = true;
@@ -123,6 +135,9 @@ export function ingest(ctx, event) {
       record.tool_calls += 1;
       record.tool_in_step = true;
       record.stepsWithoutTool = 0;
+      // Heartbeat source: any board tool call proves the task-bound worker is
+      // alive, so tick can stamp the task's last-seen time.
+      if (typeof tool === "string" && tool.startsWith("board_")) record.last_board_at = timestamp;
       break;
     }
     case "session.tool.success":

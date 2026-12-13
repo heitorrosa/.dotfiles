@@ -1,6 +1,7 @@
 // board_digest tool.
 import { resolveRoot } from "./context.js";
 import { countBy } from "./render.js";
+import { stallEntries } from "../digest.js";
 
 export function boardDigestTool(deps, config) {
   return {
@@ -14,7 +15,7 @@ export function boardDigestTool(deps, config) {
       const byStatus = countBy(list, "status");
       const running = list.filter((t) => t.status === "dispatching" || t.status === "running");
       const ready = list.filter((t) => t.status === "ready");
-      const stalled = list.filter((t) => t.status === "stalled");
+      const stalls = stallEntries(list);
       const perCaller = Number.isFinite(Number(config.max_workers))
         ? Math.max(0, Math.floor(Number(config.max_workers)))
         : 5;
@@ -29,10 +30,10 @@ export function boardDigestTool(deps, config) {
         "mine: " + mine + "/" + perCaller + " (caller " + (me || "?") + ")",
         "total: " + running.length + " running",
         "free slots: " + Math.max(0, perCaller - mine) + "/" + perCaller + " (caller " + (me || "?") + ")",
-        "stalled: " + (stalled.length ? stalled.map((t) => t.id).join(", ") : "(none)"),
+        "stalled: " + (stalls.length ? stalls.map((s) => s.task_id).join(", ") : "(none)"),
         "queue: " + (byStatus.queued || 0) + "  running: " + running.length + "  review: " + (byStatus.review || 0),
       ];
-      return { content: lines.join("\n") };
+      return { content: lines.join("\n"), stalls };
     },
   };
 }

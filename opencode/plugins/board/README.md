@@ -18,7 +18,9 @@ second scheduler tick inside the plugin process.
 - **Liveness**: detects idle, looping, silent, unattached, and stalled sessions
   and nudges or escalates them.
 - **Gates**: the review gate forces a verdict after a reviewer finishes; the
-  status gate forces periodic `STATUS` posts while a worker mutates files.
+  status gate forces periodic `STATUS` posts while a worker mutates files. A
+  reviewer seat is always independent: a task's own worker session is refused
+  it, and the seat may only read and `board_verdict`.
 
 The plugin ships as an OpenCode plugin (`Plugin.define({ id: "board", setup })`)
 whose default export lives at `src/index.js`.
@@ -108,7 +110,7 @@ cd C:\Users\Administrator\.local\share\opencode\swarm-refactor\board-split
 node --test test/*.test.js
 ```
 
-That runs the full suite (113 tests on this fork). See
+That runs the full suite (239 tests). See
 [Testing](docs/TESTING.md) for the detailed contract.
 
 Typical swarm flow, driven by the router session:
@@ -184,6 +186,17 @@ values match the defaults.
 | `rate_limit_burst` | `3` | Per-sender token bucket capacity. |
 | `pending_nudge_max` | `3` | Reserved: legacy escalation threshold (no chat wakes). |
 
+### Logging
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `log_dir` | `C:/Users/Administrator/.local/share/opencode/board` | Directory for `admission.log` and `hook-trace.log`. |
+| `max_log_bytes` | `1048576` | One-file rotation cap per log. |
+
+`BOARD_ADMISSION_LOG` and `BOARD_HOOK_TRACE_LOG` override the two log paths
+directly; otherwise `log_dir` decides the directory and the file names are
+fixed.
+
 ### Nudge / liveness
 
 | Key | Default | Meaning |
@@ -215,7 +228,7 @@ them as forward-compatible configuration, not live behavior.
 
 - [Architecture](docs/ARCHITECTURE.md) — module graph, ownership, lifecycle.
 - [Hooks](docs/HOOKS.md) — the six registrations and their exact order.
-- [Tools](docs/TOOLS.md) — all 14 tools, schemas, side effects.
+- [Tools](docs/TOOLS.md) — all 15 tools, schemas, side effects.
 - [Gates](docs/GATES.md) — review and status state machines.
 - [Testing](docs/TESTING.md) — suite, invariants, temp state.
 - [Migration](docs/MIGRATION.md) — live → fork → merge.

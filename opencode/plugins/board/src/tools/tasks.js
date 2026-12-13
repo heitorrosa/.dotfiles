@@ -1,7 +1,8 @@
 // Task tools: create, claim, attach, list, resume, cancel, verdict.
 import fs from "node:fs";
 import path from "node:path";
-import { parseHeader, worktreeIdFor } from "../ids.js";
+import { parseHeader } from "../ids.js";
+import { worktreeIdOf } from "../tasks/rules.js";
 import { attachReviewerSession, canonicalBasis, autoAttachSession } from "../host/binding.js";
 import {
   ctxBoard,
@@ -127,6 +128,14 @@ export function taskCreateTool(deps, config) {
         shell: { type: "boolean", description: "Allow shell in direct mode (default false)" },
         parent_task_id: { type: "string", description: "Optional parent task id (metadata only)" },
         review_mode: { type: "string", enum: ["self", "subagent"], description: "Who reviews: self or subagent" },
+        worktree_key: {
+          type: "string",
+          description: "Shared worktree key (problem slug): tasks with one key share one worktree path and branch",
+        },
+        role: {
+          type: "string",
+          description: "Recorded metadata (worker, reviewer, ...): permissions come from the session's bound role, never from this field",
+        },
       },
       required: ["title"],
       additionalProperties: false,
@@ -150,6 +159,8 @@ export function taskCreateTool(deps, config) {
         shell: (args && args.shell) === true,
         parent_task_id: parentTaskId,
         review_mode: args && args.review_mode ? String(args.review_mode) : null,
+        worktree_key: args && args.worktree_key ? String(args.worktree_key) : null,
+        role: args && args.role ? String(args.role) : null,
         created_by: (context && context.sessionID) || null,
       });
       if (!task) return { content: errJson("Task creation failed.") };
@@ -162,7 +173,7 @@ export function taskCreateTool(deps, config) {
         await deps.tasks.setBrief(root, task.id, abs);
         task.brief = abs;
       }
-      const wtId = (task.worktree && task.worktree.id) || worktreeIdFor(task.id);
+      const wtId = worktreeIdOf(task);
       const payload = {
         task_id: task.id,
         worktree_id: wtId,
@@ -264,7 +275,7 @@ export function taskAttachTool(deps) {
             ok: true,
             role: "reviewer",
             task_id: parsed.taskId,
-            worktree_id: (task.worktree && task.worktree.id) || worktreeIdFor(parsed.taskId),
+            worktree_id: worktreeIdOf(task, parsed.taskId),
             worktree: res.worktree || (task.worktree && task.worktree.path) || null,
             workspace: task.workspace || "git",
             brief: absoluteBrief(task),
@@ -290,7 +301,7 @@ export function taskAttachTool(deps) {
           ok: true,
           ...(result.already ? { already: true } : {}),
           task_id: parsed.taskId,
-          worktree_id: (result.task && result.task.worktree && result.task.worktree.id) || worktreeIdFor(parsed.taskId),
+          worktree_id: worktreeIdOf(result.task, parsed.taskId),
           worktree: result.worktree || (result.task && result.task.worktree && result.task.worktree.path) || null,
           workspace: task.workspace || "git",
           brief,
@@ -404,6 +415,19 @@ export function taskCancelTool(deps) {
   };
 }
 
+// "Main" for a root: the root itself, a top-level session bound to it, or its
+// recorded owner. Falls back to equality-only (then refusal) without a lookup.
+async function callerIsMain(deps, root, caller) {
+  if (!caller) return false;
+  if (typeof deps.store.isCallerMain !== "function") return caller === String(root);
+  const getSession = async (sessionID) => {
+    const api = deps.ctx && deps.ctx.session;
+    if (!api || typeof api.get !== "function") return null;
+    return api.get({ sessionID });
+  };
+  return deps.store.isCallerMain(root, caller, getSession);
+}
+
 export function taskVerdictTool(deps) {
   return {
     name: "board_verdict",
@@ -429,23 +453,42 @@ export function taskVerdictTool(deps) {
         return { content: errJson("`verdict` must be 'done' or 'rework'."), isError: true };
       const task = deps.tasks.get(root, id);
       if (!task) return { content: errJson("Unknown task '" + id + "'."), isError: true };
-      const isReviewer = task.reviewer_session_id != null && String(task.reviewer_session_id) === sessionID;
-      const isSelfMain =
-        task.review_mode === "self" &&
-        typeof deps.store.isCallerAuthorized === "function" &&
-        deps.store.isCallerAuthorized(root, sessionID);
+      const caller = String(sessionID || "");
+      const isRoot = caller !== "" && caller === String(root);
+      const isWorker = task.session_id != null && String(task.session_id) === caller;
+      const isMain = !isWorker && (await callerIsMain(deps, root, caller));
+      const isMainAuthority = isRoot || isMain;
+      const seats = [];
+      if (task.reviewer_session_id != null) seats.push(String(task.reviewer_session_id));
+      if (Array.isArray(task.reviewer_session_ids))
+        for (const seat of task.reviewer_session_ids) seats.push(String(seat));
+      const isSeated = !isWorker && seats.includes(caller);
+      // A participant bound to the root may not act as main; only a seat on
+      // this task lets it verdict.
+      const isBound =
+        typeof deps.store.isSessionBoundToRoot === "function" &&
+        deps.store.isSessionBoundToRoot(root, caller);
       // Main fills the seat only when no reviewer is seated and review is requested.
       const isMainFallback =
+        !isRoot &&
+        !isWorker &&
+        !isSeated &&
+        !isBound &&
         task.reviewer_session_id == null &&
         String(task.review_state || "none") === "requested" &&
         typeof deps.store.isCallerAuthorized === "function" &&
-        deps.store.isCallerAuthorized(root, sessionID);
-      if (!isReviewer && !isSelfMain && !isMainFallback)
-        return { content: errJson("Only the assigned reviewer, or main on a self-reviewed task, can issue a verdict."), isError: true };
+        deps.store.isCallerAuthorized(root, caller);
+      if (!isMainAuthority && !isSeated && !isMainFallback)
+        return {
+          content: errJson(
+            "Only the assigned reviewer, or the root ('main') session, can issue a verdict; a task's own worker cannot verdict itself.",
+          ),
+          isError: true,
+        };
       if (task.status !== "review")
         return { content: errJson("Task '" + id + "' is " + task.status + ", not review."), isError: true };
       const state = String(task.review_state || "none");
-      if (state !== "active" && !(state === "requested" && (task.review_mode === "self" || isMainFallback)))
+      if (!isMainAuthority && state !== "active" && !(state === "requested" && (task.review_mode === "self" || isMainFallback)))
         return { content: errJson("Task '" + id + "' review is " + state + "; no verdict is due."), isError: true };
       const now = Date.now();
       let next;

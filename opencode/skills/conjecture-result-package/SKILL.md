@@ -13,8 +13,8 @@ Creating a new results/<slug>/ package or fixing a contract failure.
 - STATEMENT.md (exact pinned conjecture)
 - SOURCES.md (primary source + bounded prior-art scope)
 - verify.py (exact arithmetic, exits 0 only on pass)
-- PROOF.md or COUNTEREXAMPLE.md
-- REVIEW.md (strongly recommended; required for "done")
+- PROOF.md or COUNTEREXAMPLE.md (PROOF.md records `NOVELTY: metric=<exact quantity> | published=<best published value + citation> | package=<this package's value> | beyond=strict|equal`; beyond=equal only for a counterexample to a claimed bound or an exact determination that closes the statement. A reproduction of a published result is not an end state: if the literature already contains the result, either sharpen the statement (a stronger version, a new quantity, a new family) or record the precise frontier that goes beyond it)
+- REVIEW.md (strongly recommended; required for "done"; must contain the exact line `APPROVED` plus `reviewer_session`/`reviewer_task` and `NOVELTY-CHECK: published=<v> package=<v> result=pass|fail`)
 - verify-output.json (committed output of verify.py)
 
 ## meta.json schema (exact keys only)
@@ -41,4 +41,4 @@ Creating a new results/<slug>/ package or fixing a contract failure.
 - python scripts/build_catalogue.py --check
 
 ## Status honesty
-proved/disproved need a complete argument. partial is a real partial theorem. open documents an attempt. withdrawn is a mis-pinned or retired statement. A written proof need not be Lean-verified, but an unchecked draft is not final.
+proved/disproved need a complete argument. partial is a real partial theorem. open documents an attempt. withdrawn is a mis-pinned or retired statement. Any PROOF.md submission carries a Lean 4 artifact under lean/ with no sorry and a passing lake build, or lean_status partial with the formalized core and the remaining gap named. A written proof without either is a draft, not a submission.

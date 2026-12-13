@@ -15,7 +15,7 @@ import {
   taskVerdictTool,
 } from "./tasks.js";
 import { taskMetricsTool } from "./metrics.js";
-import { worktreeRemoveTool } from "./worktrees.js";
+import { boardMergeTool, worktreeRemoveTool } from "./worktrees.js";
 import { boardDigestTool } from "./digest.js";
 
 /**
@@ -65,6 +65,7 @@ export function registerTools(editor, deps) {
   editor.add(taskResumeTool(deps));
   editor.add(taskCancelTool(deps));
   editor.add(worktreeRemoveTool(deps));
+  editor.add(boardMergeTool(deps));
   editor.add(taskVerdictTool(deps));
   editor.add(boardDigestTool(deps, config));
 }

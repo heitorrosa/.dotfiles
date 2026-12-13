@@ -9,9 +9,13 @@ import { registerHooks } from "../src/hooks.js";
 import {
   admissionLogPath,
   hookTraceLogPath,
+  logPath,
+  appendLog,
   DEFAULT_ADMISSION_LOG,
   DEFAULT_HOOK_TRACE_LOG,
+  DEFAULT_LOG_DIR,
 } from "../src/load-state.js";
+import { loadConfig } from "../src/config.js";
 import { BoardStore } from "../src/store.js";
 
 class FakeToolError extends Error {}
@@ -115,4 +119,36 @@ test("log paths: hooks write only to the env paths, never production", async () 
     !(readIfExists(DEFAULT_ADMISSION_LOG) || "").includes(childSid),
     "production admission must not record this test",
   );
+});
+
+test("log paths: config log_dir overrides the default directory", () => {
+  const config = loadConfig({ options: { log_dir: logDir } });
+  assert.equal(config.log_dir, logDir);
+  assert.equal(logPath("hook-trace.log", config), path.join(logDir, "hook-trace.log"));
+});
+
+test("log paths: default log_dir and max_log_bytes are unchanged when unset", () => {
+  const config = loadConfig({});
+  assert.equal(config.log_dir, DEFAULT_LOG_DIR);
+  assert.equal(config.max_log_bytes, 1024 * 1024);
+  assert.equal(loadConfig({ options: { max_log_bytes: "64" } }).max_log_bytes, 64);
+});
+
+test("log rotation: keeps one previous file and starts fresh", () => {
+  const file = path.join(logDir, "rotate.log");
+  fs.writeFileSync(file, "a".repeat(32));
+  appendLog(file, "first\n", 32);
+  assert.ok(fs.existsSync(file + ".1"), "oversized log must be renamed to .1");
+  assert.equal(fs.readFileSync(file, "utf8"), "first\n");
+
+  fs.writeFileSync(file, "b".repeat(32));
+  appendLog(file, "second\n", 32);
+  assert.match(fs.readFileSync(file + ".1", "utf8"), /^b/, "older .1 is replaced");
+  assert.equal(fs.readFileSync(file, "utf8"), "second\n");
+});
+
+test("log append: an unwritable path never throws", () => {
+  const asFile = path.join(logDir, "not-a-dir");
+  fs.writeFileSync(asFile, "x");
+  assert.doesNotThrow(() => appendLog(path.join(asFile, "nested.log"), "boom\n", 1024));
 });

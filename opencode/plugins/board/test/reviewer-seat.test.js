@@ -103,6 +103,27 @@ test("reviewer seat: requires status review", async () => {
   assert.match(res.error, /status to be review/);
 });
 
+test("reviewer seat: self-review is refused for the task's worker session", async () => {
+  const { state, deps } = seatHarness();
+  const res = await attachReviewerSession(deps, { root: "root1", taskId: "t-1", sessionID: "ses-worker" });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /Self-review refused/);
+  assert.match(res.error, /ses-worker/);
+  assert.equal(state.updates.length, 0, "a refused seat must not change permissions");
+  assert.equal(state.row.reviewer_session_id, null);
+  assert.equal(state.row.review_state, "requested");
+  assert.deepEqual(readBind(deps.store), {});
+});
+
+test("reviewer seat: self-review is refused for a session from an earlier attempt", async () => {
+  const { state, deps } = seatHarness({ session_id: "ses-worker", session_ids: ["ses-worker", "ses-retry"] });
+  const res = await attachReviewerSession(deps, { root: "root1", taskId: "t-1", sessionID: "ses-retry" });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /Self-review refused/);
+  assert.equal(state.updates.length, 0);
+  assert.equal(state.row.reviewer_session_id, null);
+});
+
 test("isReviewerSubagent reads input.agent, not the dispatcher event.agent", () => {
   assert.equal(
     isReviewerSubagent({ tool: "subagent", agent: "main", input: { agent: "reviewer" } }),

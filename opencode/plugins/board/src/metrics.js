@@ -1,5 +1,7 @@
 // Derived metrics. Authoritative state is the task record; these are views.
 
+import { attemptSummary } from "./tasks/rules.js";
+
 function num(value, fallback = 0) {
   const n = Number(value);
   return Number.isFinite(n) ? n : fallback;
@@ -48,6 +50,7 @@ export function taskMetrics(task, at = Date.now()) {
     agent: t.agent || "worker",
     attempts: num(t.attempts, 0),
     max_attempts: num(t.max_attempts, 0),
+    attempt_log: attemptSummary(t),
     elapsed_ms: start ? Math.max(0, (end || now) - start) : 0,
     steps: num(metrics.steps, 0),
     tool_calls: num(metrics.tool_calls, 0),

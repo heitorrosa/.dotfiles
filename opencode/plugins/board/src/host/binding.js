@@ -218,6 +218,22 @@ export async function attachReviewerSession(deps, opts = {}) {
     return { ok: false, error: "refusing to seat the board root session as a reviewer." };
   const task = deps.tasks.get(root, taskId);
   if (!task) return { ok: false, error: "Unknown task '" + taskId + "'." };
+  const sid = String(sessionID);
+  // Review is independent by construction: a session bound to the task as a
+  // worker (current or any earlier attempt) never takes its review seat.
+  const workerSessions = [task.session_id, ...(Array.isArray(task.session_ids) ? task.session_ids : [])]
+    .filter((id) => id != null && id !== "")
+    .map(String);
+  if (workerSessions.includes(sid))
+    return {
+      ok: false,
+      error:
+        "Self-review refused: session '" +
+        sid +
+        "' is a worker session on task '" +
+        taskId +
+        "'; seat an independent reviewer.",
+    };
   if (String(task.status) !== "review")
     return { ok: false, error: "A reviewer seat requires the task status to be review." };
   if (header) {
@@ -225,7 +241,6 @@ export async function attachReviewerSession(deps, opts = {}) {
     if (!h.ok) return { ok: false, error: h.reason };
   }
 
-  const sid = String(sessionID);
   const previous = task.reviewer_session_id ? String(task.reviewer_session_id) : null;
   if (previous && previous !== sid && (task.review_state === "requested" || task.review_state === "active"))
     return { ok: false, error: "This task already has a reviewer; wait for its verdict." };
