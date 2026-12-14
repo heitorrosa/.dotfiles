@@ -157,6 +157,34 @@ Watchers must not assume a board block is present: on reload the first context
 assembly re-seeds it from disk. Anything that must persist across reloads —
 task status, messages, bindings, briefs — is already on disk.
 
+## Wake delivery
+
+A board message that must reach another session is delivered by `wake()` in
+`src/index.js:149-165`: it resolves the target session id, rate-limits to one
+wake per session per 60 s (`src/index.js:153-155`), and hands the text to
+`deliverWake` from `src/wake.js`.
+
+Delivery is **synthetic-first**. `wakeAttempts` (`src/wake.js:21-42`) builds an
+ordered list of attempts:
+
+1. `session.synthetic` when the host exposes it (`src/wake.js:24-34`), called
+   with `delivery: "queue"`, `resume: true` and
+   `metadata: { board: true, kind }`. `session.synthetic` starts the agent by
+   default (`resume` defaults true; it does not start a turn only with
+   `resume: false` or a staged revert), so this is the preferred delivery.
+2. Prompt fallback for older hosts (`src/wake.js:35-40`): the flat
+   `prompt({ sessionID, text })` shape, then the nested
+   `prompt({ sessionID, prompt: { text } })` shape.
+
+`deliverWake` (`src/wake.js:45-55`) tries each attempt in order and stops at
+the first that resolves; failures are logged and the next shape is tried. The
+`kind` tag (`review`, `stall`, `debt`, `admission`, `pending`, `direct`) is
+derived by `wakeKind` from the rendered text (`src/wake.js:9-17`), so callers
+keep their `wake(target, text)` signature.
+
+Docs source: <https://opencode.ai/docs/build/api> (`session.synthetic` starts
+the agent unless `resume` is `false`).
+
 ## Failure modes
 
 - **Lock exhaustion** → `ELOCKED`, surfaced as a tool error; retry.

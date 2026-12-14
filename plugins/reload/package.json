@@ -1,0 +1,5 @@
+{
+  "type": "module",
+  "name": "reload",
+  "exports": "./src/index.js"
+}
