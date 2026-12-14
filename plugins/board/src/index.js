@@ -23,6 +23,7 @@ import { markLoaded, logPath, appendLog } from "./load-state.js";
 import { loadConfig } from "./config.js";
 import { createReviewGate } from "./gates/review-gate.js";
 import { createStatusGate } from "./gates/status-gate.js";
+import { deliverWake } from "./wake.js";
 
 const TAG = "[board]";
 
@@ -155,32 +156,9 @@ export default Plugin.define({
         const body = String(text || "[board] You have a pending board item. Read the board.");
         const api = ctx.session;
         if (!api) return;
-        // session.prompt takes a flat { text }; try that first, nested second,
-        // synthetic last (it does not start a turn).
-        const attempts = [];
-        if (typeof api.prompt === "function") {
-          attempts.push(() =>
-            api.prompt({ sessionID: sid, text: body, delivery: "queue" }),
-          );
-          attempts.push(() =>
-            api.prompt({
-              sessionID: sid,
-              prompt: { text: body },
-              delivery: "queue",
-            }),
-          );
-        }
-        if (typeof api.synthetic === "function") {
-          attempts.push(() => api.synthetic({ sessionID: sid, text: body }));
-        }
-        for (const attempt of attempts) {
-          try {
-            await attempt();
-            return;
-          } catch (e) {
-            log("wake failed", String((e && e.message) || e));
-          }
-        }
+        // synthetic first: it starts the agent (resume defaults true), tagged
+        // with board metadata. The flat then nested prompt shapes are fallback.
+        await deliverWake(api, { sessionID: sid, text: body }, log);
       } catch (e) {
         log("wake failed", String((e && e.message) || e));
       }

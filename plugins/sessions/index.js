@@ -688,7 +688,8 @@ function makeTools({ ctx, config, promotedStore, watchIdle, unwatchIdle }) {
   return tools;
 }
 
-/** Internal wake: inject a synthetic user message without a model turn. */
+/** Internal wake: inject a synthetic user message. synthetic starts the agent
+ * unless resume is false (a staged revert also suppresses the turn). */
 export async function wake(ctx, sessionID, text) {
   const api = ctx.session || {};
   if (typeof api.synthetic !== "function") return { ok: false, reason: "synthetic unavailable" };
