@@ -1,0 +1,13 @@
+# X11 session environment only; the Qtile session starts from LightDM.
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+fi
+export XDG_SESSION_TYPE=x11
+export QT_QPA_PLATFORMTHEME=lxqt
+
+# Apply the monitor layout (HDMI-2 primary at 0x0, eDP-1 off) once per X
+# session. Login-time layout is owned here, not by saved monitor settings or
+# autostart entries, so no display daemon needs to be running.
+if [ -x "${HOME}/.config/qtile/scripts/session-xrandr.sh" ]; then
+  "${HOME}/.config/qtile/scripts/session-xrandr.sh" || true
+fi

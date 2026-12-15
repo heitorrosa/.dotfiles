@@ -1,0 +1,52 @@
+configuration {
+    /* T74 unified PowerToys Run-style launcher (Alt+Space/Win+R -> rofi -show combi):
+       one query merges powertoys-run (calc/time/unit/web/URL/file fallback via quick-actions),
+       drun apps, window titles and files. Ctrl+Tab still cycles all modes. */
+    modes: "combi,drun,run,files,quick-actions,window";
+    combi-modes: "powertoys-run,drun,window,files";
+    combi-hide-mode-prefix: true;
+    display-combi: "PowerToys Run";
+    show-icons: true;
+    icon-theme: "Adwaita";
+    font: "JetBrainsMono Nerd Font 11";
+    drun-display-format: "{name}";
+    matching: "fuzzy";
+}
+window {
+    width: 640px;
+    border: 1px;
+    border-color: #4a4035;
+    border-radius: 14px;
+    background-color: #261f1af0;
+    padding: 12px;
+}
+inputbar {
+    background-color: #211d19;
+    border-radius: 10px;
+    padding: 10px 12px;
+    children: [ prompt, entry ];
+}
+prompt { text-color: #d2b48c; }
+entry { text-color: #f2eee8; placeholder-color: #8a8276; }
+case-indicator { text-color: #8a8276; }
+listview {
+    lines: 4;
+    spacing: 4px;
+    scrollbar: false;
+    padding: 8px 0 0 0;
+}
+element {
+    padding: 10px 12px;
+    border-radius: 8px;
+}
+element normal.normal { background-color: #00000000; text-color: #f2eee8; }
+element alternate.normal { background-color: #00000000; text-color: #f2eee8; }
+element normal.active { background-color: #00000000; text-color: #d2b48c; }
+element alternate.active { background-color: #00000000; text-color: #d2b48c; }
+element normal.urgent { background-color: #3a2624; text-color: #f2eee8; }
+element alternate.urgent { background-color: #3a2624; text-color: #f2eee8; }
+element selected.normal { background-color: #3a3028; text-color: #f2eee8; }
+element selected.active { background-color: #3a3028; text-color: #d2b48c; }
+element selected.urgent { background-color: #3a2624; text-color: #f2eee8; }
+element-icon { size: 20px; }
+element-text { vertical-align: 0.5; }

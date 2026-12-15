@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# deploy.sh — copy this repo's Qtile/user configs into $HOME safely.
+# Dry-run is the default; pass --apply to copy. Existing targets are backed up
+# under ~/.config/qtile-backups/<timestamp>/ before being overwritten.
+# Scope: config files and helper scripts only. Never touches packages, LightDM, ~/.dmrc, or
+# anything outside $HOME; never runs sudo.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/deploy.sh [--dry-run | --apply]
+
+  --dry-run   Show planned backup/copy operations (default)
+  --apply     Perform the copy, backing up existing targets first
+
+Mapping (repo -> $HOME):
+  config.py                    -> ~/.config/qtile/config.py
+  dock.py                      -> ~/.config/qtile/dock.py
+  switcher.py                  -> ~/.config/qtile/switcher.py
+  osd.py                       -> ~/.config/qtile/osd.py
+  scripts/                     -> ~/.config/qtile/scripts/
+  configs/pcmanfm-qt/          -> ~/.config/pcmanfm-qt/
+  configs/picom/               -> ~/.config/picom/
+  configs/dunst/               -> ~/.config/dunst/
+  configs/kitty/               -> ~/.config/kitty/
+  configs/rofi/                -> ~/.config/rofi/
+  configs/gtk-3.0/             -> ~/.config/gtk-3.0/
+  configs/lxqt/                -> ~/.config/lxqt/
+  configs/xprofile             -> ~/.xprofile
+  configs/xsettingsd/          -> ~/.config/xsettingsd/
+
+After copying (or as a preview in --dry-run), scripts/desktop-shortcuts.sh
+creates the standard desktop shortcuts (file-manager, terminal, app-launcher,
+and text-editor when a supported editor is installed).
+
+Never touched (manual, see docs/INSTALL.md §4): packages, LightDM,
+~/.dmrc (configs/dmrc is a manual template only).
+EOF
+}
+
+MODE="dry-run"
+case "${1:-}" in
+  ""|--dry-run) MODE="dry-run" ;;
+  --apply)      MODE="apply" ;;
+  -h|--help)    usage; exit 0 ;;
+  *)            echo "deploy: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+esac
+if [ "$#" -gt 1 ]; then
+  echo "deploy: too many arguments" >&2; usage >&2; exit 2
+fi
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+: "${HOME:?HOME must be set}"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+BACKUP_ROOT="$HOME/.config/qtile-backups/$STAMP"
+
+# Directory entries are copied recursively, so scripts/ and mapped configs/
+# subtrees include newly added files automatically. configs/dmrc is omitted on
+# purpose: ~/.dmrc is a manual LightDM template (docs/INSTALL.md §4).
+SOURCES=(
+  "config.py"
+  "dock.py"
+  "switcher.py"
+  "osd.py"
+  "scripts"
+  "configs/pcmanfm-qt"
+  "configs/picom"
+  "configs/dunst"
+  "configs/kitty"
+  "configs/rofi"
+  "configs/gtk-3.0"
+  "configs/lxqt"
+  "configs/xprofile"
+  "configs/xsettingsd"
+)
+TARGETS=(
+  ".config/qtile/config.py"
+  ".config/qtile/dock.py"
+  ".config/qtile/switcher.py"
+  ".config/qtile/osd.py"
+  ".config/qtile/scripts"
+  ".config/pcmanfm-qt"
+  ".config/picom"
+  ".config/dunst"
+  ".config/kitty"
+  ".config/rofi"
+  ".config/gtk-3.0"
+  ".config/lxqt"
+  ".xprofile"
+  ".config/xsettingsd"
+)
+
+planned=0
+missing=0
+
+backup_and_copy() {
+  # $1 = repo source file, $2 = target path relative to $HOME
+  local src="$1" dst_rel="$2"
+  local dst="$HOME/$dst_rel"
+  local bak="$BACKUP_ROOT/$dst_rel"
+
+  planned=$((planned + 1))
+  if [ -e "$dst" ] || [ -L "$dst" ]; then
+    if [ "$MODE" = "apply" ]; then
+      mkdir -p "$(dirname "$bak")"
+      cp -a "$dst" "$bak"
+      echo "backup: $dst_rel -> ${bak#"$HOME"/}"
+    else
+      echo "WOULD backup: $dst_rel -> ${bak#"$HOME"/}"
+    fi
+  fi
+  if [ "$MODE" = "apply" ]; then
+    mkdir -p "$(dirname "$dst")"
+    cp -a "$src" "$dst"
+    echo "copy:   $src -> $dst_rel"
+  else
+    echo "WOULD copy:   $src -> $dst_rel"
+  fi
+}
+
+echo "deploy.sh ($MODE) repo=$REPO home=$HOME"
+if [ "$MODE" = "apply" ]; then
+  echo "backup root: $BACKUP_ROOT"
+fi
+echo
+
+for i in "${!SOURCES[@]}"; do
+  src_rel="${SOURCES[$i]}"
+  dst_rel="${TARGETS[$i]}"
+  src="$REPO/$src_rel"
+
+  if [ ! -e "$src" ]; then
+    echo "MISSING (skipped): $src_rel (not present in repo)"
+    missing=$((missing + 1))
+    continue
+  fi
+
+  if [ -d "$src" ]; then
+    # Skip transient Python bytecode caches if present in the working tree.
+    while IFS= read -r -d '' f; do
+      rel="${f#"$src"/}"
+      backup_and_copy "$f" "$dst_rel/$rel"
+    done < <(find "$src" -type f ! -path '*/__pycache__/*' ! -name '*.pyc' -print0 | sort -z)
+  else
+    backup_and_copy "$src" "$dst_rel"
+  fi
+done
+
+echo
+shortcut_script="$REPO/scripts/desktop-shortcuts.sh"
+if [ -f "$shortcut_script" ]; then
+  if [ "$MODE" = "apply" ]; then
+    echo "== desktop-shortcuts.sh =="
+    if ! bash "$shortcut_script"; then
+      echo "deploy: desktop-shortcuts.sh failed" >&2
+      exit 1
+    fi
+  else
+    echo "== desktop-shortcuts.sh --dry-run =="
+    if ! bash "$shortcut_script" --dry-run; then
+      echo "deploy: desktop-shortcuts.sh --dry-run failed" >&2
+      exit 1
+    fi
+  fi
+else
+  echo "MISSING (skipped): scripts/desktop-shortcuts.sh (not present in repo)"
+  missing=$((missing + 1))
+fi
+echo
+if [ "$planned" -eq 0 ]; then
+  echo "Nothing to deploy ($missing source path(s) missing from repo)."
+  exit 0
+fi
+if [ "$MODE" = "dry-run" ]; then
+  echo "Dry run: $planned file(s) planned, $missing missing source path(s). Re-run with --apply to copy."
+else
+  echo "Applied: $planned file(s) copied, $missing missing source path(s). Backups: $BACKUP_ROOT"
+fi

@@ -1,0 +1,209 @@
+# Operations — daily use, files, CLI, keymap
+
+Target: bare Qtile 0.37.1 X11 session (LightDM), pcmanfm-qt desktop, picom 13, kitty, rofi, dunst, lxqt-config. XFCE removed. Docs snapshot 2026-12-15 (updated through T52–T87: T72 hover PASS, T74 combi launcher, T75c/T76d/T78b/T80/T81 dual-monitor parity, T86 pair normalization/spawn routing/restack); commands marked **verify** need a live Qtile login.
+
+## 1. File and ownership map
+
+| Path | Purpose / keys | Notes |
+|---|---|---|
+| `~/.config/qtile/config.py` | Keymap, default alternating Bsp layout (`fair=False, ratio=1.0, lower_right=True, grow_amount=2, margin=6, border_width=0`; 12 px gaps → `margin=6`, 6 px outer accepted), Alt+v split toggle, Alt+Shift+p pause, Alt+Space/Win+R unified `rofi -show combi` (T74), 5–95 split-ratio resize helpers, paired workspace groups (`1/1b`…`9/9b`, `parsec/parsecb`, normalized on ready/screen change T86), spawn routing to cursor monitor/cross-monitor focus (T86), bar, paired-dot CompactGroupBox, TaskList subclass (right-click menu), per-monitor Win+D + 12 px ShowDesktopStrip, Alt+Tab/Win+Alt+Tab/Win+Tab wired to `switcher.py`, Win+Shift+Left/Right monitor move, taskbar stacking/restack on map (T78b/T86), XF86 volume/mute/brightness keys to `osd.py`, power menu, startup_once autostart | Source of truth; `Super+L` unbound, no automatic idle locker (T14); `cursor_warp=False` (T80) |
+| `~/.config/qtile/dock.py` | Self-contained `DockWidget`: no pinned launchers (`pinned=[]`, `show_windows=True`; Files/Terminal/Launcher are not pinned), running windows filtered independently per bar/screen to that screen's current group (focused window included, T54), hover magnification (1.45×/100 px/200 ms), 0.5 s hover window previews (200×120, cached switcher thumbnails/icon fallback; T72 live PASS 0.499 s, `_timer_ready=True`), V5 accent underline/running indicator, plain Vol/Mute, context menu; T61 clicks: left activates, middle/Ctrl+Left closes all current-group taskbar windows, right-click opens PopupMenu, wheel adjusts volume | Deployed by `scripts/deploy.sh`; falls back to an empty Spacer if unavailable; previews disable safely if switcher/preview toolkit unavailable |
+| `~/.config/qtile/switcher.py` | Alt+Tab thumbnail grid filtered to the current group of the monitor under the pointer including its focused window (T75c; XQueryPointer root coords matched to screens, fallback current screen; `COLS=4`, `MAX_ROWS=3`, 220×132 thumbs, 44 px labels, margin 12); cached last-good thumbnail per wid on capture failure (T12) and disk cache (`/tmp/opencode/qtile-switcher-cache/`, T33); `Win+Alt+Tab` unions every monitor's current group (`all_monitors=True`); static all-window `TaskView` grid with 12-window cap (`MAX_ITEMS=12`, T24) | Deployed by `scripts/deploy.sh`; Alt+Tab, Win+Alt+Tab and Win+Tab (`Super+Tab`) wired into `config.py` (`task_view`/`task_view_select`/`task_view_commit`/`task_view_cancel`) |
+| `~/.config/qtile/osd.py` | X11 volume/brightness OSD popup (240×76, warm tokens, ~1.5 s auto-close, T25): `show_volume`/`show_brightness`; prefers qtile-extras `PopupRelativeLayout`, falls back to ctypes/libX11 | Deployed by `scripts/deploy.sh`; wired in `config.py` to `XF86AudioRaiseVolume`/`XF86AudioLowerVolume`/`XF86AudioMute` and `XF86MonBrightnessUp`/`XF86MonBrightnessDown` (±5 steps; Mute toggles via `pactl` then `wpctl` and refreshes the OSD); volume uses `pactl` then `wpctl`, brightness writes sysfs then `brightnessctl`; `python3 osd.py --self-test` |
+| `~/.config/qtile/scripts/` | Repo helper scripts deployed from `scripts/` (`deploy*.sh`, `verify-config.sh`, `checks.py`, `qtile-probe.py`, `capture.sh`, `visual-smoke.sh`, `desktop-shortcuts.sh`, …) | Keep executable; no blocking calls at config import |
+| `~/.config/pcmanfm-qt/default/settings.conf` | `[Desktop]` `Wallpaper`, `WallpaperMode`, `BgColor`, `DesktopIconSize`, `DesktopShortcuts` | Default profile under bare Qtile. If launching `--profile=lxqt`, use `~/.config/pcmanfm-qt/lxqt/settings.conf` instead (see README note) |
+| `~/.config/picom/picom.conf` | Main picom 13 config (GLX/EGL blur + rounded corners) | Fallback: `~/.config/picom/picom-xrender.conf` (explicit `blur-background=false`, no blur) |
+| `~/.config/rofi/config.rasi` + `~/.config/rofi/scripts/` | Rofi modes `combi,drun,run,files,quick-actions,window`, combi-modes `powertoys-run,drun,window,files` (`Alt+Space`/`Win+R` run `rofi -show combi`, T74; `Ctrl+Tab` cycles): `powertoys-run.sh` wraps `quick-actions.sh` (`ROFI_POWERTOYS_COMBI=1`); `quick-actions.sh` handles `= EXPR` safe arithmetic, unit conversion, `time`/`date`, `?`/`web` DuckDuckGo query, URL open and file passthrough; `files.sh` bounded search | Warm palette/states (T18/T20/T21/T74); no `rofi-calc`/`rofi-emoji`; `quick-actions` needs `python3` (`xdg-open` for web/URL; install `xdg-utils`) |
+| `~/.config/dunst/dunstrc` | Notification daemon config | Start with `/etc/dunst/dunstrc` as template |
+| `~/.config/lxqt/` | `lxqt.conf` (`__userfile__=true`, Fusion style + warm `[Palette]`, `[Screensaver] lock_command`), GTK `settings.ini`, input settings written by lxqt-config-*, optional `lxqt-powermanagement.conf`. Saved monitor layouts (`lxqt-config-monitor.conf`) are **not** applied at login. | `lxqt-config-appearance` writes config; do not let it spawn a second xsettingsd; T23 palette updates apply to new/restarted apps; monitor layout is owned by `scripts/session-xrandr.sh` (see Monitor layout) |
+| `~/.config/gtk-3.0/` | `settings.ini` GTK fallback theme/font + CSD controls (`gtk-decoration-layout=:minimize,maximize,close`, `gtk-dialogs-use-header=1`, T23), `gtk.css` warm dark GTK3 overrides (T23), and `bookmarks` sidebar places (W17/T10) | Mapped recursively by `scripts/deploy.sh`; `xsettingsd` remains the live single bridge; `gtk.css` loads in new GTK 3 apps |
+| `~/.config/xsettingsd/xsettingsd.conf` | GTK theme/cursor bridge tokens ([VISUAL_SPEC.md](VISUAL_SPEC.md) §3.7) | `xsettingsd` is started once by the Qtile startup hook (single owner; no `xfsettingsd`) |
+| `~/.xprofile` | Export `DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus` if unset, `XDG_SESSION_TYPE=x11`, `QT_QPA_PLATFORMTHEME=lxqt` (and `LANG` if needed); run `scripts/session-xrandr.sh` guarded by `|| true` | Sourced by `/etc/lightdm/Xsession` before `qtile start`; applies HDMI-2 primary at 0x0 with eDP-1 off |
+| `~/.dmrc` | `Session=qtile` (rollback `Session=xfce` only while XFCE exists) | LightDM session selection |
+| `~/.local/bin/` | User helper scripts (acceptance, optional MRU) | Ensure on `PATH` |
+| `~/.local/share/qtile/qtile.log` | Qtile log, also `$XDG_DATA_HOME/qtile/qtile.log` when set | RotatingFileHandler 100000 B, 1 backup |
+| `~/.cache/picom.log` | picom log when started with `--log-file` | Check after every config change |
+| `~/.xsession-errors`, `journalctl -b -u lightdm` | Session/greeter diagnostics | First stop for login failures |
+
+Owned by packages, do not edit: `/usr/share/xsessions/qtile.desktop` (owned by `qtile`), `/etc/lightdm/Xsession`, `/usr/lib/python3.14/site-packages/{libqtile,qtile_extras}`.
+
+## 2. Qtile 0.37.1 CLI and logs
+
+```bash
+qtile --version
+qtile start -b x11 -c ~/.config/qtile/config.py   # normal session uses Exec=/usr/bin/qtile start
+qtile check -c ~/.config/qtile/config.py           # load + validate; type check skipped without mypy
+qtile shell                                        # interactive command graph shell
+qtile cmd-obj -o root -f display_kb                # current keymap
+qtile cmd-obj -o root -f reload_config             # safe reload (aborts on config error)
+qtile cmd-obj -o root -f restart                   # full restart (aborts on config error)
+qtile cmd-obj -o root -f status                    # expect OK
+qtile cmd-obj -o root -f shutdown                  # end Qtile/X session (logout)
+qtile top                                          # tracemalloc top-like monitor (exit with q; --raw for non-curses)
+```
+
+- Subcommands in 0.37.1: `start`, `shell`, `top`, `run-cmd`, `cmd-obj`, `check` (also `migrate`, `launch`, `repl`, `x11-identify-output`). Global flags: `-l/--log-level`, `-p/--log-path`, `-v/--version`. `cmd-obj` flags: `-o/--object`, `-f/--function`, `-a/--args`, `-k/--kwargs`, `-i/--info`, `-s/--socket`.
+- Config lookup: `-c`, `$XDG_CONFIG_HOME/qtile/config.py`, `~/.config/qtile/config.py`, `$XDG_CONFIG_DIRS`, built-in default.
+- Log default: `$XDG_DATA_HOME/qtile/qtile.log` else `~/.local/share/qtile/qtile.log`.
+- Behavior: first start with no valid config falls back to built-in defaults; `reload_config`/`restart` catch config errors, log `Configuration error:` / `Preventing restart because of a configuration error:`, notify, and keep the running config. `qtile check` prints `Missing dependencies. Skipping type checking.` when mypy/stubtest is absent — expected on this host; still run a real-session test.
+- **Safe edit loop (verify live):**
+  ```bash
+  python3 -m py_compile ~/.config/qtile/config.py
+  qtile check -c ~/.config/qtile/config.py
+  qtile cmd-obj -o root -f reload_config
+  tail -n 50 ~/.local/share/qtile/qtile.log
+  ```
+  Use `restart` only for state/session changes; never reload unvalidated config.
+
+## 3. Inspect state
+
+```bash
+qtile cmd-obj -o cmd -f get_groups              # groups/workspace names
+qtile cmd-obj -o root -f status                 # Qtile status
+qtile cmd-obj -o root -f display_kb             # verify actual bindings
+xprop -root _NET_SUPPORTING_WM_CHECK            # WM running / EWMH check
+pgrep -a qtile; pgrep -a picom; pgrep -a pcmanfm-qt; pgrep -a dunst; pgrep -a xsettingsd
+tail -n 50 ~/.local/share/qtile/qtile.log
+tail -n 50 ~/.cache/picom.log
+journalctl --user -b --no-pager | tail -n 50    # user session services
+```
+
+## 4. Keymap cheat sheet (GlazeWM mapping)
+
+Exact bindings must match `qtile cmd-obj -o root -f display_kb`; this table is the target mapping (Mod = Alt).
+
+| Key | Action | Notes / implementation |
+|---|---|---|
+| `Alt+h/j/k/l` | Focus left/down/up/right | Native Qtile focus (also `a/d/w/s` and arrows per GlazeWM config) |
+| `Alt+Shift+a/d/w/s` (+ arrows) | Move window left/right/up/down | Native Qtile swap/move; GlazeWM parity keys (config has no `Alt+Shift+hjkl`; optional extension only, unbound by default) |
+| `Alt+u` / `Alt+p` | Shrink / grow width | Custom resize helpers: ±2 percentage points on the active Bsp split ratio, clamped 5–95; Columns fallback |
+| `Alt+i` / `Alt+o` | Shrink / grow height | Custom resize helpers: ±2 percentage points on the active Bsp split ratio, clamped 5–95; Columns fallback |
+| `Alt+r` | Enter resize mode | `KeyChord(mode=True)`; h/j/k/l adjust the active split ratio ±2 (5–95 clamp); exit with Escape/Enter **verify** |
+| `Alt+v` | Toggle split direction | `lazy.layout.toggle_split()` on Bsp (alternating horizontal/vertical splits) |
+| `Alt+t` | Toggle float/tile | `window.toggle_floating()` |
+| `Alt+f` | Toggle fullscreen | `window.toggle_fullscreen()` |
+| `Alt+m` | Minimize/restore | `window.toggle_minimize()`; TaskList subclass clears `clicked.minimized` |
+| `Alt+q` | Close focused window | `window.kill()` |
+| `Alt+1..9` | Switch workspace pairs `1/1b`…`9/9b` | Custom `_switch_workspace` binds every monitor to pair members with `save_prev=False, warp=False`; `Alt+0` switches `parsec/parsecb` (T80) |
+| `Alt+Shift+1..9` | Move window to workspace pair and follow | `_win_togroup` sends the focused window to the current screen's pair member then switches both monitors; `Alt+Shift+0` for `parsec/parsecb` (T80) |
+| `Win+Shift+Left/Right` | Move focused window to spatial neighbor monitor | `_move_window_to_other_monitor` targets the neighbor screen's current group, focuses that screen with `warp=False` (T80) |
+| `Alt+Space` | Unified launcher (rofi combi) | `rofi -show combi` (T74; `combi-modes powertoys-run,drun,window,files`; `powertoys-run.sh` + `quick-actions.sh`); `Ctrl+Tab` cycles `combi,drun,run,files,quick-actions,window`; `Win+R` has the same binding (T74) |
+| `Alt+Tab` | MRU window switcher (cursor monitor) | Thumbnail grid from `switcher.py`, filtered to the current group of the monitor under the pointer including its focused window (T75c; 4 cols × 3 rows, 220×132 thumbs, cached last-good thumbnail per wid); restores minimized windows; no external helper |
+| `Win+Alt+Tab` | MRU switcher (all-monitor union) | Cycles the union of every monitor's current group via `switcher.next(..., all_monitors=True)` (`_alt_tab_next_pair`, T75c) |
+| `Win+Tab` (`Super+Tab`) | Task view | `TaskView` static all-window (unfiltered across workspaces/screens) grid in `switcher.py` (4×3 max, 12-window cap, cached thumbnails/icon fallback, T24), bound in `config.py` (`Key(["mod4"], "Tab")`); `_task_view` guards import errors |
+| `Win+D` | Show desktop (per-monitor toggle) | Resolves the cursor monitor (T76d), saves/restores that screen's minimized set independently, restores its previous group, skips desktop/kept-above/topmost/<100 px/blank-title windows; right-end 12 px `ShowDesktopStrip` toggles its bar's screen |
+| `Super+x` (`Win+x`) | Power menu: Lock / Suspend / Reboot / Power off / Log out | `Key(["mod4"], "x")` in `config.py`; qtile-extras `PopupMenu` (no menu without extras). Brief called it `Alt+Super+x`, but the actual binding is `Super+x` only **verify**. Lock item calls `loginctl lock-session`; no locker is auto-started (see §5) |
+| launcher | `lxqt-config` | Via rofi/app launcher or a user-chosen key; not a GlazeWM default key **verify** |
+
+Mouse (T64, commit `8e6640e`): `Alt+Button1` on a tiled window swaps with the tile under the pointer within the same group/screen and stays tiled (never floats); dragging a tiled window across a screen boundary is a no-op. `Alt+Button3` (right-drag) on a tiled window resizes the nearest Bsp split on the matching axis via `_bsp_adjust_split`, clamped 5–95 (non-Bsp no-op). Floating windows keep `Alt+Button1` move (`set_position_floating`) and `Alt+Button3` resize (`set_size_floating`); desktop windows are guarded by `_is_desktop` and never moved or resized. Offline `config.py` self-test `_drag_tiled_self_test` covers these paths (`python3 linux/qtile/config.py` prints `config self-test: OK`). Taskbar/bar: centered icon-only `CompactGroupBox` (paired workspace dots, T80) + 56 px icon-only `TaskList` cluster; right side has `DockWidget` (hover scale 1.45×/100 px/200 ms, hover/active fills, 2 px accent underline active / 6 px dim running indicator, plain `Vol`/`Mute`, no titlebar; T54 running windows filtered per bar/screen's current group with focused window included), two-line `Clock`, `StatusNotifier` (fallback core `Systray`), custom `SysBattery` (`BAT n%` plus ` CHG`/` AC` from sysfs BAT0), and right-end 12 px `ShowDesktopStrip` (hover accent/hairline, click toggles that bar screen's Win+D; T76d). Taskbar internal windows are restacked above eligible normal/floating/kept-above windows and desktop but below focused fullscreen/scratchpad (T78b). Bar is 38 px bottom, visible (`reserve=False`), no automatic idle locker. TaskList shows its screen's current group only; right-clicking a task icon opens a PopupMenu (Minimize, Maximize toggle, Keep above toggle, Close, Close all, and Launch when a matching dock pattern exists; safe no-op if qtile-extras `PopupMenu` is unavailable). DockWidget clicks (T61): left click activates/restores; middle-click or Ctrl+Left-click on a window/application item closes all windows in that bar screen's current group (`_cancel_item_windows`/`_close_all_taskbar_windows`); right-click opens the DockWidget context menu; wheel 4/5 adjusts volume. Dock hover over a task item waits 0.5 s and shows a 200×120 window preview above the dock using cached switcher thumbnails (icon/glyph fallback; disabled safely if `switcher.py` or the preview toolkit is unavailable); T72 live PASS 0.499 s, `_timer_ready=True`, no stuck popup.
+
+## 5. Session actions: lock, power, logout, notifications, audio/brightness
+
+**Lock / idle (updated 2026-12-15 — automatic idle lock removed):** `startup_once` in `config.py` starts no idle locker (the automatic xss-lock/slock startup was removed after an idle lock left a solid red screen requiring a reboot). Idle/DPMS must not auto-lock. Verify after login: `pgrep -a xss-lock; pgrep -a slock` should print nothing. Session lock is optional and **not bound**: `Super+L` is unbound and no locker runs by default. The power menu's Lock item calls `loginctl lock-session`, which only has an effect if a locker/handler is running; none is provisioned.
+- Optional manual lock (only if a locker is verified to unlock correctly on this host — slock caused the red-screen incident): add a guarded `Super+L` binding in `config.py` that spawns the verified locker only when found on `PATH`, or use another verified locker. Keep at most one lock owner and never add an automatic idle/startup locker. If slock is ever used manually, avoid `-l/--transfer-sleep-lock` (slock never closes `$XSS_SLEEP_LOCK_FD`, delaying lock until unlock).
+- Optional path (only for GUI lid/battery management): `lxqt-powermanagement 2.5.0-1` (896,328 B) + `lxqt-globalkeys 2.5.0-1` (958,054 B). No `lxqt-session` dependency; start both `lxqt-powermanagement` and `lxqt-globalkeysd` manually in the Qtile `startup_once` hook (their autostart entries are `OnlyShowIn=LXQt`), needs session DBus. First run enables the idleness watcher and disables X screensaver/DPMS via `xcb_screensaver_suspend` and DPMS timeouts 0; leave it disabled (`enableIdlenessWatcher=false` in `~/.config/lxqt/lxqt-powermanagement.conf`) unless you intend it to own idle/lock. If you enable its lock path, set `[Screensaver] lock_command` in `~/.config/lxqt/lxqt.conf` to a verified locker (repo copy leaves `lock_command` unset/commented until a verified locker is chosen; liblxqt runs it via `QProcess::splitCommand`; default `xdg-screensaver lock`, `session.conf` overrides; idle action `-2` calls it). Configure via `lxqt-config-powermanagement` (module appears once the package is installed; lxqt-config reads `config.menu`). RSS unmeasured, not live-tested.
+- `lxqt-config` is GUI-only and does not conflict with a locker; LightDM has no idle timer and `dm-tool lock` is unsuitable. Without lxqt-session, autostarts do not reapply; `lxqt-config-input --load-touchpad` remains in the Qtile startup hook, `lxqt-config-monitor -l` must **not** be added (see Monitor layout), and locale writes config only.
+
+**Power/logout:** the in-config power menu is bound to `Super+x` (`Win+x`, `mod4+x` in `config.py`) and offers Lock, Suspend, Reboot, Power off and Log out; it needs qtile-extras `PopupMenu` and is undocumented as `Alt+Super+x` in the earlier brief (actual key is `Super+x` only). Equivalent CLI actions:
+```bash
+systemctl suspend            # suspend (polkit/logind; lid policy via systemd-logind/upower)
+systemctl reboot
+systemctl poweroff
+qtile cmd-obj -o root -f shutdown   # logout/end the Qtile session
+```
+Power actions use the running polkit agent (`/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1`, kept from D6); bare Qtile runs no XDG autostart, so it must be spawned by the startup hook (verify `pgrep -af polkit-gnome`). Lid/suspend defaults come from `systemd-logind`/`upower`, not XFCE (removed).
+
+**Notifications (dunst):**
+```bash
+pgrep -a dunst
+notify-send "Test" "Notifications work"
+busctl --user list | grep org.freedesktop.Notifications   # exactly one owner
+```
+Qtile's internal error notifications also go through `org.freedesktop.Notifications`; Qtile's own `Notify` widget must stay disabled (single owner). If dunst is not running: spawn `dunst` via the startup hook or `dunst &` for a one-off.
+
+**Audio / brightness:**
+```bash
+pactl info
+pactl get-sink-volume @DEFAULT_SINK@
+pactl set-sink-volume @DEFAULT_SINK@ +5%     # XF86AudioRaiseVolume/Lower use osd.py ±5%; verify display_kb
+pavucontrol &                                 # if installed
+brightnessctl --list
+brightnessctl set 10%                         # requires user in video group; add then relogin
+```
+The bar's `DockWidget` volume item shows plain `Vol`/`Mute`; wheel adjusts `pactl set-sink-volume @DEFAULT_SINK@ ±2%`, central/left click toggles mute, and right click opens the context menu. Core Qtile extras `PulseVolume` is not usable without AUR `python-pulsectl-asyncio` (not allowed); `DockWidget` stays inert when `pactl`/PipeWire is unavailable.
+
+**OSD (T25, wired T30):** `osd.py` provides `show_volume()` / `show_brightness()` popups (240×76, warm tokens, ~1.5 s auto-close) using qtile-extras `PopupRelativeLayout` with a ctypes/libX11 window fallback. `config.py` binds `XF86AudioRaiseVolume` / `XF86AudioLowerVolume` (±5), `XF86AudioMute` (toggles `pactl set-sink-mute @DEFAULT_SINK@ toggle`, else `wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle`, then refreshes the OSD at delta 0), `XF86MonBrightnessUp` / `XF86MonBrightnessDown` (±5); handlers guard an unavailable `osd.py` and log failures. Volume reads/changes via `pactl`, falling back to `wpctl`; brightness writes `/sys/class/backlight/<dev>/brightness` (root-owned, so needs `video` group/udev write rules) and falls back to `brightnessctl` when sysfs is not writable. Offline check: `python3 osd.py --self-test`; copy to `~/.config/qtile/osd.py` via `scripts/deploy.sh`.
+
+**Rofi unified launcher / quick actions (T20/T21/T74):** `Alt+Space` or `Win+R` opens `rofi -show combi` (`combi-modes: "powertoys-run,drun,window,files"`); `powertoys-run.sh` is the first submode and delegates to `quick-actions.sh` with `ROFI_POWERTOYS_COMBI=1`, while empty queries show apps/windows/files; `Ctrl+Tab` cycles all modes (`combi,drun,run,files,quick-actions,window`). `quick-actions.sh`: `= EXPR` evaluates arithmetic via Python 3 `ast` (no `eval`; `+ - * / // % **` and unary signs; limits 200-char input, exponent 1000, 10 000-bit result), unit conversion (`10 km to miles`), `time`/`date` rows, `? QUERY`/`web QUERY` opens DuckDuckGo, `http(s)://…` opens the URL, other text filters `files.sh`, and empty input lists files. `python3` is required; `xdg-open` (`xdg-utils`) is needed for web/URL rows (a visible unavailable row is shown if missing). No plugins (`rofi-calc`/`rofi-emoji`) are installed.
+
+**lxqt-config (config center):**
+```bash
+lxqt-config                      # main menu (also lxqt-config-appearance/-brightness/-file-associations/-input/-locale/-monitor)
+lxqt-config-input --load-touchpad
+```
+Works without `lxqt-session`. Appearance writes `~/.config/lxqt/lxqt.conf` + GTK settings; monitor layout is **not** loaded from `lxqt-config-monitor` (see Monitor layout); `xsettingsd` is started once by the Qtile startup hook as the single GTK bridge (do not let `lxqt-config-appearance` spawn a second); Qt apps need `lxqt-qtplugin` and `QT_QPA_PLATFORMTHEME=lxqt` in `~/.xprofile` (or pick qt6ct instead, not both). Locale module is ineffective without lxqt-session — set `LANG` in `~/.xprofile`. **Verify** each module opens/persists in a bare Qtile session; do not promise modules not shipped.
+
+**Desktop/file manager:**
+```bash
+pgrep -a pcmanfm-qt
+pcmanfm-qt --desktop &           # single desktop daemon; config.py startup hook owns it
+pcmanfm-qt /path/to/dir &
+xprop -name pcmanfm-desktop0 WM_CLASS _NET_WM_WINDOW_TYPE   # verify name on host
+```
+Use `default/settings.conf` unless launching with `--profile=lxqt` (README note). `scripts/desktop-shortcuts.sh` creates standard desktop shortcuts (`file-manager`, `terminal`, `app-launcher`, optional `text-editor`) in `$XDG_DESKTOP_DIR`/user-dirs or `~/Desktop`; `--dry-run` previews, `--force` overwrites differing files, and it never elevates privileges.
+
+## 6. Startup hook / autostart ownership
+
+`startup_once` in `config.py` launches the session daemons once with `subprocess.Popen(..., start_new_session=True)`: `pcmanfm-qt --desktop`, `picom --config ~/.config/picom/picom.conf`, dunst, polkit-gnome agent, `xsettingsd` (single GTK bridge owner), plus `lxqt-config-input --load-touchpad` (without lxqt-session autostarts do not reapply; locale writes config only). `lxqt-config-monitor -l` is deliberately absent: display layout is applied once from `~/.xprofile` by `scripts/session-xrandr.sh`. No `xss-lock`/`slock` autostart is launched (removed 2026-12-15 to stop unexpected idle red-screen locks); optional `lxqt-powermanagement` + `lxqt-globalkeysd` only if that path is chosen and its idle lock disabled until a locker is verified. Keep exactly one instance of each; no XFCE components (`xfsettingsd`, `xfce4-notifyd`, `xfconf`, `xfce4-power-manager`, `xflock4`, `xfce4-screensaver` are removed). `lxqt-config` itself is launched on demand.
+
+### Monitor layout / laptop panel
+
+- **Owner:** `configs/xprofile` runs `~/.config/qtile/scripts/session-xrandr.sh` once at X login (before `qtile start`). The script makes `HDMI-2` primary at `0x0` and disables the laptop panel `eDP-1`; if `HDMI-2` is not connected it leaves the existing layout untouched (so undocked sessions keep the panel). It uses the `xrandr` CLI when present, otherwise `python3` + `xcffib` (no `xrandr` package required).
+- **Remaining revert causes fixed:** (1) `lxqt-config-monitor -l` previously replayed the saved `~/.config/lxqt/lxqt-config-monitor.conf` layout (eDP-1 enabled at `0,0`, HDMI-2 at `1920,0`) from live `config.py`/`startup_once` or an autostart desktop entry written when saving the GUI config. (2) The `xcffib` fallback passed `config_timestamp` as the RandR request timestamp and never checked `SetCrtcConfig` reply status; the server silently rejected it with `InvalidTime`, so even a deployed script was a no-op. The script now re-reads `GetScreenResources` timestamps before each change, checks `status`, re-reads eDP-1 state after enabling HDMI-2, and verifies `GetOutputPrimary`.
+- **Do not fight the session:** never add `lxqt-config-monitor -l` to `config.py`, `~/.xprofile`, or `~/.config/autostart/`. Saving a layout in the `lxqt-config-monitor` GUI writes a `lxqt-config-monitor-autostart.desktop` entry; remove it and any saved layout once after migrating:
+  ```bash
+  rm -f ~/.config/autostart/lxqt-config-monitor-autostart.desktop
+  # optional: clear saved GUI layouts so nothing replays them
+  rm -f ~/.config/lxqt/lxqt-config-monitor.conf
+  ```
+  To change the target layout, edit `scripts/session-xrandr.sh` (and redeploy), not the GUI's saved config. Verify after login with `pgrep -af lxqt-config-monitor` (empty) and `scripts/qtile-probe.py` (one 1920×1080 screen at `0,0` on HDMI-2, primary); `scripts/verify-config.sh` checks the script's offline branches without touching the live display.
+
+
+### Network (T98, 2026-12-15)
+
+**Default: systemd-networkd** (T93): `systemd-networkd` active with `enp0s31f6` up; `iwd` installed but disabled and `wlan0` idle. `lxqt-config` has no network module. No service or package was changed; Qtile's startup hook starts no network daemon.
+
+**Optional GUI path (not installed):** NetworkManager + `nmtui` (in the `networkmanager` package), optionally `nm-connection-editor` or `network-manager-applet` (needs `libappindicator-gtk3`), or AUR `nm-tray`/`iwgtk`. Migration caveat: NetworkManager conflicts with `systemd-networkd` on `en*`; in a maintenance window stop/disable `systemd-networkd` before enabling NetworkManager (and after installing, choose the Wi-Fi backend). Rollback: re-enable/start `systemd-networkd`, disable/stop NetworkManager, verify `ip route`/`resolvectl`; never run both on the same interface.
+
+## 7. Deployment, automated harness, and known limitations
+
+**Deploy** (from repo root; dry-run default):
+
+```bash
+scripts/deploy.sh                 # show planned backup/copy operations
+scripts/deploy.sh --apply         # back up overwritten targets, then copy
+scripts/deploy-reload.sh --apply  # validate, stop pcmanfm-qt, deploy, reload Qtile, restart helpers
+scripts/deploy-reload.sh --rollback [BACKUP_DIR] --apply  # restore with same stop-before-copy guard
+```
+
+- `scripts/deploy.sh` plans **32 tracked files**: 4 modules (`config.py`, `dock.py`, `switcher.py`, `osd.py`) → `~/.config/qtile/`, 12 scripts from `scripts/` → `~/.config/qtile/scripts/` (skips `__pycache__/`/`*.pyc`), and 15 config files from `configs/{pcmanfm-qt,picom,dunst,kitty,rofi,gtk-3.0,lxqt,xsettingsd}/` → `~/.config/<name>/` plus `configs/xprofile` → `~/.xprofile`. `configs/gtk-3.0/` is mapped recursively (T10). `configs/dmrc` is a manual template and is **never** copied; dry-run reports `32 file(s) planned` (plus any untracked local scripts present) and missing source paths. Backups go to `~/.config/qtile-backups/<timestamp>/`; packages, LightDM, system paths and sudo are never touched.
+- `scripts/deploy-reload.sh` runs `verify-config.sh` and `qtile check` first, stops `pcmanfm-qt` and waits for it before copying so its exit-save cannot overwrite fresh pcmanfm settings (T10), then deploys, reloads Qtile over IPC and restarts running `picom`/`pcmanfm-qt`. Plain `deploy.sh --apply` does not stop pcmanfm; stop it first if deploying manually.
+
+**Harness**:
+
+- `scripts/verify-config.sh` — compiles `config.py`, `dock.py`, `switcher.py`, `osd.py` with a temp pycache; runs `bash -n` on eight shell scripts (`visual-smoke.sh`, `desktop-shortcuts.sh`, `deploy.sh`, `deploy-reload.sh`, `verify-config.sh`, `session-xrandr.sh`, `quick-actions.sh`, `files.sh`); runs offline fake-`xrandr` branch tests for `session-xrandr.sh` (connected applies layout, disconnected does nothing, failed query falls back to python, xcffib timestamp/status hardening tokens) and checks the guarded `configs/xprofile` hook; checks rofi modes include `quick-actions` and `deploy.sh` maps `osd.py`; runs `qtile check` when available; scans `config.py` + `configs/` for forbidden legacy-desktop references; validates kitty, rofi, picom (main + xrender), dunst (isolated dbus-run-session) and gtk `settings.ini`; reports missing companions; exits 0/1.
+- `scripts/run-checks.sh [--behavior]` / `scripts/checks.py` — syntax/static checks plus live checks (`ipc`, `processes`, `screens` incl. mapped/`map_state=2` per screen, `groups`, `battery` SysBattery/BAT0, `font`, `desktop` union geometry); optional mutating behavior checks (`behavior.alt_tab_popup` 4×3 grid, `win_d`, `alt_m_minimize`, `workspace_switch`, `altsnap_desktop_drag`). Options include `--json`, `--md`, `--out-dir`, `--behavior`, `--self-test`, `--ipc-retries`, `--ipc-retry-delay`; writes `report.json`/`report.md`/`evidence/`.
+- `scripts/qtile-probe.py` — read-only JSON probe via Qtile IPC/`xcffib.randr`/`pgrep`: screens, bars (mapped/map_state/internal window), groups, windows, battery widget texts, process counts; clean error exit without DISPLAY/IPC.
+- `scripts/capture.sh OUTDIR [--window]` — screenshot (legacy helper; may be absent and then warns/exits 1) plus `qtile-probe.py` JSON, `ps` snapshot and `xprop -root` into `OUTDIR`.
+- `scripts/visual-smoke.sh OUTDIR [--dry-run]` — captures 7 stages (`v5-dock-hover.png`, `v7-rofi.png`, `v9-alt-tab.png`, `v12-dunst.png`, `task-view.png`, `osd-volume.png`, `osd-brightness.png`) plus `manifest.txt` with `OK`/`SKIP`/`FAIL` per stage; `task-view` sends `Super+Tab`/Escape, OSD stages invoke `osd.py --x11-osd`; needs a running X11 session, screenshot tool and xdotool or ctypes X11/XTest input; cleans up temp state. Does not replace T16 V1–V14 measurements.
+- `scripts/desktop-shortcuts.sh [--dry-run|--force]` — writes standard desktop `.desktop` shortcuts (no elevation). `python3 osd.py --self-test` exercises the OSD offscreen.
+- `scripts/qtile-acceptance` — read-only helper; its process count line still includes the legacy `xss-lock` name, which is expected to be 0 after T14.
+
+**Known limitations**:
+
+- **No native titlebars/buttons**: Qtile is borderless; only CSD apps draw their own controls. This is accepted (V13 LIMIT), not a bug to "fix" with Qtile decorations.
+- **picom blur FPS/tearing unmeasured** on the Intel HD 520; validate on a real login (nested X is invalid for GPU/FPS/RAM numbers), and use the xrender fallback if needed.
+- **V1–V14 visual measurements** are recorded in [VISUAL_PARITY.md](VISUAL_PARITY.md) §3 from T16/T48/T72 captures (V5 PASS T72, V8 PASS T48/T72, V10 accepted LIMIT T79/T70); runtime checks here remain **verify**.
+- No automatic idle lock/locker (T14); optional manual lock only with a verified locker. Rofi rasi limits (no left accent stripe / no two-line subtitles) and 6 px outer gap remain accepted limits.
+- **Task view / hover preview / TaskList menu limits**: TaskList and DockWidget show only their screen's current group (no cross-workspace taskbar); `Alt+Tab` is limited to the cursor monitor's current group while `Win+Alt+Tab` gives the all-monitor union and `TaskView` remains static all-window capped at 12 windows (4×3); hover previews depend on cached XComposite thumbnails and fall back to icon/glyph (or disable) when preview toolkit/`switcher.py` is unavailable; the TaskList right-click menu needs qtile-extras `PopupMenu` and is a no-op without it. T72 live hover-preview PASS is recorded in VISUAL_PARITY §3; task-view live visual capture is not claimed here.
+- **OSD limits**: brightness sysfs writes need `video` group/udev permissions, otherwise `brightnessctl`; volume falls back to `wpctl` when `pactl` is absent. GTK CSS applies to new GTK 3 apps only after deploy; `capture.sh` still depends on an optional legacy screenshot helper.

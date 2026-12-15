@@ -1,0 +1,40 @@
+# dunst 1.13 configuration for Qtile X11
+# Target: ~/.config/dunst/dunstrc
+# Single notification owner; do not also run the Qtile Notify widget.
+# Reference palette: warm #261f1a overlays, #d2b48c cream accents, #3b332b border.
+# Native corner_radius matches the picom rounded look; picom also blurs it.
+
+[global]
+    font = JetBrainsMono Nerd Font 10
+    width = 340
+    height = (80, 180)
+    origin = top-right
+    offset = (12, 50)
+    frame_width = 1
+    frame_color = "#3b332b"
+    separator_color = frame
+    corner_radius = 12
+    gap_size = 8
+    padding = 12
+    horizontal_padding = 14
+    icon_position = left
+    max_icon_size = 48
+    format = "<b>%s</b>\n%b"
+    markup = full
+    alignment = left
+
+[urgency_low]
+    background = "#261f1ae6"
+    foreground = "#b3aba0"
+    timeout = 4
+
+[urgency_normal]
+    background = "#261f1aee"
+    foreground = "#f2eee8"
+    timeout = 6
+
+[urgency_critical]
+    background = "#3a2624f2"
+    foreground = "#f2eee8"
+    frame_color = "#d25a4e"
+    timeout = 0

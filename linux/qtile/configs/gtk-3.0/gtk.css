@@ -1,0 +1,424 @@
+/* Warm dark GTK3 styling — matches docs/VISUAL_PARITY.md tokens. */
+
+@define-color bg_base #1a1714;
+@define-color surface_window #1c1916;
+@define-color surface #211d19;
+@define-color surface_alt #241f1b;
+@define-color overlay #261f1a;
+@define-color hover #2f2822;
+@define-color selected #3a3028;
+@define-color text #f2eee8;
+@define-color text_secondary #b3aba0;
+@define-color muted #8a8276;
+@define-color accent #d2b48c;
+@define-color accent_bright #e2c59a;
+@define-color on_accent #1a1714;
+@define-color border_hairline #3b332b;
+@define-color border_strong #4a4035;
+@define-color success #9fbf7a;
+@define-color danger #d25a4e;
+
+/* Remap Adwaita theme colors so built-in controls (checks, radios, links)
+   follow the warm palette too. */
+@define-color theme_bg_color #1c1916;
+@define-color theme_base_color #141210;
+@define-color theme_fg_color #f2eee8;
+@define-color theme_text_color #f2eee8;
+@define-color theme_selected_bg_color #3a3028;
+@define-color theme_selected_fg_color #f2eee8;
+@define-color theme_unfocused_bg_color #1a1714;
+@define-color theme_unfocused_base_color #141210;
+@define-color theme_unfocused_fg_color #b3aba0;
+@define-color theme_unfocused_text_color #b3aba0;
+@define-color theme_unfocused_selected_bg_color #3a3028;
+@define-color theme_unfocused_selected_fg_color #f2eee8;
+@define-color insensitive_bg_color #1a1714;
+@define-color insensitive_fg_color #8a8276;
+@define-color insensitive_base_color #141210;
+@define-color borders #3b332b;
+@define-color unfocused_borders #3b332b;
+@define-color link_color #d2b48c;
+@define-color link_visited_color #e2c59a;
+@define-color warning_color #f2c14e;
+@define-color error_color #d25a4e;
+@define-color success_color #9fbf7a;
+@define-color content_view_bg #1c1916;
+@define-color text_view_bg #141210;
+@define-color accent_color #d2b48c;
+@define-color accent_bg_color #d2b48c;
+@define-color accent_fg_color #1a1714;
+
+window,
+.background,
+dialog,
+messagedialog {
+  background-color: @surface_window;
+  color: @text;
+}
+
+decoration {
+  border: 1px solid @border_strong;
+  border-radius: 12px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+}
+
+decoration:backdrop {
+  border-color: @border_hairline;
+}
+
+headerbar,
+.titlebar {
+  background-image: none;
+  background-color: @surface;
+  color: @text;
+  border: none;
+  border-radius: 12px 12px 0 0;
+  box-shadow: inset 0 -1px @border_hairline;
+  text-shadow: none;
+  -gtk-icon-shadow: none;
+}
+
+headerbar:backdrop,
+.titlebar:backdrop {
+  background-color: @bg_base;
+  color: @text_secondary;
+  box-shadow: inset 0 -1px @border_hairline;
+}
+
+headerbar .title {
+  color: @text;
+  text-shadow: none;
+}
+
+headerbar .subtitle {
+  color: @text_secondary;
+  text-shadow: none;
+}
+
+headerbar:backdrop .title,
+headerbar:backdrop .subtitle {
+  color: @text_secondary;
+}
+
+headerbar button,
+.titlebar button {
+  background-color: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  text-shadow: none;
+  -gtk-icon-shadow: none;
+}
+
+headerbar button:hover,
+.titlebar button:hover {
+  background-color: @hover;
+  border-color: transparent;
+}
+
+headerbar button:active,
+headerbar button:checked,
+.titlebar button:active,
+.titlebar button:checked {
+  background-color: @selected;
+  border-color: transparent;
+}
+
+headerbar button:disabled,
+.titlebar button:disabled {
+  background-color: transparent;
+  color: @muted;
+}
+
+headerbar button.suggested-action,
+.titlebar button.suggested-action {
+  background-color: @accent;
+  color: @on_accent;
+  border-color: @accent;
+}
+
+headerbar button.suggested-action:hover,
+.titlebar button.suggested-action:hover {
+  background-color: @accent_bright;
+  border-color: @accent_bright;
+}
+
+headerbar button.destructive-action,
+.titlebar button.destructive-action {
+  background-color: @danger;
+  color: @text;
+  border-color: @danger;
+}
+
+headerbar button.titlebutton,
+.titlebar button.titlebutton {
+  background-color: transparent;
+  border-color: transparent;
+  border-radius: 6px;
+  box-shadow: none;
+  color: @text;
+  padding: 0;
+}
+
+headerbar button.titlebutton:hover,
+.titlebar button.titlebutton:hover {
+  background-color: @hover;
+}
+
+headerbar button.titlebutton:active,
+.titlebar button.titlebutton:active {
+  background-color: @selected;
+}
+
+headerbar button.titlebutton.close:hover,
+.titlebar button.titlebutton.close:hover {
+  background-color: @danger;
+  color: @text;
+}
+
+/* Menus, popovers, context menus */
+menu,
+.menu,
+.context-menu {
+  background-color: @overlay;
+  color: @text;
+  border: 1px solid @border_strong;
+  border-radius: 12px;
+  padding: 6px;
+}
+
+popover.background {
+  background-color: @overlay;
+  color: @text;
+  border: 1px solid @border_strong;
+  border-radius: 12px;
+  padding: 6px;
+}
+
+menu menuitem,
+popover modelbutton {
+  background-color: transparent;
+  color: @text;
+  border-radius: 6px;
+  padding: 6px 10px;
+  min-height: 20px;
+}
+
+menu menuitem:hover,
+menu menuitem:selected,
+popover modelbutton:hover,
+popover modelbutton:selected {
+  background-color: @selected;
+  color: @text;
+}
+
+menu menuitem:disabled,
+popover modelbutton:disabled {
+  color: @muted;
+}
+
+menu menuitem accelerator {
+  color: @text_secondary;
+}
+
+menu menuitem:hover accelerator {
+  color: @text;
+}
+
+menu menuitem arrow {
+  color: @text_secondary;
+}
+
+menu separator,
+popover separator {
+  background-color: @border_hairline;
+  min-height: 1px;
+  margin: 4px 8px;
+}
+
+/* Selection and list views */
+selection {
+  background-color: @selected;
+  color: @text;
+}
+
+*:selected,
+*:selected:focus,
+treeview.view:selected,
+treeview.view:selected:focus {
+  background-color: @selected;
+  color: @text;
+}
+
+/* Entries */
+entry {
+  background-image: none;
+  background-color: @surface;
+  color: @text;
+  border: 1px solid @border_hairline;
+  border-radius: 6px;
+  box-shadow: none;
+  caret-color: @accent;
+}
+
+entry:focus {
+  border-color: @accent;
+  box-shadow: none;
+}
+
+entry:disabled {
+  background-color: @bg_base;
+  color: @muted;
+  border-color: @border_hairline;
+}
+
+/* Buttons */
+button {
+  background-image: none;
+  background-color: @surface;
+  color: @text;
+  border: 1px solid @border_hairline;
+  border-radius: 6px;
+  box-shadow: none;
+  text-shadow: none;
+  -gtk-icon-shadow: none;
+}
+
+button:hover {
+  background-color: @hover;
+  border-color: @border_strong;
+}
+
+button:active,
+button:checked {
+  background-color: @selected;
+  border-color: @accent;
+}
+
+button:disabled {
+  background-color: @bg_base;
+  color: @muted;
+  border-color: @border_hairline;
+}
+
+button.flat {
+  background-color: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+button.flat:hover {
+  background-color: @hover;
+}
+
+button.flat:active,
+button.flat:checked {
+  background-color: @selected;
+}
+
+button.suggested-action {
+  background-color: @accent;
+  color: @on_accent;
+  border-color: @accent;
+}
+
+button.suggested-action:hover {
+  background-color: @accent_bright;
+  border-color: @accent_bright;
+}
+
+button.destructive-action {
+  background-color: @danger;
+  color: @text;
+  border-color: @danger;
+}
+
+/* Check boxes and radio buttons */
+checkbutton check:checked,
+radiobutton radio:checked {
+  background-color: @accent;
+  border-color: @accent;
+  color: @on_accent;
+}
+
+/* Scrollbars */
+scrollbar {
+  background-color: transparent;
+  border: none;
+}
+
+scrollbar slider {
+  background-color: @border_strong;
+  border: none;
+  border-radius: 6px;
+  min-width: 6px;
+  min-height: 6px;
+}
+
+scrollbar slider:hover {
+  background-color: @accent;
+}
+
+scrollbar slider:active {
+  background-color: @accent_bright;
+}
+
+/* File chooser / tree views */
+treeview.view {
+  background-color: @surface_window;
+  color: @text;
+}
+
+treeview.view header button {
+  background-color: @surface;
+  color: @text_secondary;
+  border: none;
+  border-radius: 0;
+  box-shadow: inset 0 -1px @border_hairline;
+}
+
+treeview.view header button:hover {
+  background-color: @hover;
+  color: @text;
+}
+
+placessidebar {
+  background-color: @surface;
+  color: @text;
+  border-color: @border_hairline;
+}
+
+placessidebar list {
+  background-color: @surface;
+}
+
+placessidebar row:hover {
+  background-color: @hover;
+}
+
+placessidebar row:selected {
+  background-color: @selected;
+  color: @text;
+}
+
+/* Tooltips */
+tooltip,
+tooltip.background {
+  background-color: @overlay;
+  color: @text;
+  border: 1px solid @border_strong;
+  border-radius: 6px;
+  box-shadow: none;
+  text-shadow: none;
+}
+
+tooltip label {
+  color: @text;
+}
+
+/* Dialog action areas */
+dialog .dialog-action-box,
+messagedialog .dialog-action-box,
+dialog .dialog-action-area,
+messagedialog .dialog-action-area {
+  padding: 12px;
+}
