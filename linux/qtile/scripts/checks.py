@@ -12,6 +12,7 @@ xprop, pgrep and standard utilities only.
 import argparse
 import ast
 import datetime
+import hashlib
 import importlib.util
 import json
 import math
@@ -26,6 +27,7 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO = SCRIPT_DIR.parent
+DEPLOYED_CONFIG = Path.home() / ".config/qtile/config.py"
 
 PROCESS_NAMES = ("qtile", "picom", "dunst", "pcmanfm-qt", "xsettingsd")
 WORKSPACE_BASES = tuple(str(i) for i in range(1, 10)) + ("parsec",)
@@ -127,8 +129,15 @@ def config_battery_widget_names(config_path=None):
         return []
     names = []
     for node in tree.body:
-        if isinstance(node, ast.ClassDef) and "battery" in node.name.lower():
-            names.append(node.name.lower())
+        if not isinstance(node, ast.ClassDef) or "battery" not in node.name.lower():
+            continue
+        bases = {
+            base.attr if isinstance(base, ast.Attribute) else getattr(base, "id", "")
+            for base in node.bases
+        }
+        if any(base.endswith("Flyout") for base in bases):
+            continue  # flyout popups are not bar widgets
+        names.append(node.name.lower())
     return sorted(set(names))
 
 
@@ -565,6 +574,18 @@ QUICK_ACTIONS_MARKERS = (
     ("files.sh passthrough", r"files_script|files\.sh"),
     ("is_url() handler", r"is_url\(\)"),
     ("combi empty-query guard", r"ROFI_POWERTOYS_COMBI"),
+    ("shell > mode", r"(?m)^shell_mode\(\)\s*\{"),
+    ("shell confirmation row", r"CONFIRM-SHELL:"),
+    ("value generator", r"(?m)^value_generator\(\)\s*\{"),
+    ("hashlib value generator", r"hashlib"),
+    ("service mode", r"(?m)^service_mode\(\)\s*\{"),
+    ("service confirmation row", r"CONFIRM-SYSTEMCTL:"),
+    ("service unit validation", r"(?m)^is_valid_unit\(\)\s*\{"),
+    ("VS Code workspaces mode", r"(?m)^workspace_mode\(\)\s*\{"),
+    ("VS Code workspaceStorage source", r"workspaceStorage"),
+    ("terminal profiles mode", r"(?m)^terminal_mode\(\)\s*\{"),
+    ("Windows settings shortcuts mode", r"(?m)^settings_mode\(\)\s*\{"),
+    ("ms-settings alias", r"ms-settings:"),
 )
 
 
@@ -656,7 +677,74 @@ def _class_defaults(source, class_name, attr_name="defaults"):
     return {}
 
 
-def config_bar_auto_hide(config_path=None):
+STALE_CONFIG_PREFIX = "stale config snapshot"
+
+
+def config_snapshot(path):
+    """Identity of a config snapshot: path, mtime, sha256 and auto-hide markers."""
+    p = Path(path)
+    info = {
+        "path": str(p),
+        "exists": p.is_file(),
+        "mtime": None,
+        "mtime_epoch": None,
+        "sha256": None,
+        "size": None,
+        "has_auto_hide": False,
+        "has_reveal_unhide": False,
+    }
+    try:
+        stat = p.stat()
+        data = p.read_bytes()
+    except OSError:
+        return info
+    info["mtime_epoch"] = stat.st_mtime
+    info["mtime"] = datetime.datetime.fromtimestamp(
+        stat.st_mtime, datetime.timezone.utc
+    ).isoformat()
+    info["sha256"] = hashlib.sha256(data).hexdigest()
+    info["size"] = len(data)
+    text = data.decode("utf-8", "replace")
+    info["has_auto_hide"] = bool(
+        re.search(r'\(\s*["\']auto_hide["\']\s*,\s*True', text)
+    )
+    info["has_reveal_unhide"] = bool(re.search(r"window\.unhide\s*\(", text))
+    return info
+
+
+def stale_config_problem(checked, deployed):
+    """Classify a checked config snapshot against the deployed one.
+
+    Returns a distinct stale-snapshot problem, or None when the checked config
+    is current. A checked snapshot that is provably newer than the deployed one
+    is never called stale: that keeps genuine auto-hide/reveal bugs strict.
+    """
+    if not deployed or not deployed.get("sha256") or not checked.get("sha256"):
+        return None
+    if checked.get("path") == deployed.get("path"):
+        return None
+    cm, dm = checked.get("mtime_epoch"), deployed.get("mtime_epoch")
+    older = None if cm is None or dm is None else cm < dm
+    reasons = []
+    if checked["sha256"] != deployed["sha256"] and older is True:
+        reasons.append("content differs from deployed")
+    if older is not False:
+        if deployed.get("has_auto_hide") and not checked.get("has_auto_hide"):
+            reasons.append("predates FloatingPillBar auto_hide")
+        if deployed.get("has_reveal_unhide") and not checked.get("has_reveal_unhide"):
+            reasons.append("predates _reveal_bar window.unhide()")
+    if not reasons:
+        return None
+    return (
+        f"{STALE_CONFIG_PREFIX}: checked {checked['path']} "
+        f"(mtime={checked.get('mtime')}, sha256={checked.get('sha256')}) "
+        f"vs deployed {deployed.get('path')} "
+        f"(mtime={deployed.get('mtime')}, sha256={deployed.get('sha256')}): "
+        + "; ".join(reasons)
+    )
+
+
+def config_bar_auto_hide(config_path=None, deployed_path=None):
     """Return (enabled, problems) for T15 FloatingPillBar auto-hide + hover reveal."""
     path = Path(config_path) if config_path else REPO / "config.py"
     source = _read_source(path)
@@ -664,15 +752,17 @@ def config_bar_auto_hide(config_path=None):
         return False, [f"cannot read config.py: {path}"]
     defaults = _class_defaults(source, "FloatingPillBar", attr_name="EXTRA_DEFAULTS")
     enabled = defaults.get("auto_hide") is True
-    problems = []
+    feature_problems = []
     if not defaults:
-        problems.append("FloatingPillBar missing EXTRA_DEFAULTS auto_hide")
+        feature_problems.append("FloatingPillBar missing EXTRA_DEFAULTS auto_hide")
     elif not enabled:
-        problems.append(f"FloatingPillBar auto_hide={defaults.get('auto_hide')!r} != True")
+        feature_problems.append(
+            f"FloatingPillBar auto_hide={defaults.get('auto_hide')!r} != True"
+        )
     cls = _source_class(source, "FloatingPillBar") or ""
     for method in ("_update_auto_hide", "_hide_bar", "_reveal_bar"):
         if not re.search(r"(?m)^\s+def\s+" + method + r"\s*\(", cls):
-            problems.append(f"FloatingPillBar missing {method} hover reveal method")
+            feature_problems.append(f"FloatingPillBar missing {method} hover reveal method")
     for token, label in (
         ("get_mouse_position", "pointer polling"),
         ("self.hot_zone", "bottom hot zone"),
@@ -681,10 +771,17 @@ def config_bar_auto_hide(config_path=None):
         ("self._hide_bar()", "hide call"),
     ):
         if token not in cls:
-            problems.append(f"FloatingPillBar missing {label} ({token})")
+            feature_problems.append(f"FloatingPillBar missing {label} ({token})")
     if not re.search(r"window\.unhide\s*\(", cls):
-        problems.append("FloatingPillBar _reveal_bar does not call window.unhide()")
-    return enabled, problems
+        feature_problems.append("FloatingPillBar _reveal_bar does not call window.unhide()")
+    stale = None
+    if deployed_path and feature_problems:
+        stale = stale_config_problem(
+            config_snapshot(path), config_snapshot(deployed_path)
+        )
+    if stale:
+        return enabled, [stale]
+    return enabled, feature_problems
 
 
 def _bash_array_values(source, name):
@@ -733,6 +830,8 @@ def bar_layout_problems(config_path=None):
         for role in ("lead", "gap1", "gap2", "trail"):
             if f'_pill_role = "{role}"' not in body:
                 problems.append(f"_make_bar missing pill spacer role {role}")
+        wl_match = re.search(r"(?ms)^    widgets\s*=\s*\[(.*?)^    \]", body)
+        widget_list = wl_match.group(1) if wl_match else body
         positions = {}
         for token in (
             "_groupbox()",
@@ -743,8 +842,21 @@ def bar_layout_problems(config_path=None):
             "_battery()",
             "widget.Clock(",
         ):
-            if token in body:
-                positions[token] = body.index(token)
+            if token in widget_list:
+                positions[token] = widget_list.index(token)
+        clock_pos = positions.get("widget.Clock(")
+        if clock_pos is None:
+            clock_assign = re.search(
+                r"(?m)^    ([A-Za-z_]\w*)\s*=\s*widget\.Clock\(",
+                body,
+            )
+            if clock_assign:
+                clock_ref = re.search(
+                    r"(?m)^\s*" + re.escape(clock_assign.group(1)) + r"\s*,",
+                    widget_list,
+                )
+                if clock_ref:
+                    clock_pos = clock_ref.start()
         if (
             "_groupbox()" in positions
             and "TaskList(" in positions
@@ -773,7 +885,9 @@ def bar_layout_problems(config_path=None):
                 problems.append(
                     "right cluster order must be StatusNotifier, network, volume, battery"
                 )
-            if positions["widget.Clock("] < max(positions[token] for token in right_cluster):
+            if clock_pos is None or clock_pos < max(
+                positions[token] for token in right_cluster
+            ):
                 problems.append(
                     "Clock must be last after StatusNotifier/network/volume/battery"
                 )
@@ -802,6 +916,274 @@ def bar_layout_problems(config_path=None):
         for token in ("/sys/class/net", "wireless", "operstate", "offline"):
             if token not in network_cls:
                 problems.append(f"SysNetwork missing {token} detection/fallback")
+    return problems
+
+
+def _numeric_call_value(source, name):
+    match = re.search(
+        r"\b" + re.escape(name) + r"\s*=\s*([0-9]+(?:\.[0-9]+)?)",
+        source or "",
+    )
+    return float(match.group(1)) if match else None
+
+
+def adaptive_poll_problems(config_path=None):
+    """Validate T107 adaptive low-idle bar polling and lower-rate bar widgets."""
+    path = Path(config_path) if config_path else REPO / "config.py"
+    source = _read_source(path)
+    if source is None:
+        return [f"cannot read config.py: {path}"]
+    problems = []
+    defaults = _class_defaults(source, "FloatingPillBar", attr_name="EXTRA_DEFAULTS")
+    poll = defaults.get("poll_interval")
+    idle = defaults.get("idle_poll_interval")
+    approach = defaults.get("approach_zone")
+    hot = defaults.get("hot_zone")
+    if not isinstance(poll, (int, float)) or poll <= 0:
+        problems.append("FloatingPillBar poll_interval must be a positive number")
+    if not isinstance(idle, (int, float)) or idle <= 0:
+        problems.append("FloatingPillBar idle_poll_interval must be a positive number")
+    elif isinstance(poll, (int, float)) and idle <= poll:
+        problems.append(
+            f"FloatingPillBar idle_poll_interval={idle!r} must be slower than poll_interval={poll!r}"
+        )
+    if not isinstance(approach, (int, float)) or approach <= 0:
+        problems.append("FloatingPillBar approach_zone must be a positive number")
+    elif isinstance(hot, (int, float)) and approach < hot:
+        problems.append("FloatingPillBar approach_zone must cover the hot_zone")
+    cls = _source_class(source, "FloatingPillBar") or ""
+    for token, label in (
+        ("_poll_fast", "adaptive fast/slow state"),
+        ("_poll_delay", "adaptive delay helper"),
+        ("self._schedule_poll(self._poll_delay())", "adaptive reschedule hook"),
+        ("in_approach", "approach-zone probe"),
+        ("self._poll_fast = in_approach", "hidden/approach polling state"),
+        ("_refresh_poll_widgets", "reveal widget refresh"),
+        ("widget_base.InLoopPollText", "poll-widget refresh filter"),
+        ("force_update()", "immediate widget refresh"),
+    ):
+        if token not in cls:
+            problems.append(f"FloatingPillBar missing T107 {label} ({token})")
+    poll_tick = _class_method_source(source, "FloatingPillBar", "_poll_tick") or ""
+    if poll_tick.count("_schedule_poll(") != 1:
+        problems.append("FloatingPillBar _poll_tick must schedule exactly one poll")
+    schedule = _class_method_source(source, "FloatingPillBar", "_schedule_poll") or ""
+    if "self._poll_handle.cancel()" not in schedule:
+        problems.append("FloatingPillBar _schedule_poll must cancel the prior handle")
+    reveal = _class_method_source(source, "FloatingPillBar", "_reveal_bar") or ""
+    if "_refresh_poll_widgets()" not in reveal:
+        problems.append("FloatingPillBar _reveal_bar must refresh poll widgets")
+    body = _source_function(source, "_make_bar") or ""
+    clock_start = body.find("widget.Clock(")
+    if clock_start < 0:
+        problems.append("_make_bar missing widget.Clock(")
+    else:
+        clock_snip = body[clock_start:clock_start + 700]
+        clock_interval = _numeric_call_value(clock_snip, "update_interval")
+        if clock_interval != 60:
+            problems.append(
+                f"widget.Clock update_interval={clock_interval!r} != 60 (minute-aligned T107)"
+            )
+        if "%S" in clock_snip.split("update_interval", 1)[0]:
+            problems.append("widget.Clock format must not show seconds with 60s polling")
+    for fn_name, cls_name, minimum in (
+        ("_network", "SysNetwork", 30.0),
+        ("_battery", "SysBattery", 60.0),
+    ):
+        fn = _source_function(source, fn_name) or ""
+        value = _numeric_call_value(fn, "update_interval")
+        if value is None or value < minimum:
+            problems.append(
+                f"{fn_name} update_interval={value!r} < {minimum:g} (T107 lower-rate)"
+            )
+        widget_cls = _source_class(source, cls_name) or ""
+        default_match = re.search(
+            r'setdefault\(\s*"update_interval"\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\)',
+            widget_cls,
+        )
+        default_value = float(default_match.group(1)) if default_match else None
+        if default_value is None or default_value < minimum:
+            problems.append(
+                f"{cls_name} default update_interval={default_value!r} < {minimum:g} (T107 lower-rate)"
+            )
+    return problems
+
+
+def adaptive_poll_budget(config_path=None):
+    """Return old/new idle wakeups per second for two bars plus their poll widgets."""
+    path = Path(config_path) if config_path else REPO / "config.py"
+    source = _read_source(path)
+    if source is None:
+        return {}
+    defaults = _class_defaults(source, "FloatingPillBar", attr_name="EXTRA_DEFAULTS")
+    idle = float(defaults.get("idle_poll_interval", 0.25))
+    body = _source_function(source, "_make_bar") or ""
+    clock_start = body.find("widget.Clock(")
+    clock = _numeric_call_value(body[clock_start:clock_start + 700], "update_interval") if clock_start >= 0 else None
+    net = _numeric_call_value(_source_function(source, "_network") or "", "update_interval")
+    bat = _numeric_call_value(_source_function(source, "_battery") or "", "update_interval")
+    if clock is None or net is None or bat is None:
+        return {}
+    old_per_sec = 2.0 * (1 / 0.08 + 1 / 1.0 + 1 / 10.0 + 1 / 30.0)
+    new_per_sec = 2.0 * (1 / idle + 1 / clock + 1 / net + 1 / bat)
+    return {
+        "old_per_sec": old_per_sec,
+        "new_per_sec": new_per_sec,
+        "reduction_pct": (old_per_sec - new_per_sec) / old_per_sec * 100.0,
+        "two_bar_pointer_idle_hz": 2.0 / idle,
+        "single_bar_pointer_idle_hz": 1.0 / idle,
+        "clock_interval": clock,
+        "network_interval": net,
+        "battery_interval": bat,
+    }
+
+
+def tray_filter_problems(config_path=None):
+    """Static checks for T91 per-SNI hide filter and hidden-icon overflow menu."""
+    problems = []
+    path = Path(config_path) if config_path else REPO / "config.py"
+    source = _read_source(path)
+    if source is None:
+        return [f"cannot read config.py: {path}"]
+    patterns = _literal_assignment(source, "TRAY_HIDE_PATTERNS")
+    if not isinstance(patterns, (tuple, list)) or not patterns:
+        problems.append("config.py missing TRAY_HIDE_PATTERNS hide list")
+    else:
+        lowered = [str(pattern).lower() for pattern in patterns]
+        if not any(p == "mic" or "microphone" in p for p in lowered):
+            problems.append("TRAY_HIDE_PATTERNS does not hide microphone icons")
+    hidden_src = _source_function(source, "_tray_item_hidden")
+    if hidden_src is None:
+        problems.append("config.py missing _tray_item_hidden() filter")
+    else:
+        for token, label in (
+            ("last_icon_name", "SNI icon name"),
+            ("service", "SNI service"),
+            ("path", "SNI path"),
+            ("title", "SNI title"),
+        ):
+            if token not in hidden_src:
+                problems.append(f"_tray_item_hidden missing {label} ({token})")
+    class_src = _source_class(source, "TrayStatusNotifier")
+    if class_src is None:
+        problems.append("config.py missing TrayStatusNotifier SNI tray class")
+    else:
+        for method in (
+            "available_icons",
+            "hidden_icons",
+            "calculate_length",
+            "button_press",
+            "draw",
+            "_overflow_at_pos",
+            "_show_overflow_menu",
+            "_draw_overflow",
+        ):
+            if _class_method_source(source, "TrayStatusNotifier", method) is None:
+                problems.append(f"TrayStatusNotifier missing {method}()")
+        length_src = _class_method_source(
+            source, "TrayStatusNotifier", "calculate_length"
+        ) or ""
+        if "overflow_width" not in length_src or "hidden" not in length_src:
+            problems.append(
+                "TrayStatusNotifier.calculate_length does not reserve overflow width"
+            )
+        draw_src = _class_method_source(source, "TrayStatusNotifier", "draw") or ""
+        if (
+            "_draw_overflow" not in draw_src
+            or "draw_at_default_position" not in draw_src
+        ):
+            problems.append(
+                "TrayStatusNotifier.draw does not draw overflow button and paint"
+            )
+        press_src = _class_method_source(
+            source, "TrayStatusNotifier", "button_press"
+        ) or ""
+        if "_overflow_at_pos" not in press_src or "_show_overflow_menu" not in press_src:
+            problems.append(
+                "TrayStatusNotifier.button_press does not open overflow menu"
+            )
+        menu_src = _class_method_source(
+            source, "TrayStatusNotifier", "_show_overflow_menu"
+        ) or ""
+        for token, label in (
+            ("PopupMenu.generate", "popup menu"),
+            ("PopupMenuItem", "popup item"),
+            ("activate()", "hidden item activation"),
+            ("_task_menu_position", "upward bar-aware positioning"),
+            ("relative_to=1", "relative popup coordinates"),
+        ):
+            if token not in menu_src:
+                problems.append(f"_show_overflow_menu missing {label} ({token})")
+    if not re.search(
+        r"TrayStatusNotifierBase\s*=\s*extra\.StatusNotifier\s+if\s+extra\s+is\s+not\s+None\s+else\s+object",
+        source,
+    ):
+        problems.append("TrayStatusNotifier does not subclass extra.StatusNotifier")
+    notifier_src = _source_function(source, "_status_notifier") or ""
+    if "TrayStatusNotifier(" not in notifier_src:
+        problems.append("_status_notifier does not use filtered TrayStatusNotifier")
+    if "widget.Systray(" not in notifier_src:
+        problems.append("_status_notifier lost core widget.Systray fallback")
+    return problems
+
+
+def tray_filter_behavior_problems(config_path=None):
+    """Offline fake-SNI checks for T91 mic filtering and overflow partitioning."""
+    path = Path(config_path) if config_path else REPO / "config.py"
+    source = _read_source(path)
+    if source is None:
+        return [f"cannot read config.py: {path}"]
+    parts = []
+    for name in ("_tray_item_hidden", "_split_tray_items", "_tray_item_label"):
+        body = _source_function(source, name)
+        if body is None:
+            return [f"config.py missing {name}() tray helper"]
+        parts.append(body)
+    patterns = _literal_assignment(source, "TRAY_HIDE_PATTERNS")
+    if not isinstance(patterns, (tuple, list)):
+        return ["config.py missing TRAY_HIDE_PATTERNS tuple/list"]
+    ns = {"TRAY_HIDE_PATTERNS": tuple(patterns)}
+    try:
+        exec(compile("\n\n".join(parts), "<config.tray_filter>", "exec"), ns)
+    except Exception as exc:
+        return [f"cannot load tray filter helpers: {exc}"]
+
+    class Item:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    mic = Item(
+        last_icon_name="audio-input-microphone",
+        service=":1.42",
+        path="/StatusNotifierItem",
+    )
+    mic_gain = Item(last_icon_name="microphone-sensitivity-high")
+    by_title = Item(title="Microphone")
+    net = Item(last_icon_name="network-wireless-signal-excellent", service=":1.43")
+    battery = Item(
+        last_icon_name="battery-good",
+        service="org.kde.StatusNotifierItem-123-1",
+        path="/StatusNotifierItem",
+    )
+    problems = []
+    try:
+        visible, hidden = ns["_split_tray_items"]([mic, mic_gain, net, by_title, battery])
+        if hidden != [mic, mic_gain, by_title]:
+            problems.append(
+                f"mic/SNI hide filter mismatch: hidden={len(hidden)} expected=3"
+            )
+        if visible != [net, battery]:
+            problems.append(
+                f"mic/SNI hide filter visible mismatch: visible={len(visible)} expected=2"
+            )
+        vis_all, hid_all = ns["_split_tray_items"]([mic, net], patterns=())
+        if hid_all or vis_all != [mic, net]:
+            problems.append("empty hide patterns do not disable tray filtering")
+        for item in (mic, by_title, net):
+            if not ns["_tray_item_label"](item):
+                problems.append("hidden tray item label is empty")
+    except Exception as exc:
+        problems.append(f"tray filter behavior raised: {exc}")
     return problems
 
 
@@ -903,6 +1285,193 @@ def hover_preview_problems(dock_path=None, config_path=None):
         problems.append(f"cannot read config.py: {cpath}")
     elif re.search(r"preview_enabled\s*=\s*False", cfg):
         problems.append("config.py disables dock preview_enabled")
+    return problems
+
+
+def thumbnail_reuse_problems(switcher_path=None, dock_path=None):
+    """T120: memory-only thumbnail cache and synchronous bounded previews."""
+    problems = []
+    sw_path = Path(switcher_path) if switcher_path else REPO / "switcher.py"
+    sw = _read_source(sw_path)
+    if sw is None:
+        problems.append(f"cannot read switcher.py: {sw_path}")
+    else:
+        match = re.search(
+            r"(?m)^_THUMB_CACHE_FRESH_SECONDS\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*$",
+            sw,
+        )
+        if not match:
+            problems.append("switcher.py missing bounded _THUMB_CACHE_FRESH_SECONDS")
+        elif not (0.0 < float(match.group(1)) <= 5.0):
+            problems.append(
+                "switcher.py thumbnail freshness is not bounded: "
+                f"{match.group(1)}s"
+            )
+        if not re.search(r"(?m)^_THUMB_CACHE_MAX_BYTES\s*=\s*[0-9*\s]+$", sw):
+            problems.append("switcher.py missing in-RAM _THUMB_CACHE_MAX_BYTES cap")
+        for token, label in (
+            ("_thumb_cache_dir", "on-disk cache directory"),
+            ("_thumb_cache_commit_tmp", "disk commit helper"),
+            ("shutil.copyfile", "disk cache copies"),
+            ("os.replace", "disk cache renames"),
+        ):
+            if token in sw:
+                problems.append(f"switcher.py still has {label} ({token})")
+        resolve = _source_function(sw, "_resolve_thumbnail") or ""
+        if resolve:
+            for token, label in (
+                (
+                    "_thumb_cache_get(wid, max_age=_THUMB_CACHE_FRESH_SECONDS)",
+                    "fresh cache lookup before capture",
+                ),
+                ("_thumb_cache_materialize(", "synchronous cached image write"),
+                ("deadline=None", "bounded capture deadline"),
+                ("_thumb_cache_put(wid, captured)", "captured bytes cached in RAM"),
+                ("_thumb_cache_get(wid)", "stale cache fallback"),
+            ):
+                if token not in resolve:
+                    problems.append(f"switcher._resolve_thumbnail missing {label}")
+        else:
+            problems.append("switcher.py missing _resolve_thumbnail()")
+        put = _source_function(sw, "_thumb_cache_put") or ""
+        if "_maybe_thumb_cache_prune()" not in put:
+            problems.append("_thumb_cache_put does not throttle cache pruning")
+        if "_thumb_cache_prune()" not in put:
+            problems.append("_thumb_cache_put does not enforce the RAM cap")
+        cleanup = _source_function(sw, "_thumb_cache_cleanup_disk") or ""
+        if not cleanup or "_THUMB_CACHE_NAME" not in cleanup:
+            problems.append("switcher.py missing one-shot legacy cache cleanup")
+    dpath = Path(dock_path) if dock_path else REPO / "dock.py"
+    dock = _read_source(dpath)
+    if dock is None:
+        problems.append(f"cannot read dock.py: {dpath}")
+    else:
+        preview = (
+            _class_method_source(dock, "DockWidget", "_preview_image_path") or ""
+        )
+        if not preview:
+            problems.append("dock.py missing _preview_image_path()")
+        else:
+            if "_thumb_cache_get" not in preview or "get_cached(" not in preview:
+                problems.append("dock preview does not check cached thumbnails")
+            if "_thumb_cache_materialize" not in preview:
+                problems.append("dock preview does not present cached bytes")
+            if "_xopen" not in preview:
+                problems.append("dock preview does not open X for cache misses")
+            elif (
+                "get_cached(" in preview
+                and preview.index("get_cached(") > preview.index("_xopen")
+            ):
+                problems.append("dock preview opens X before checking cache")
+            if "deadline=" not in preview:
+                problems.append("dock preview capture is not bounded")
+        if _class_method_source(dock, "DockWidget", "_prewarm_preview") is None:
+            problems.append("dock.py missing hover-delay prewarm")
+        update = _class_method_source(dock, "DockWidget", "_update_preview") or ""
+        if "_prewarm_preview(" not in update:
+            problems.append("_update_preview does not prewarm during the delay")
+        if _class_method_source(dock, "DockWidget", "_preview_file") is None:
+            problems.append("dock.py missing preview scratch file helper")
+    return problems
+
+
+def thumbnail_reuse_behavior_problems(switcher_path=None, dock_path=None):
+    """T120: run memory-cache, RAM-cap, bounded-capture and dock sync checks."""
+    problems = []
+    sw_path = Path(switcher_path) if switcher_path else REPO / "switcher.py"
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "checks_switcher_thumb_cache", sw_path
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        orig_tmp = mod.TMP_BASE
+        orig_capture = mod._capture_thumbnail
+        orig_cleaned = mod._THUMB_DISK_CLEANED[0]
+        orig_max = mod._THUMB_CACHE_MAX_BYTES
+        with tempfile.TemporaryDirectory() as td:
+            mod.TMP_BASE = td
+            mod._THUMB_DISK_CLEANED[0] = True  # never touch the live cache
+            mod._THUMB_CACHE.clear()
+            calls = []
+
+            class FakeWindow:
+                wid = 5101
+
+            def fake_capture(dpy, win, max_w, max_h, out_path):
+                calls.append(out_path)
+                with open(out_path, "wb") as fh:
+                    fh.write(b"png")
+                return True
+
+            win = FakeWindow()
+            mod._capture_thumbnail = fake_capture
+            try:
+                fresh_out = os.path.join(td, "out.png")
+                first = mod._resolve_thumbnail(object(), win, 220, 132, fresh_out)
+                if first != fresh_out or len(calls) != 1:
+                    problems.append("thumbnail capture did not present synchronously")
+                with open(first, "rb") as fh:
+                    if fh.read() != b"png":
+                        problems.append("synchronous thumbnail file is empty")
+                if mod._thumb_cache_get(5101) != b"png":
+                    problems.append("captured thumbnail was not cached in RAM")
+                second = mod._resolve_thumbnail(object(), win, 220, 132, fresh_out)
+                if second != fresh_out or len(calls) != 1:
+                    problems.append("fresh cached thumbnail did not skip capture")
+                mod._THUMB_CACHE[5101]["stamp"] = (
+                    time.time() - mod._THUMB_CACHE_FRESH_SECONDS - 1
+                )
+                if (
+                    mod._thumb_cache_get(
+                        5101, max_age=mod._THUMB_CACHE_FRESH_SECONDS
+                    )
+                    is not None
+                ):
+                    problems.append("stale cached thumbnail reported fresh")
+                third = mod._resolve_thumbnail(object(), win, 220, 132, fresh_out)
+                if third != fresh_out or len(calls) != 2:
+                    problems.append("stale cached thumbnail was not refreshed")
+                mod._THUMB_CACHE[5101]["stamp"] = (
+                    time.time() - mod._THUMB_CACHE_FRESH_SECONDS - 1
+                )
+                mod._capture_thumbnail = lambda *args, **kwargs: False
+                if (
+                    mod._resolve_thumbnail(object(), win, 220, 132, fresh_out)
+                    != fresh_out
+                ):
+                    problems.append("failed capture did not fall back to stale cache")
+                if os.path.exists(os.path.join(td, mod._THUMB_CACHE_NAME)):
+                    problems.append("thumbnail capture wrote the disk cache")
+                mod._THUMB_CACHE.clear()
+                mod._THUMB_CACHE_MAX_BYTES = 10
+                mod._thumb_cache_put(6001, b"aaaa")
+                mod._thumb_cache_put(6002, b"bbbb")
+                mod._thumb_cache_put(6003, b"cccc")
+                if set(mod._THUMB_CACHE) != {6002, 6003}:
+                    problems.append("in-RAM cap did not evict the LRU entry")
+            finally:
+                mod._capture_thumbnail = orig_capture
+                mod.TMP_BASE = orig_tmp
+                mod._THUMB_DISK_CLEANED[0] = orig_cleaned
+                mod._THUMB_CACHE_MAX_BYTES = orig_max
+                mod._THUMB_CACHE.clear()
+    except Exception as exc:
+        problems.append(f"thumbnail cache behavior check raised: {exc}")
+    dpath = Path(dock_path) if dock_path else REPO / "dock.py"
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "checks_dock_preview_cache", dpath
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fn = getattr(mod, "_preview_cache_self_test", None)
+        if not callable(fn):
+            problems.append("dock.py missing _preview_cache_self_test()")
+        elif fn() is not True:
+            problems.append("_preview_cache_self_test() did not return True")
+    except Exception as exc:
+        problems.append(f"preview cache self-test raised: {exc}")
     return problems
 
 
@@ -1010,9 +1579,9 @@ def unified_launcher_problems(
             if mode not in combi:
                 problems.append(f"rofi combi-modes missing {mode}")
         if not re.search(
-            r"(?m)^\s*combi-hide-mode-prefix\s*:\s*true\s*;", rconf
+            r'(?m)^\s*combi-display-format\s*:\s*"\{text\}"\s*;', rconf
         ):
-            problems.append("rofi combi-hide-mode-prefix not true")
+            problems.append('rofi combi-display-format not "{text}"')
     wrapper_path = sdir / "powertoys-run.sh"
     wrapper = _read_source(wrapper_path)
     if wrapper is None:
@@ -1031,11 +1600,6 @@ def unified_launcher_problems(
         problems.append(f"cannot read config.py: {cpath}")
     else:
         for label, pattern in (
-            (
-                "Alt+Space",
-                r'Key\(\s*\[\s*mod\s*\]\s*,\s*["\']space["\']\s*,\s*'
-                r'lazy\.spawn\(\s*["\']rofi -show combi["\']\s*\)\s*\)',
-            ),
             (
                 "Win+R",
                 r'Key\(\s*\[\s*["\']mod4["\']\s*\]\s*,\s*["\']r["\']\s*,\s*'
@@ -1090,18 +1654,13 @@ PILL_MIN_PADDING = 14
 
 
 def effective_hover_scale(scale, animation_ms=200.0):
+    """Effective dock magnification; the configured value is honored (T153b)."""
     try:
         value = float(scale)
     except (TypeError, ValueError):
         value = 1.45
     if value <= 0.0:
         value = 1.0
-    try:
-        duration = float(animation_ms)
-    except (TypeError, ValueError):
-        duration = 200.0
-    if duration > 0.0 and value < 1.45:
-        value = 1.45
     return value
 
 
@@ -1292,23 +1851,30 @@ def config_hover_scale_problems(config_path=None, dock_path=None):
         for method in ("_normalize_motion_config", "_effective_hover_scale"):
             if _class_method_source(dock_src, "DockWidget", method) is None:
                 problems.append(f"DockWidget missing {method}()")
-        eff = (
-            _class_method_source(dock_src, "DockWidget", "_effective_hover_scale") or ""
-        )
-        if eff and not re.search(
-            r"duration\s*>\s*0(?:\.0)?\s+and\s+scale\s*<\s*1\.45", eff
-        ):
-            problems.append(
-                "DockWidget _effective_hover_scale missing 1.45 clamp for animation_ms > 0"
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "checks_dock_hover_scale", dpath
             )
-        norm = (
-            _class_method_source(dock_src, "DockWidget", "_normalize_motion_config")
-            or ""
-        )
-        if norm and "self.hover_scale = 1.45" not in norm:
-            problems.append(
-                "DockWidget _normalize_motion_config missing 1.45 normalization"
-            )
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            probe = mod.DockWidget.__new__(mod.DockWidget)
+            for scale, animation, expected in (
+                (1.30, 200, 1.30),
+                (1.45, 200, 1.45),
+                (1.0, 0, 1.0),
+                (0, 200, 1.0),
+            ):
+                probe.hover_scale = scale
+                probe.animation_ms = animation
+                got = mod.DockWidget._effective_hover_scale(probe)
+                if abs(float(got) - expected) > 1e-9:
+                    problems.append(
+                        "DockWidget _effective_hover_scale does not honor the "
+                        f"configured scale: {scale!r} -> {got!r} "
+                        f"(expected {expected!r})"
+                    )
+        except Exception as exc:
+            problems.append(f"cannot load dock.py for hover scale probe: {exc}")
     cfg_src = _read_source(cpath)
     if cfg_src is None:
         problems.append(f"cannot read config.py: {cpath}")
@@ -1357,13 +1923,50 @@ def config_hover_scale_problems(config_path=None, dock_path=None):
             animation_ms = defaults.get("animation_ms", 200.0)
         try:
             effective = effective_hover_scale(hover_scale, animation_ms)
-            if abs(float(effective) - 1.45) > 1e-9:
+            if abs(float(effective) - float(hover_scale)) > 1e-9:
                 problems.append(
                     f"config _dock_widget hover_scale={hover_scale!r} "
-                    f"animation_ms={animation_ms!r} effective={effective!r} != 1.45"
+                    f"animation_ms={animation_ms!r} effective={effective!r} "
+                    "does not honor configured scale"
                 )
         except (TypeError, ValueError) as exc:
             problems.append(f"config _dock_widget hover_scale invalid: {exc}")
+    return problems
+
+
+def hover_falloff_problems(dock_path=None):
+    """T132: offline cosine neighbor falloff, spacing and hover bounce case."""
+    problems = []
+    dpath = Path(dock_path) if dock_path else REPO / "dock.py"
+    try:
+        spec = importlib.util.spec_from_file_location("checks_dock_hover_falloff", dpath)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fn = getattr(mod, "_hover_falloff_self_test", None)
+        if not callable(fn):
+            problems.append("dock.py missing _hover_falloff_self_test()")
+        elif fn() is not True:
+            problems.append("_hover_falloff_self_test() did not return True")
+    except Exception as exc:
+        problems.append(f"hover falloff self-test raised: {exc}")
+    return problems
+
+
+def screen_ruler_problems(ruler_path=None):
+    """T131b: offline screen-ruler geometry, damage tracking and paint checks."""
+    problems = []
+    path = Path(ruler_path) if ruler_path else REPO / "screen_ruler.py"
+    try:
+        spec = importlib.util.spec_from_file_location("checks_screen_ruler", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fn = getattr(mod, "_self_test", None)
+        if not callable(fn):
+            problems.append("screen_ruler.py missing _self_test()")
+        elif fn() is not True:
+            problems.append("_self_test() did not return True")
+    except Exception as exc:
+        problems.append(f"screen ruler self-test raised: {exc}")
     return problems
 
 
@@ -1649,7 +2252,7 @@ def workspace_pair_problems(config_path=None, switcher_path=None):
             "_move_window_direction",
         ),
         ("def _alt_tab_next_pair(qtile):", "_alt_tab_next_pair"),
-        ("cursor_warp = False", "cursor_warp = False"),
+        ("cursor_warp = True", "cursor_warp = True"),
         (
             'Key(["mod4", "shift"], "Left", '
             "lazy.function(_move_window_to_other_monitor, -1))",
@@ -1709,10 +2312,10 @@ def workspace_pair_problems(config_path=None, switcher_path=None):
     else:
         if "win.togroup(target_group.name, switch_group=False)" not in move_fn:
             problems.append("move-to-monitor does not move window without switching")
-        if "focus_screen(screen_index, warp=False)" not in move_fn:
-            problems.append("move-to-monitor does not focus neighbor screen with warp=False")
-        if "target_group.focus(win, warp=False)" not in move_fn:
-            problems.append("move-to-monitor does not focus moved window with warp=False")
+        if "focus_screen(screen_index, warp=True)" not in move_fn:
+            problems.append("move-to-monitor does not focus neighbor screen with warp=True")
+        if "target_group.focus(win, warp=True)" not in move_fn:
+            problems.append("move-to-monitor does not focus moved window with warp=True")
         if "_neighbor_screen(qtile, current_screen, direction.lower())" not in move_fn:
             problems.append("move-to-monitor does not use directional neighbor screen")
         if "_pair_group_name(base, _screen_index(qtile, target_screen))" not in move_fn:
@@ -1720,13 +2323,29 @@ def workspace_pair_problems(config_path=None, switcher_path=None):
     dir_fn = _source_function(cfg, "_move_window_direction")
     if dir_fn is None:
         problems.append("config.py missing _move_window_direction()")
-    elif "_move_window_to_other_monitor(qtile, direction)" not in dir_fn:
-        problems.append("directional move does not call move-to-monitor")
+    else:
+        cross = "_move_window_to_other_monitor(qtile, direction)"
+        if "_directional_group_neighbor(group, win, direction)" not in dir_fn:
+            problems.append("directional move does not check the same-group neighbor")
+        elif cross not in dir_fn:
+            problems.append("directional move does not call move-to-monitor")
+        elif dir_fn.index("_directional_group_neighbor") > dir_fn.index(cross):
+            problems.append("directional move crosses monitors before same-group swap")
     sync_fn = _source_function(cfg, "_sync_desktops")
     if sync_fn is None:
         problems.append("config.py missing _sync_desktops()")
-    elif "win.togroup(target_group.name, switch_group=False)" not in sync_fn:
-        problems.append("_sync_desktops still uses default window togroup")
+    else:
+        if "win.togroup(target_group.name, switch_group=False)" not in sync_fn:
+            problems.append("_sync_desktops still uses default window togroup")
+        if "_lower_desktops(qtile)" not in sync_fn:
+            problems.append("_sync_desktops does not lower desktops below other windows")
+    restack_fn = _source_function(cfg, "_restack_taskbars")
+    if restack_fn is None:
+        problems.append("config.py missing _restack_taskbars()")
+    elif "_lower_desktops(qtile" not in restack_fn:
+        problems.append("_restack_taskbars does not lower desktops on restack")
+    if "def _desktop_layer_self_test(" not in cfg:
+        problems.append("config self-test missing desktop-layer coverage")
     if "lxqt-config-monitor" in cfg:
         problems.append("config.py still spawns lxqt-config-monitor")
     if "def select_group(self):" not in cfg:
@@ -1809,13 +2428,32 @@ def show_desktop_problems(config_path=None):
         problems.append("Win+D key binding missing")
     if "def _show_desktop_self_test(" not in source:
         problems.append("config self-test missing show-desktop coverage")
+    skip = _source_function(source, "_skip_show_desktop")
+    if not skip:
+        problems.append("config.py missing _skip_show_desktop()")
+    else:
+        if "_show_desktop_ignored(" not in skip:
+            problems.append("Win+D missing class/title ignore list")
+        if "_show_desktop_popup(" not in skip:
+            problems.append("Win+D missing topmost/no-titlebar popup skip")
+    for constant in (
+        "SHOW_DESKTOP_IGNORE_CLASSES",
+        "SHOW_DESKTOP_IGNORE_TITLES",
+        "SHOW_DESKTOP_POPUP_TYPES",
+    ):
+        if not re.search(rf"(?m)^{constant}\s*=", source):
+            problems.append(f"Win+D missing {constant}")
+    show_desktop_test = _source_function(source, "_show_desktop_self_test") or ""
+    for marker in ("wm_class=", "kept_above=True", "override_redirect=True"):
+        if marker not in show_desktop_test:
+            problems.append(f"Win+D self-test missing {marker} coverage")
     return problems
 
 
 def pointer_warp_problems(
     config_path=None, dock_path=None, switcher_path=None
 ):
-    """T80: in-config focus paths never pass warp=True / teleport the pointer."""
+    """T113: warp on user-visible focus, never on mouse or bookkeeping paths."""
     cfg = _read_source(Path(config_path) if config_path else REPO / "config.py")
     dock = _read_source(Path(dock_path) if dock_path else REPO / "dock.py")
     sw = _read_source(
@@ -1825,23 +2463,27 @@ def pointer_warp_problems(
     if cfg is None:
         problems.append("cannot read config.py")
     else:
-        if "cursor_warp = False" not in cfg:
-            problems.append("config.py cursor_warp is not False")
+        if "cursor_warp = True" not in cfg:
+            problems.append("config.py cursor_warp is not True")
+        if "def _focus_screen_by_obj(qtile, screen, warp=False):" not in cfg:
+            problems.append("config.py focus helper does not default to warp=False")
         move_fn = _source_function(cfg, "_move_window_to_other_monitor")
-        if move_fn is None or "warp=True" in move_fn:
-            problems.append("move-to-monitor still warps")
+        if move_fn is None or move_fn.count("warp=True") < 2:
+            problems.append("move-to-monitor does not warp to the moved window")
+        focus_fn = _source_function(cfg, "_focus_direction")
+        if focus_fn is None or focus_fn.count("warp=True") < 2:
+            problems.append("directional focus does not warp to the focused window")
+        group_fn = _source_function(cfg, "_normalize_workspace_pairs")
+        if group_fn is None or "warp=False" not in group_fn:
+            problems.append("workspace normalization warps the pointer")
+        switch_fn = _source_function(cfg, "_switch_workspace")
+        if switch_fn is None or "warp=False" not in switch_fn:
+            problems.append("workspace switching warps the pointer")
         sync_fn = _source_function(cfg, "_sync_desktops")
         if sync_fn is None or re.search(
             r"win\.togroup\(target_group\.name\)", sync_fn
         ):
             problems.append("_sync_desktops still calls default togroup")
-        if any(
-            "focus_screen(" in line
-            and "warp=True" in line
-            and not line.lstrip().startswith("def ")
-            for line in cfg.splitlines()
-        ):
-            problems.append("config.py focus_screen still uses warp=True")
     if dock is None:
         problems.append("cannot read dock.py")
     else:
@@ -1860,10 +2502,10 @@ def pointer_warp_problems(
         if fn is None:
             problems.append("switcher.py missing focus_window()")
         else:
-            if "group.focus(win, warp=False)" not in fn:
-                problems.append("switcher focus_window does not focus with warp=False")
-            if "group.focus(win, True)" in fn:
-                problems.append("switcher focus_window still warps pointer")
+            if "group.focus(win, warp=True)" not in fn:
+                problems.append("switcher focus_window does not warp to the focused window")
+            if "focus_screen(screens.index(group_screen), warp=False)" not in fn:
+                problems.append("switcher focus_window warps on cross-monitor restore")
     return problems
 
 
@@ -2035,6 +2677,83 @@ def preview_key_order_problems(dock_path=None):
         if "return False" not in show:
             problems.append("_show_preview does not return False on failure")
     return problems
+
+
+def preview_strip_problems(dock_path=None):
+    """T92: grouped hover preview strip, thumbnail click and drag-reorder."""
+    path = Path(dock_path) if dock_path else REPO / "dock.py"
+    source = _read_source(path)
+    if source is None:
+        return [f"cannot read dock.py: {path}"]
+    problems = []
+    for method, label in (
+        ("_ordered_windows", "per-item window ordering"),
+        ("_reorder_group_window", "drag reorder helper"),
+        ("_bind_preview_drag", "preview drag wrappers"),
+        ("_preview_drag_press", "drag press handler"),
+        ("_preview_drag_motion", "drag motion handler"),
+        ("_preview_drag_release", "drag release handler"),
+        ("_pointer_in_preview", "preview hover region"),
+    ):
+        if _class_method_source(source, "DockWidget", method) is None:
+            problems.append(f"DockWidget missing {method}() ({label})")
+    targets = _class_method_source(source, "DockWidget", "_preview_targets")
+    if targets is None or "self._ordered_windows(" not in targets:
+        problems.append("_preview_targets does not order preview windows")
+    show = _class_method_source(source, "DockWidget", "_show_preview")
+    if show is None:
+        problems.append("DockWidget missing _show_preview()")
+    else:
+        for token, label in (
+            ("self._preview_strip", "strip metadata"),
+            ("self._bind_preview_drag(", "multi-window drag binding"),
+            ("cols=count", "grid columns matching window count"),
+            ("self._preview_rect", "preview pointer rectangle"),
+        ):
+            if token not in show:
+                problems.append(f"_show_preview missing {label}")
+    release = _class_method_source(source, "DockWidget", "_preview_drag_release")
+    if release is None:
+        problems.append("DockWidget missing _preview_drag_release()")
+    else:
+        if "self._reorder_group_window(" not in release:
+            problems.append("_preview_drag_release does not reorder groups on drag")
+        if "self._hide_preview()" not in release:
+            problems.append("_preview_drag_release does not hide preview after reorder")
+        if "self._trigger_pulse(" not in release:
+            problems.append("_preview_drag_release does not pulse on thumbnail click")
+    leave = _class_method_source(source, "DockWidget", "mouse_leave")
+    if leave is None or "self._pointer_in_preview()" not in leave:
+        problems.append("mouse_leave hides preview while pointer is over strip")
+    update = _class_method_source(source, "DockWidget", "_update_pointer")
+    if update is None or "_pointer_in_preview(pointer_root)" not in update:
+        problems.append("_update_pointer does not retain hover over strip")
+    ensure = _class_method_source(source, "DockWidget", "_ensure_items")
+    if ensure is None or "self._ordered_windows(" not in ensure:
+        problems.append("_ensure_items does not reapply persisted window order")
+    target = _class_method_source(source, "DockWidget", "_target_window")
+    if target is None or "self._ordered_windows(" not in target:
+        problems.append("_target_window ignores persisted window order")
+    return problems
+
+
+def preview_strip_behavior_problems(dock_path=None):
+    """T92: run dock.py's offline grouped-preview assertions."""
+    path = Path(dock_path) if dock_path else REPO / "dock.py"
+    if not path.is_file():
+        return [f"cannot read dock.py: {path}"]
+    try:
+        spec = importlib.util.spec_from_file_location("checks_dock_preview", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fn = getattr(mod, "_preview_strip_self_test", None)
+        if not callable(fn):
+            return ["dock.py missing _preview_strip_self_test()"]
+        if fn() is not True:
+            return ["_preview_strip_self_test() did not return True"]
+    except Exception as exc:
+        return [f"preview strip self-test raised: {exc}"]
+    return []
 
 
 def tasklist_fallback_problems(config_path=None):
@@ -2532,13 +3251,23 @@ def check_processes(report):
         report.add("processes", "PASS", f"exactly one each: {detail}", evidence, {"pids": counts})
 
 
-def check_screens(report, probe, probe_ev, config_path=None):
+def check_screens(
+    report, probe, probe_ev, config_path=None, deployed_config_path=None
+):
     qt = probe["qtile"]
     screens = qt.get("screens") or []
     randr = probe.get("randr") or {}
     monitors = randr.get("monitors") or []
     bars = qt.get("bars") or []
-    auto_hide_enabled, auto_hide_problems = config_bar_auto_hide(config_path)
+    auto_hide_enabled, auto_hide_problems = config_bar_auto_hide(
+        config_path, deployed_config_path
+    )
+    config_snapshots = {
+        "checked": config_snapshot(config_path or REPO / "config.py"),
+        "deployed": (
+            config_snapshot(deployed_config_path) if deployed_config_path else None
+        ),
+    }
     auto_hidden = []
     ev = report.write_evidence(
         "screens.json",
@@ -2552,6 +3281,7 @@ def check_screens(report, probe, probe_ev, config_path=None):
                 "enabled": auto_hide_enabled,
                 "hover_reveal_problems": auto_hide_problems,
                 "unmapped_accepted_screens": auto_hidden,
+                "config_snapshot": config_snapshots,
             },
         },
     )
@@ -2594,6 +3324,13 @@ def check_screens(report, probe, probe_ev, config_path=None):
                             "; T15 auto-hide hover reveal verification failed: "
                             + "; ".join(auto_hide_problems)
                         )
+                    elif any(
+                        p.startswith(STALE_CONFIG_PREFIX) for p in auto_hide_problems
+                    ):
+                        mapped_detail += (
+                            "; T15 auto-hide assertions skipped for a stale config "
+                            "snapshot: " + "; ".join(auto_hide_problems)
+                        )
                     elif auto_hide_problems:
                         mapped_detail += (
                             "; T15 auto-hide disabled/failed: "
@@ -2614,6 +3351,7 @@ def check_screens(report, probe, probe_ev, config_path=None):
                 "enabled": auto_hide_enabled,
                 "hover_reveal_problems": auto_hide_problems,
                 "unmapped_accepted_screens": auto_hidden,
+                "config_snapshot": config_snapshots,
             },
         )
     if problems:
@@ -4419,6 +5157,321 @@ def write_markdown(path, report_doc):
 
 
 
+FLYOUT_SPECS = (
+    # class, KIND, row height constant, poll interval, overridden hooks
+    (
+        "VolumeFlyout",
+        "volume",
+        "VOLUME_ROW_HEIGHT",
+        "VOLUME_POLL_INTERVAL",
+        (
+            "query_state",
+            "signature",
+            "lines",
+            "build",
+            "dragging",
+            "apply_update",
+            "on_action",
+        ),
+    ),
+    (
+        "BatteryFlyout",
+        "battery",
+        "BATTERY_ROW_HEIGHT",
+        "None",
+        ("query_state", "lines", "build"),
+    ),
+    (
+        "NetworkFlyout",
+        "network",
+        "NETWORK_ROW_HEIGHT",
+        "NETWORK_POLL_INTERVAL",
+        ("query_state", "signature", "lines", "build", "apply_update", "on_action"),
+    ),
+)
+
+FLYOUT_WRAPPERS = {
+    "_show_volume_popup": "VolumeFlyout",
+    "_show_battery_popup": "BatteryFlyout",
+    "_show_network_popup": "NetworkFlyout",
+}
+
+
+def flyout_framework_problems(source):
+    """T159: shared Flyout invariants (one registry, poll only while open, named rows)."""
+    problems = []
+    if _source_class(source, "Flyout") is None:
+        return ["config.py missing the Flyout base"]
+    for token in ("BAR_BG", "FG", "HAIR", "ACCENT", "SEL"):
+        if not re.search(rf"^{token}\s*=", source, re.M):
+            problems.append(f"config.py palette is missing {token}")
+    for wrapper in FLYOUT_WRAPPERS:
+        legacy = wrapper.replace("_show_", "_", 1)
+        if re.search(rf"^{re.escape(legacy)}\s*=", source, re.M):
+            problems.append(f"config.py still defines the legacy {legacy} holder")
+    for class_name, kind, row_height, poll_interval, hooks in FLYOUT_SPECS:
+        class_body = _source_class(source, class_name)
+        if class_body is None:
+            problems.append(f"config.py missing {class_name}()")
+            continue
+        if class_body.splitlines()[0].strip() != f"class {class_name}(Flyout):":
+            problems.append(f"{class_name} does not subclass Flyout")
+        if f'KIND = "{kind}"' not in class_body:
+            problems.append(f"{class_name} does not declare KIND = {kind!r}")
+        if f"ROW_HEIGHT = {row_height}" not in class_body:
+            problems.append(f"{class_name} does not use {row_height}")
+        if f"POLL_INTERVAL = {poll_interval}" not in class_body:
+            problems.append(f"{class_name} does not set POLL_INTERVAL = {poll_interval}")
+        for hook in hooks:
+            if _class_method_source(source, class_name, hook) is None:
+                problems.append(f"{class_name} does not override {hook}()")
+    open_body = _class_method_source(source, "Flyout", "open") or ""
+    close_body = _class_method_source(source, "Flyout", "close") or ""
+    tick_body = _class_method_source(source, "Flyout", "poll_tick") or ""
+    schedule_body = _class_method_source(source, "Flyout", "schedule_poll") or ""
+    fired_body = _class_method_source(source, "Flyout", "_poll_fired") or ""
+    close_active_body = _source_function(source, "_close_active_flyout") or ""
+    if "_close_active_flyout()" not in open_body:
+        problems.append("Flyout.open does not cross-close through _close_active_flyout")
+    if "_active_flyout = self" not in open_body:
+        problems.append("Flyout.open does not register in _active_flyout")
+    if (
+        "_active_flyout is self" not in close_body
+        or "_active_flyout = None" not in close_body
+    ):
+        problems.append("Flyout.close does not clear its own registry entry")
+    if "_active_flyout = None" not in close_active_body:
+        problems.append("_close_active_flyout does not clear the registry")
+    if "if not self.is_open()" not in tick_body:
+        problems.append("Flyout.poll_tick does not stop when the flyout is closed")
+    if "not self.dragging()" not in tick_body:
+        problems.append("Flyout.poll_tick does not guard a dragged control")
+    if "_poll_pending" not in schedule_body:
+        problems.append("Flyout.schedule_poll does not prevent a doubled poll timer")
+    if "if not self.is_open()" not in fired_body:
+        problems.append("Flyout._poll_fired keeps polling after the flyout closed")
+    rebuild_body = _class_method_source(source, "Flyout", "rebuild") or ""
+    for token in ("expanded", "mute_memory"):
+        if token not in rebuild_body:
+            problems.append(f"Flyout.rebuild drops {token} state")
+    for wrapper, own_class in FLYOUT_WRAPPERS.items():
+        body = _source_function(source, wrapper) or ""
+        if not body:
+            problems.append(f"config.py missing {wrapper}()")
+            continue
+        if "_close_active_flyout()" not in body:
+            problems.append(f"{wrapper} does not cross-close through _close_active_flyout")
+        if "_active_flyout =" in body:
+            problems.append(f"{wrapper} assigns the _active_flyout registry")
+        for other in FLYOUT_WRAPPERS.values():
+            if other != own_class and other in body:
+                problems.append(f"{wrapper} closes {other} by hand")
+    for tick, scheduler, flyout_class in (
+        ("_volume_poll_tick", "_schedule_volume_poll", "VolumeFlyout"),
+        ("_network_poll_tick", "_schedule_network_poll", "NetworkFlyout"),
+    ):
+        tick_body = _source_function(source, tick) or ""
+        if "is_open()" not in tick_body:
+            problems.append(f"{tick} polls a closed flyout")
+        if f"isinstance(flyout, {flyout_class})" not in tick_body:
+            problems.append(f"{tick} does not check the active {flyout_class}")
+        sched_body = _source_function(source, scheduler) or ""
+        if "is_open()" not in sched_body:
+            problems.append(f"{scheduler} schedules while the flyout is closed")
+    if "schedule_poll" in (_source_function(source, "_show_battery_popup") or ""):
+        problems.append("_show_battery_popup schedules a poll but battery is event-driven")
+    for builder in ("_build_battery_popup", "_build_network_popup"):
+        body = _source_function(source, builder) or ""
+        for token in ('row["name"]', 'row["row"]', 'row["col"]', 'row["span"]'):
+            if token not in body:
+                problems.append(f"{builder} does not lay rows out by {token}")
+    lines_body = _class_method_source(source, "VolumeFlyout", "lines") or ""
+    if '"name": getattr(control, "name", None)' not in lines_body:
+        problems.append("VolumeFlyout.lines does not expose control names")
+    for lines_fn in ("_battery_popup_lines", "_network_popup_lines"):
+        body = _source_function(source, lines_fn) or ""
+        for token in ('"name"', '"row"', '"col"', '"span"'):
+            if token not in body:
+                problems.append(f"{lines_fn} rows are missing {token}")
+    for builder, row_height in (
+        ("_build_volume_popup", "VOLUME_ROW_HEIGHT"),
+        ("_build_battery_popup", "BATTERY_ROW_HEIGHT"),
+        ("_build_network_popup", "NETWORK_ROW_HEIGHT"),
+    ):
+        body = _source_function(source, builder) or ""
+        for token in ("BAR_BG", "HAIR"):
+            if token not in body:
+                problems.append(f"{builder} does not use rice palette {token}")
+        if f"* {row_height}" not in body:
+            problems.append(f"{builder} does not size rows with {row_height}")
+    return problems
+
+
+def volume_flyout_problems(config_path=None):
+    """T143/T159: volume flyout checks (framework invariants, devices, mute, mixer)."""
+    problems = []
+    path = Path(config_path) if config_path else REPO / "config.py"
+    source = _read_source(path)
+    if source is None:
+        return [f"cannot read config.py: {path}"]
+    problems += flyout_framework_problems(source)
+    for name in (
+        "_parse_short_devices",
+        "_parse_sink_inputs",
+        "_query_volume_flyout_state",
+        "_build_volume_popup",
+        "_volume_poll_tick",
+        "_toggle_volume_icon",
+    ):
+        if _source_function(source, name) is None:
+            problems.append(f"config.py missing {name}()")
+    for token in (
+        "set-default-sink",
+        "set-default-source",
+        "set-sink-input-volume",
+        "set-source-volume",
+        "set-sink-mute",
+    ):
+        if token not in source:
+            problems.append(f"config.py never calls pactl {token}")
+    popup_body = _source_function(source, "_build_volume_popup") or ""
+    for token in ("Applications", "apps_toggle", "_mark_", "source_slider"):
+        if token not in popup_body:
+            problems.append(f"_build_volume_popup missing {token}")
+    poll_body = _source_function(source, "_volume_poll_tick") or ""
+    if "_schedule_volume_poll" not in poll_body:
+        problems.append("_volume_poll_tick does not reschedule the 1 s poll")
+    mute_body = _source_function(source, "_toggle_volume_icon") or ""
+    if "mute_memory" not in mute_body:
+        problems.append("_toggle_volume_icon does not remember the muted level")
+    drag_body = _class_method_source(source, "VolumeFlyout", "dragging") or ""
+    if "_any_volume_slider_dragging" not in drag_body:
+        problems.append("VolumeFlyout.dragging does not protect dragged sliders")
+    return problems
+
+
+def battery_flyout_problems(config_path=None):
+    """T144/T159: battery flyout checks (framework invariants, progression, sum, hide)."""
+    problems = []
+    path = Path(config_path) if config_path else REPO / "config.py"
+    source = _read_source(path)
+    if source is None:
+        return [f"cannot read config.py: {path}"]
+    problems += flyout_framework_problems(source)
+    for name in (
+        "_battery_device_names",
+        "_battery_present",
+        "_battery_device_state",
+        "_battery_summary",
+        "_battery_progress_bar",
+        "_battery_popup_lines",
+        "_power_mode_state",
+        "_set_power_mode",
+        "_build_battery_popup",
+    ):
+        if _source_function(source, name) is None:
+            problems.append(f"config.py missing {name}()")
+    length_body = _class_method_source(source, "SysBattery", "calculate_length") or ""
+    if "_present" not in length_body or "return 0" not in length_body:
+        problems.append(
+            "SysBattery.calculate_length does not hide (return 0) when no battery"
+        )
+    draw_body = _class_method_source(source, "SysBattery", "draw") or ""
+    if "_present" not in draw_body:
+        problems.append("SysBattery.draw does not skip drawing when no battery")
+    poll_body = _class_method_source(source, "SysBattery", "poll") or ""
+    if "_present" not in poll_body:
+        problems.append("SysBattery.poll does not check battery presence")
+    for token in ("energy_now", "energy_full", "charge_now", "charge_full"):
+        if token not in source:
+            problems.append(f"config.py never aggregates multi-battery {token}")
+    popup_body = _source_function(source, "_build_battery_popup") or ""
+    lines_body = _source_function(source, "_battery_popup_lines") or ""
+    for token in ("battery_big_icon", "battery_progress"):
+        if token not in lines_body:
+            problems.append(f"_battery_popup_lines missing {token}")
+    if "power_mode" not in popup_body:
+        problems.append("_build_battery_popup missing power_mode")
+    if "ACCENT" not in lines_body:
+        problems.append("_battery_popup_lines does not use rice palette ACCENT")
+    mode_body = _source_function(source, "_power_mode_state") or ""
+    for token in ("powerprofilesctl", "platform_profile"):
+        if token not in mode_body:
+            problems.append(f"_power_mode_state does not detect {token}")
+    if "platform_profile_choices" not in mode_body:
+        problems.append("_power_mode_state does not read platform_profile_choices")
+    set_body = _source_function(source, "_set_power_mode") or ""
+    if "modes" not in set_body:
+        problems.append("_set_power_mode does not restrict to detected modes")
+    return problems
+
+
+def network_flyout_problems(config_path=None):
+    """T145b/T159: network flyout checks (framework invariants, nmcli, actions, no sudo)."""
+    problems = []
+    path = Path(config_path) if config_path else REPO / "config.py"
+    source = _read_source(path)
+    if source is None:
+        return [f"cannot read config.py: {path}"]
+    problems += flyout_framework_problems(source)
+    for name in (
+        "_parse_nmcli_device_status",
+        "_parse_nmcli_addresses",
+        "_parse_nmcli_wifi_list",
+        "_query_network_flyout_state",
+        "_network_popup_lines",
+        "_build_network_popup",
+        "_network_poll_tick",
+        "_apply_network_action",
+        "_show_network_popup",
+    ):
+        if _source_function(source, name) is None:
+            problems.append(f"config.py missing {name}()")
+    button_body = _class_method_source(source, "SysNetwork", "button_press") or ""
+    if "_show_network_popup" not in button_body:
+        problems.append("SysNetwork.button_press does not open the network flyout")
+    query_body = _source_function(source, "_query_network_flyout_state") or ""
+    for token in ("device", "status", "radio", "wifi", "list", "--rescan"):
+        if token not in query_body:
+            problems.append(f"_query_network_flyout_state missing nmcli {token}")
+    if "fe80" not in query_body:
+        problems.append("_query_network_flyout_state does not filter link-local IPv6")
+    action_body = _source_function(source, "_apply_network_action") or ""
+    for token in ("wifi", "wired", "editor"):
+        if token not in action_body:
+            problems.append(f"_apply_network_action missing {token} action")
+    connect_body = _source_function(source, "_set_device_connected") or ""
+    for token in ('"device"', '"connect"', '"disconnect"'):
+        if token not in connect_body:
+            problems.append(f"_set_device_connected does not call nmcli device {token}")
+    lines_body = _source_function(source, "_network_popup_lines") or ""
+    for token in ("nm-connection-editor", "NETWORK_EDITOR_PACKAGE", "ACCENT"):
+        if token not in lines_body:
+            problems.append(f"_network_popup_lines missing {token}")
+    poll_body = _source_function(source, "_network_poll_tick") or ""
+    if "_schedule_network_poll" not in poll_body:
+        problems.append("_network_poll_tick does not reschedule the 2 s poll")
+    network_bodies = "\n".join(
+        _source_function(source, name) or ""
+        for name in (
+            "_run_nmcli",
+            "_set_wifi_radio",
+            "_set_device_connected",
+            "_open_connection_editor",
+            "_apply_network_action",
+            "_show_network_popup",
+        )
+    )
+    for token in ("sudo", "pkexec"):
+        if token in network_bodies:
+            problems.append(f"network flyout runs {token}")
+    if "networking" in network_bodies:
+        problems.append(
+            "network flyout uses nmcli networking instead of device connect/disconnect"
+        )
+    return problems
+
+
 def run_self_test():
     results = []
 
@@ -4535,6 +5588,46 @@ def run_self_test():
             "auto-hide without reveal mechanism fails screens check",
             r3.checks[-1]["status"] == "FAIL"
             and "hover reveal verification failed" in r3.checks[-1]["detail"],
+        )
+        # T127b: a stale config snapshot is a distinct problem, while a fresh
+        # config keeps the strict auto_hide/reveal assertions.
+        r4 = Report(Path(td) / "ev-fresh-strict")
+        check_screens(
+            r4, make_probe(mapped=(True, False)), None, disabled_cfg, disabled_cfg
+        )
+        expect(
+            "fresh config keeps strict auto_hide assertion",
+            r4.checks[-1]["status"] == "FAIL"
+            and "auto_hide=False != True" in r4.checks[-1]["detail"]
+            and "stale config snapshot" not in r4.checks[-1]["detail"],
+        )
+        stale_cfg = Path(td) / "config-stale.py"
+        stale_cfg.write_text(
+            cfg_src.replace('("auto_hide", True,', '("auto_hide", False,').replace(
+                "window.unhide()", "window.hide()"
+            ),
+            encoding="utf-8",
+        )
+        old = (REPO / "config.py").stat().st_mtime - 3600
+        os.utime(stale_cfg, (old, old))
+        r5 = Report(Path(td) / "ev-stale")
+        check_screens(
+            r5, make_probe(mapped=(True, False)), None, stale_cfg, REPO / "config.py"
+        )
+        stale_detail = r5.checks[-1]["detail"]
+        expect(
+            "stale config snapshot is a distinct problem",
+            r5.checks[-1]["status"] == "FAIL"
+            and "stale config snapshot" in stale_detail
+            and "auto_hide=False != True" not in stale_detail,
+        )
+        stale_evidence = json.loads(Path(r5.checks[-1]["evidence"][0]).read_text())
+        recorded = stale_evidence["bar_auto_hide"]["config_snapshot"]["checked"]
+        expect(
+            "screens evidence records config path and mtime/hash",
+            recorded["path"] == str(stale_cfg)
+            and bool(recorded["mtime"])
+            and recorded["sha256"] == hashlib.sha256(stale_cfg.read_bytes()).hexdigest(),
         )
 
     # battery checks (offline)
@@ -4725,6 +5818,167 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
 
     # Parity feature static coverage (T15/T23/T25/T30/T31/T21)
     expect("current floating pill bar layout passes", bar_layout_problems() == [])
+    expect("current volume flyout v2 source passes", volume_flyout_problems() == [])
+    expect("current battery flyout v2 source passes", battery_flyout_problems() == [])
+    expect("current network flyout source passes", network_flyout_problems() == [])
+    with tempfile.TemporaryDirectory() as td:
+        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        bad_cfg = Path(td) / "config.py"
+        bad_cfg.write_text(
+            cfg_src.replace("set-sink-input-volume", "set-sink-volume"),
+            encoding="utf-8",
+        )
+        prob = volume_flyout_problems(bad_cfg)
+        expect(
+            "volume flyout without per-app mixer fails",
+            any("set-sink-input-volume" in p for p in prob),
+        )
+        bad_cfg.write_text(
+            cfg_src.replace(
+                "    def calculate_length(self):\n"
+                "        if not self._present():\n"
+                "            return 0\n",
+                "    def calculate_length(self):\n",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        prob = battery_flyout_problems(bad_cfg)
+        expect(
+            "battery flyout without no-battery hide fails",
+            any("calculate_length" in p for p in prob),
+        )
+        bad_cfg.write_text(
+            cfg_src.replace("energy_now", "energy_gone"),
+            encoding="utf-8",
+        )
+        prob = battery_flyout_problems(bad_cfg)
+        expect(
+            "battery flyout without multi-battery energy sum fails",
+            any("energy_now" in p for p in prob),
+        )
+        bad_cfg.write_text(
+            cfg_src.replace("if _show_network_popup(self):", "if False:", 1),
+            encoding="utf-8",
+        )
+        prob = network_flyout_problems(bad_cfg)
+        expect(
+            "network flyout not opened from the bar button fails",
+            any("button_press" in p for p in prob),
+        )
+        bad_cfg.write_text(
+            cfg_src.replace("fe80", "fe00"),
+            encoding="utf-8",
+        )
+        prob = network_flyout_problems(bad_cfg)
+        expect(
+            "network flyout without link-local IPv6 filter fails",
+            any("link-local" in p for p in prob),
+        )
+        bad_cfg.write_text(
+            cfg_src.replace("_active_flyout = self", "pass", 1),
+            encoding="utf-8",
+        )
+        prob = volume_flyout_problems(bad_cfg)
+        expect(
+            "flyout not registered in _active_flyout fails",
+            any("register" in p for p in prob),
+        )
+        bad_cfg.write_text(
+            cfg_src.replace(
+                "    def poll_tick(self):\n"
+                "        if not self.is_open():\n"
+                "            return False\n",
+                "    def poll_tick(self):\n",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        prob = battery_flyout_problems(bad_cfg)
+        expect(
+            "flyout still polling after close fails",
+            any("closed" in p for p in prob),
+        )
+        bad_cfg.write_text(
+            cfg_src.replace(
+                "    if _active_flyout is not None:\n"
+                "        _close_active_flyout()\n",
+                "",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        prob = volume_flyout_problems(bad_cfg)
+        expect(
+            "flyout bypassing the shared cross-close fails",
+            any("cross-close" in p for p in prob),
+        )
+    expect(
+        "battery bar widget heuristic ignores flyout classes",
+        config_battery_widget_names() == ["sysbattery"],
+    )
+    expect("current adaptive low-idle poll config passes", adaptive_poll_problems() == [])
+    budget = adaptive_poll_budget()
+    expect(
+        "adaptive idle poll budget reduced below 30%",
+        bool(budget) and budget["reduction_pct"] >= 70.0,
+        (
+            f"old={budget.get('old_per_sec', 0):.4f}/s "
+            f"new={budget.get('new_per_sec', 0):.4f}/s "
+            f"reduction={budget.get('reduction_pct', 0):.2f}%"
+        ),
+    )
+    with tempfile.TemporaryDirectory() as td:
+        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        bad_idle = Path(td) / "config-fast-idle.py"
+        bad_idle.write_text(
+            cfg_src.replace(
+                '("idle_poll_interval", 0.25,',
+                '("idle_poll_interval", 0.02,',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        expect(
+            "idle interval not slower than active fails",
+            any(
+                "idle_poll_interval" in p
+                for p in adaptive_poll_problems(bad_idle)
+            ),
+        )
+        bad_clock = Path(td) / "config-clock-fast.py"
+        bad_clock.write_text(
+            cfg_src.replace(
+                "        padding=6,\n        update_interval=60,\n        mouse_callbacks=",
+                "        padding=6,\n        update_interval=1,\n        mouse_callbacks=",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        expect(
+            "1s clock polling fails T107 check",
+            any(
+                "Clock update_interval" in p
+                for p in adaptive_poll_problems(bad_clock)
+            ),
+        )
+        bad_ticks = Path(td) / "config-double-poll.py"
+        bad_ticks.write_text(
+            cfg_src.replace(
+                "        self._schedule_poll(self._poll_delay())\n",
+                "        self._schedule_poll(self._poll_delay())\n"
+                "        self._schedule_poll(self._poll_delay())\n",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        expect(
+            "duplicate poll scheduling fails T107 check",
+            any(
+                "exactly one poll" in p
+                for p in adaptive_poll_problems(bad_ticks)
+            ),
+        )
     with tempfile.TemporaryDirectory() as td:
         cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
         mutated = cfg_src.replace(
@@ -4746,20 +6000,9 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
     with tempfile.TemporaryDirectory() as td:
         cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
         mutated = cfg_src.replace(
-            "        _status_notifier(),\n        _network(),\n        _volume_widget(),\n        _battery(),\n        widget.Clock(",
-            "        widget.Clock(\n"
-            "            format=\"%I:%M %p\\n%m/%d/%Y\",\n"
-            "            font=FONT,\n"
-            "            fontsize=9,\n"
-            "            background=TRANSPARENT,\n"
-            "            foreground=FG,\n"
-            "            padding=6,\n"
-            "            update_interval=1,\n"
-            "        ),\n"
-            "        _status_notifier(),\n"
-            "        _network(),\n"
-            "        _volume_widget(),\n"
-            "        _battery(),",
+            "        _status_notifier(),\n        _network(),\n        _volume_widget(),\n        _battery(),\n        clock,\n",
+            "        clock,\n        _status_notifier(),\n        _network(),\n        _volume_widget(),\n        _battery(),\n",
+            1,
         )
         assert mutated != cfg_src, "network/clock mutation did not apply"
         bad_cfg = Path(td) / "config.py"
@@ -4783,6 +6026,78 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             "missing network widget fails",
             any("_network()" in p for p in prob)
             and any("SysNetwork" in p for p in prob),
+        )
+
+    expect(
+        "current tray mic filter and overflow checks pass",
+        tray_filter_problems() == [],
+    )
+    expect(
+        "current tray filter behavior passes",
+        tray_filter_behavior_problems() == [],
+    )
+    with tempfile.TemporaryDirectory() as td:
+        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        mutated = cfg_src.replace(
+            'TRAY_HIDE_PATTERNS = ("mic", "microphone", "audio-input", "audioinput")',
+            "TRAY_HIDE_PATTERNS = ()",
+            1,
+        )
+        assert mutated != cfg_src, "tray hide pattern mutation did not apply"
+        bad_cfg = Path(td) / "config-no-tray-filter.py"
+        bad_cfg.write_text(mutated, encoding="utf-8")
+        prob = tray_filter_problems(bad_cfg)
+        expect(
+            "empty tray hide patterns fail",
+            any("TRAY_HIDE_PATTERNS" in p for p in prob),
+        )
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        mutated = cfg_src.replace(
+            "return TrayStatusNotifier(",
+            "return extra.StatusNotifier(",
+            1,
+        )
+        assert mutated != cfg_src, "tray notifier mutation did not apply"
+        bad_cfg = Path(td) / "config-unfiltered-tray.py"
+        bad_cfg.write_text(mutated, encoding="utf-8")
+        prob = tray_filter_problems(bad_cfg)
+        expect(
+            "unfiltered tray statusnotifier wiring fails",
+            any("TrayStatusNotifier" in p for p in prob),
+        )
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        mutated = cfg_src.replace(
+            'TRAY_HIDE_PATTERNS = ("mic", "microphone", "audio-input", "audioinput")',
+            'TRAY_HIDE_PATTERNS = ("no-such-tray-icon",)',
+            1,
+        )
+        assert mutated != cfg_src, "tray behavior pattern mutation did not apply"
+        bad_cfg = Path(td) / "config-wrong-tray-pattern.py"
+        bad_cfg.write_text(mutated, encoding="utf-8")
+        prob = tray_filter_behavior_problems(bad_cfg)
+        expect(
+            "mic tray behavior without mic pattern fails",
+            any("hide filter" in p for p in prob),
+        )
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        mutated = cfg_src.replace(
+            "        if hidden:\n            length += self.overflow_width",
+            "        if hidden:\n            pass",
+            1,
+        )
+        assert mutated != cfg_src, "tray overflow width mutation did not apply"
+        bad_cfg = Path(td) / "config-no-tray-overflow.py"
+        bad_cfg.write_text(mutated, encoding="utf-8")
+        prob = tray_filter_problems(bad_cfg)
+        expect(
+            "missing tray overflow button width fails",
+            any("overflow width" in p for p in prob),
         )
 
     expect(
@@ -4883,14 +6198,14 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         )
 
     expect(
-        "current config effective hover_scale=1.45 passes",
+        "current config hover_scale honored passes",
         config_hover_scale_problems() == [],
     )
     expect(
-        "effective hover scale clamp fixture",
-        abs(effective_hover_scale(1.30, 200.0) - 1.45) < 1e-9
-        and abs(effective_hover_scale(1.0, 0.0) - 1.0) < 1e-9
-        and abs(effective_hover_scale(1.30, 0.0) - 1.30) < 1e-9,
+        "effective hover scale honors configured value",
+        abs(effective_hover_scale(1.30, 200.0) - 1.30) < 1e-9
+        and abs(effective_hover_scale(1.45, 200.0) - 1.45) < 1e-9
+        and abs(effective_hover_scale(1.0, 0.0) - 1.0) < 1e-9,
     )
     with tempfile.TemporaryDirectory() as td:
         cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
@@ -4898,29 +6213,54 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         bad_hover_cfg.write_text(
             cfg_src.replace(
                 "            hover_scale=1.30,\n",
-                "            hover_scale=1.0,\n            animation_ms=0,\n",
+                "            hover_scale=0.0,\n",
                 1,
             ),
             encoding="utf-8",
         )
         prob = config_hover_scale_problems(bad_hover_cfg)
         expect(
-            "bad config hover_scale with animation disabled fails effective 1.45",
-            any("effective" in p and "1.45" in p for p in prob),
+            "bad config hover_scale=0 fails configured-scale check",
+            any("does not honor" in p for p in prob),
         )
         dock_src = (REPO / "dock.py").read_text(encoding="utf-8")
         bad_hover_dock = Path(td) / "dock.py"
         bad_hover_dock.write_text(
             dock_src.replace(
-                "if duration > 0.0 and scale < 1.45:",
-                "if False:",
+                "    def _effective_hover_scale(self):\n",
+                "    def _effective_hover_scale(self):\n        return 1.45\n",
+                1,
             ),
             encoding="utf-8",
         )
         prob = config_hover_scale_problems(dock_path=bad_hover_dock)
         expect(
-            "bad dock hover 1.45 clamp fixture fails",
-            any("1.45 clamp" in p for p in prob),
+            "bad dock forced 1.45 hover fixture fails",
+            any("does not honor" in p for p in prob),
+        )
+
+    expect("current dock cosine hover falloff passes", hover_falloff_problems() == [])
+    with tempfile.TemporaryDirectory() as td:
+        bad_falloff_dock = Path(td) / "dock.py"
+        bad_falloff_dock.write_text(
+            "def _hover_falloff_self_test():\n    return False\n", encoding="utf-8"
+        )
+        prob = hover_falloff_problems(bad_falloff_dock)
+        expect(
+            "bad dock hover falloff fixture fails",
+            any("did not return True" in p for p in prob),
+        )
+
+    expect("current screen ruler passes", screen_ruler_problems() == [])
+    with tempfile.TemporaryDirectory() as td:
+        bad_ruler = Path(td) / "screen_ruler.py"
+        bad_ruler.write_text(
+            "def _self_test():\n    return False\n", encoding="utf-8"
+        )
+        prob = screen_ruler_problems(bad_ruler)
+        expect(
+            "bad screen ruler fixture fails",
+            any("did not return True" in p for p in prob),
         )
 
     expect("current gtk.css warm dark theme passes", gtk_theme_problems() == [])
@@ -4978,17 +6318,231 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             any("combi-modes" in p for p in prob),
         )
         cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
-        no_alt = Path(td) / "config-no-alt-space.py"
-        no_alt.write_text(
+        no_win_r = Path(td) / "config-no-win-r.py"
+        no_win_r.write_text(
             cfg_src.replace(
-                '    Key([mod], "space", lazy.spawn("rofi -show combi")),\n', ""
+                '    Key(["mod4"], "r", lazy.spawn("rofi -show combi")),\n', ""
             ),
             encoding="utf-8",
         )
-        prob = unified_launcher_problems(config_path=no_alt)
+        prob = unified_launcher_problems(config_path=no_win_r)
         expect(
-            "missing Alt+Space unified launcher fails",
-            any("Alt+Space" in p for p in prob),
+            "missing Win+R unified launcher fails",
+            any("Win+R" in p for p in prob),
+        )
+
+    # T89: headless self-tests for extended PowerToys Run quick-actions modes.
+    qa_script = REPO / "configs/rofi/scripts/quick-actions.sh"
+    with tempfile.TemporaryDirectory() as td:
+        qa_root = Path(td)
+        qa_bin = qa_root / "bin"
+        qa_home = qa_root / "home"
+        qa_bin.mkdir(parents=True)
+        ws_root = qa_home / ".config/Code/User/workspaceStorage"
+        for sub, folder in (
+            ("aa", "file:///tmp/QA_WS/Alpha"),
+            ("bb", "file:///tmp/QA_WS/My%20Project"),
+            ("cc", "file:///tmp/QA_WS/Beta"),
+        ):
+            d = ws_root / sub
+            d.mkdir(parents=True)
+            (d / "workspace.json").write_text(
+                json.dumps({"folder": folder}), encoding="utf-8"
+            )
+        stub_src = """#!/usr/bin/env bash
+name="${0##*/}"
+printf '%s %s\\n' "$name" "$*" >> "$QA_LOG"
+case "$name" in
+  systemctl)
+    case "$1" in
+      list-unit-files) printf 'ssh.service enabled\\nsshguard.service disabled\\nnginx.service enabled\\n' ;;
+      show) printf 'Id=ssh.service\\nDescription=OpenSSH\\nActiveState=active\\nSubState=running\\nUnitFileState=enabled\\n' ;;
+    esac ;;
+  xclip) cat >> "${QA_LOG}.clip" ;;
+esac
+exit 0
+"""
+        stub = qa_bin / "stub"
+        stub.write_text(stub_src, encoding="utf-8")
+        stub.chmod(0o755)
+        for name in ("systemctl", "kitty", "code", "lxqt-config-monitor", "xclip"):
+            (qa_bin / name).symlink_to(stub)
+        qa_log = qa_root / "qa.log"
+        qa_log.write_text("", encoding="utf-8")
+
+        def qa_run(retv, text, arg=None, combi=False):
+            env = dict(os.environ)
+            env.update({
+                "HOME": str(qa_home),
+                "PATH": str(qa_bin) + os.pathsep + env.get("PATH", "/usr/bin:/bin"),
+                "ROFI_RETV": str(retv),
+                "ROFI_INPUT": text,
+                "QA_LOG": str(qa_log),
+                "ROFI_POWERTOYS_COMBI": "1" if combi else "0",
+            })
+            cmd = ["bash", str(qa_script)]
+            if arg is not None:
+                cmd.append(arg)
+            proc = subprocess.run(
+                cmd, env=env, capture_output=True, text=True, timeout=15
+            )
+            return proc.stdout + proc.stderr
+
+        def qa_wait(predicate, timeout=2.0):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if predicate():
+                    return True
+                time.sleep(0.05)
+            return predicate()
+
+        out = qa_run(0, "=2*21")
+        expect("quick-actions calc still evaluates", "= 42" in out)
+        out = qa_run(0, "", combi=True)
+        expect(
+            "quick-actions combi empty-query guard preserved",
+            "\0prompt\x1f" in out and out.count("\n") == 1,
+        )
+
+        shell_ran = qa_root / "shell-ran"
+        out = qa_run(0, f"> touch {shell_ran}")
+        expect(
+            "shell > mode shows confirmation without executing",
+            "CONFIRM-SHELL:" in out
+            and "Cancel:" in out
+            and not shell_ran.exists(),
+        )
+        qa_run(2, f"> touch {shell_ran}")
+        expect("shell > typing never executes", not shell_ran.exists())
+        qa_run(1, f"> touch {shell_ran}")
+        expect("shell > raw query selection ignored", not shell_ran.exists())
+        qa_run(1, "", arg=f"CONFIRM-SHELL: touch {shell_ran}")
+        expect("shell > confirm row executes", qa_wait(shell_ran.exists))
+
+        out = qa_run(0, "uuid")
+        expect(
+            "value generator uuid",
+            bool(re.search(
+                r"= [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                out,
+            )),
+        )
+        out = qa_run(0, "sha256 abc")
+        expect(
+            "value generator sha256 hash",
+            "= ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            in out,
+        )
+        out = qa_run(0, "hash md5 abc")
+        expect(
+            "value generator hash md5",
+            "= 900150983cd24fb0d6963f7d28e17f72" in out,
+        )
+        out = qa_run(0, "base64 hello")
+        expect("value generator base64 encode", "= aGVsbG8=" in out)
+        out = qa_run(0, "base64d aGVsbG8=")
+        expect("value generator base64 decode", "= hello" in out)
+        clip = qa_root / "qa.log.clip"
+        if clip.exists():
+            clip.unlink()
+        qa_run(1, "= aGVsbG8=")
+        expect(
+            "value row selection copies clipboard",
+            clip.exists() and "aGVsbG8=" in clip.read_text(encoding="utf-8"),
+        )
+
+        qa_log.write_text("", encoding="utf-8")
+        out = qa_run(0, "service ssh")
+        log = qa_log.read_text(encoding="utf-8")
+        expect(
+            "service lookup filters units",
+            "service: ssh.service (enabled)" in out
+            and "service: sshguard.service (disabled)" in out
+            and "nginx.service" not in out
+            and "systemctl list-unit-files" in log,
+        )
+        out = qa_run(0, "service start nginx.service")
+        log = qa_log.read_text(encoding="utf-8")
+        expect(
+            "service start requires confirmation",
+            "CONFIRM-SYSTEMCTL: start nginx.service" in out
+            and "systemctl start" not in log,
+        )
+        qa_run(1, "service start nginx.service")
+        expect(
+            "service raw query never starts",
+            "systemctl start" not in qa_log.read_text(encoding="utf-8"),
+        )
+        qa_run(1, "", arg="CONFIRM-SYSTEMCTL: start nginx.service")
+        expect(
+            "service confirm row runs systemctl start",
+            "systemctl start nginx.service" in qa_log.read_text(encoding="utf-8"),
+        )
+        qa_log.write_text("", encoding="utf-8")
+        out = qa_run(0, "service status ssh.service")
+        log = qa_log.read_text(encoding="utf-8")
+        expect(
+            "service status is read-only lookup",
+            "ActiveState=active" in out
+            and "systemctl show" in log
+            and "systemctl start" not in log
+            and "systemctl stop" not in log,
+        )
+        qa_log.write_text("", encoding="utf-8")
+        out = qa_run(0, "service start bad;unit")
+        expect(
+            "service invalid unit rejected",
+            "invalid unit name" in out
+            and "systemctl start" not in qa_log.read_text(encoding="utf-8"),
+        )
+
+        out = qa_run(0, "code alpha")
+        expect(
+            "VS Code workspaces filter from storage",
+            "VS Code: /tmp/QA_WS/Alpha" in out and "Beta" not in out,
+        )
+        out = qa_run(0, "ws my project")
+        expect(
+            "VS Code workspace URI decoding",
+            "VS Code: /tmp/QA_WS/My Project" in out,
+        )
+        qa_log.write_text("", encoding="utf-8")
+        qa_run(1, "", arg="VS Code: /tmp/QA_WS/Alpha")
+        expect(
+            "VS Code workspace selection opens code",
+            qa_wait(
+                lambda: "code /tmp/QA_WS/Alpha"
+                in qa_log.read_text(encoding="utf-8")
+            ),
+        )
+
+        out = qa_run(0, "terminal kitty")
+        expect("terminal profile lookup", "Terminal profile: kitty" in out)
+        qa_log.write_text("", encoding="utf-8")
+        qa_run(1, "", arg="Terminal profile: kitty")
+        expect(
+            "terminal profile launches emulator",
+            qa_wait(lambda: "kitty" in qa_log.read_text(encoding="utf-8")),
+        )
+
+        out = qa_run(0, "ms-settings:display")
+        expect(
+            "Windows settings alias lookup",
+            "Settings: display (Display)" in out,
+        )
+        out = qa_run(0, "settings mouse")
+        expect(
+            "Windows settings query lookup",
+            "Settings: mouse (Mouse & Touchpad)" in out,
+        )
+        qa_log.write_text("", encoding="utf-8")
+        qa_run(1, "", arg="Settings: display (Display)")
+        expect(
+            "settings shortcut launches lxqt command",
+            qa_wait(
+                lambda: "lxqt-config-monitor"
+                in qa_log.read_text(encoding="utf-8")
+            ),
         )
 
     expect("deploy.sh maps osd.py", osd_deploy_problems() == [])
@@ -5096,7 +6650,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         show_desktop_problems(),
     )
     expect(
-        "current in-config pointer warp removal passes",
+        "current focus warp policy passes",
         pointer_warp_problems() == [],
     )
     expect(
@@ -5169,16 +6723,30 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
                 for p in pointer_warp_problems(dock_path=bad_dock)
             ),
         )
+        bad_cfg = Path(td) / "config-cursor-warp.py"
+        bad_cfg.write_text(
+            cfg_src.replace("cursor_warp = True", "cursor_warp = False", 1),
+            encoding="utf-8",
+        )
+        expect(
+            "cursor_warp = False regression fails",
+            any(
+                "cursor_warp" in p
+                for p in pointer_warp_problems(config_path=bad_cfg)
+            ),
+        )
         sw_src = (REPO / "switcher.py").read_text(encoding="utf-8")
         bad_sw = Path(td) / "switcher-warp.py"
         bad_sw.write_text(
             sw_src.replace(
-                "group.focus(win, warp=False)", "group.focus(win, True)", 1
+                "qtile.focus_screen(screens.index(group_screen), warp=False)",
+                "qtile.focus_screen(screens.index(group_screen), warp=True)",
+                1,
             ),
             encoding="utf-8",
         )
         expect(
-            "switcher focus warp=True regression fails",
+            "switcher cross-monitor restore warp=True regression fails",
             any(
                 "warp" in p
                 for p in pointer_warp_problems(switcher_path=bad_sw)
@@ -5206,8 +6774,8 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         bad_win_d = Path(td) / "config-win-d-current-group.py"
         bad_win_d.write_text(
             cfg_src.replace(
-                "screen = _cursor_screen(qtile)",
-                'screen = getattr(qtile, "current_screen", None)',
+                '    if screen is None:\n        screen = _cursor_screen(qtile)\n    group = getattr(screen, "group"',
+                '    if screen is None:\n        screen = getattr(qtile, "current_screen", None)\n    group = getattr(screen, "group"',
                 1,
             ),
             encoding="utf-8",
@@ -5273,6 +6841,23 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             any(
                 "screen-edge" in p
                 for p in show_desktop_problems(bad_edge)
+            ),
+        )
+        bad_ignore = Path(td) / "config-win-d-no-ignore.py"
+        bad_ignore.write_text(
+            cfg_src.replace(
+                "    if _show_desktop_ignored(win) or _show_desktop_popup(win):\n"
+                "        return True\n",
+                "",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        expect(
+            "Win+D missing ignore rules fails",
+            any(
+                "ignore" in p or "popup" in p
+                for p in show_desktop_problems(bad_ignore)
             ),
         )
 
@@ -5473,14 +7058,58 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         taskbar_stack_behavior_problems() == [],
     )
 
+    expect("current grouped preview strip passes", preview_strip_problems() == [])
+    expect(
+        "current grouped preview strip behavior passes",
+        preview_strip_behavior_problems() == [],
+    )
+    with tempfile.TemporaryDirectory() as td:
+        dock_src = (REPO / "dock.py").read_text(encoding="utf-8")
+        bad_cols = Path(td) / "dock-preview-one-col.py"
+        bad_cols.write_text(
+            dock_src.replace("                cols=count,\n", "                cols=1,\n", 1),
+            encoding="utf-8",
+        )
+        expect(
+            "grouped preview with one column fails",
+            any(
+                "columns" in p
+                for p in preview_strip_problems(bad_cols)
+            ),
+        )
+
+    expect("current thumbnail reuse/cache source passes", thumbnail_reuse_problems() == [])
+    expect(
+        "current thumbnail reuse/cache behavior passes",
+        thumbnail_reuse_behavior_problems() == [],
+    )
+    with tempfile.TemporaryDirectory() as td:
+        sw_src = (REPO / "switcher.py").read_text(encoding="utf-8")
+        bad_fresh = Path(td) / "switcher-unbounded-fresh.py"
+        bad_fresh.write_text(
+            sw_src.replace(
+                "_THUMB_CACHE_FRESH_SECONDS = 2.0",
+                "_THUMB_CACHE_FRESH_SECONDS = 99999.0",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        expect(
+            "unbounded thumbnail freshness fails",
+            any(
+                "freshness" in p
+                for p in thumbnail_reuse_problems(switcher_path=bad_fresh)
+            ),
+        )
+
     expect("current preview bar.screen clamp passes", preview_clamp_problems() == [])
     with tempfile.TemporaryDirectory() as td:
         dock_src = (REPO / "dock.py").read_text(encoding="utf-8")
         bad_clamp = Path(td) / "dock-clamp.py"
         bad_clamp.write_text(
             dock_src.replace(
-                "screen = bar_screen if bar_screen is not None else current_screen",
-                "screen = current_screen if current_screen is not None else bar_screen",
+                '        bar_screen = _safe_getattr(bar, "screen", None)\n        screen = bar_screen if bar_screen is not None else current_screen',
+                '        bar_screen = _safe_getattr(bar, "screen", None)\n        screen = current_screen if current_screen is not None else bar_screen',
                 1,
             ),
             encoding="utf-8",
@@ -5683,7 +7312,14 @@ def main():
         ipc_ok = check_ipc(report, args.ipc_retries, args.ipc_retry_delay)
         probe, probe_ev = run_probe(report)
         if probe is not None:
-            check_screens(report, probe, probe_ev)
+            check_screens(
+                report,
+                probe,
+                probe_ev,
+                deployed_config_path=(
+                    DEPLOYED_CONFIG if DEPLOYED_CONFIG.is_file() else None
+                ),
+            )
             check_groups(report, probe, probe_ev)
             check_battery(report, probe, probe_ev)
             check_desktop(report, probe, probe_ev)

@@ -307,7 +307,7 @@ Notes:
   focused fullscreen/scratchpad (T78b). Bar is 38 px bottom transparent
   window, `reserve=False`, centered pill 36 px high inset 1 px, content width min 72% (T48
   measured 1382 px), radius 18 px (T43/T48); `map_state=2` per screen (T9/W16). The old bar
-  LaunchBar path/label widget is not in the current bar widgets (launcher is rofi Alt+Space).
+  LaunchBar path/label widget is not in the current bar widgets (launcher is rofi Win+R).
 - No automatic idle locker/lock key is configured (T14): `Super+L` unbound, power-menu Lock calls
   `loginctl lock-session` (inert with no listener/handler); never add xss-lock/slock startup.
   Alt+Tab uses `switcher.py`'s 4×3 thumbnail grid with per-wid cached last-good thumbnails on
@@ -533,7 +533,7 @@ itself draws square windows); keep padding internal enough for the radius.
 
 ### 3.6 rofi launcher overlay (`~/.config/rofi/config.rasi`)
 
-Closest substitute for PowerToys Run (`Alt+Space`, existing `rofi -show drun` binding). The
+Closest substitute for PowerToys Run (opened with `Win+R`, `rofi -show combi` binding). The
 reference overlay is ~640–720 px wide with 14 px corners, warm translucent panel, 44–48 px rows,
 18–20 px icons, and selected row lighter with a left accent. Rofi rasi can realize the panel,
 rows, icons and selection background; the 3 px left accent stripe is not a direct rasi property, so

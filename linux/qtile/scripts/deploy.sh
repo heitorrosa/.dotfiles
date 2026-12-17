@@ -18,6 +18,8 @@ Mapping (repo -> $HOME):
   dock.py                      -> ~/.config/qtile/dock.py
   switcher.py                  -> ~/.config/qtile/switcher.py
   osd.py                       -> ~/.config/qtile/osd.py
+  mouse_spotlight.py           -> ~/.config/qtile/mouse_spotlight.py
+  screen_ruler.py              -> ~/.config/qtile/screen_ruler.py
   scripts/                     -> ~/.config/qtile/scripts/
   configs/pcmanfm-qt/          -> ~/.config/pcmanfm-qt/
   configs/picom/               -> ~/.config/picom/
@@ -26,6 +28,7 @@ Mapping (repo -> $HOME):
   configs/rofi/                -> ~/.config/rofi/
   configs/gtk-3.0/             -> ~/.config/gtk-3.0/
   configs/lxqt/                -> ~/.config/lxqt/
+  configs/fontconfig/          -> ~/.config/fontconfig/
   configs/xprofile             -> ~/.xprofile
   configs/xsettingsd/          -> ~/.config/xsettingsd/
 
@@ -62,6 +65,8 @@ SOURCES=(
   "dock.py"
   "switcher.py"
   "osd.py"
+  "mouse_spotlight.py"
+  "screen_ruler.py"
   "scripts"
   "configs/pcmanfm-qt"
   "configs/picom"
@@ -70,6 +75,7 @@ SOURCES=(
   "configs/rofi"
   "configs/gtk-3.0"
   "configs/lxqt"
+  "configs/fontconfig"
   "configs/xprofile"
   "configs/xsettingsd"
 )
@@ -78,6 +84,8 @@ TARGETS=(
   ".config/qtile/dock.py"
   ".config/qtile/switcher.py"
   ".config/qtile/osd.py"
+  ".config/qtile/mouse_spotlight.py"
+  ".config/qtile/screen_ruler.py"
   ".config/qtile/scripts"
   ".config/pcmanfm-qt"
   ".config/picom"
@@ -86,6 +94,7 @@ TARGETS=(
   ".config/rofi"
   ".config/gtk-3.0"
   ".config/lxqt"
+  ".config/fontconfig"
   ".xprofile"
   ".config/xsettingsd"
 )

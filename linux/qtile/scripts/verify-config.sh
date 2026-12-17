@@ -2,7 +2,7 @@
 # verify-config.sh — static checks for this repo's Qtile config tree.
 # No system changes; compiles into a temp pycache prefix and isolates validator
 # state so the repo stays clean and live configs/processes are never touched.
-# Exit nonzero if config.py/dock.py/switcher.py/osd.py is missing, py_compile fails,
+# Exit nonzero if config.py/dock.py/switcher.py/osd.py/mouse_spotlight.py/screen_ruler.py is missing, py_compile fails,
 # `qtile check` fails (when qtile is installed), a config validator fails, or
 # forbidden legacy-desktop references are found.
 # Missing companion files are listed as warnings, not failures.
@@ -26,7 +26,7 @@ echo "verify-config.sh repo=$REPO_ROOT"
 
 # 1. Syntax/import compile for all Python modules
 if command -v python3 >/dev/null 2>&1; then
-  for rel in config.py dock.py switcher.py osd.py; do
+  for rel in config.py dock.py switcher.py osd.py mouse_spotlight.py screen_ruler.py; do
     f="$REPO_ROOT/$rel"
     if [ ! -f "$f" ]; then
       echo "FAIL: missing $rel"
@@ -76,16 +76,20 @@ else
   fails=$((fails + 1))
 fi
 
-# 1d. deploy.sh maps osd.py
+# 1d. deploy.sh maps the Qtile Python modules
 deploy_sh="$REPO_ROOT/scripts/deploy.sh"
 if [ ! -f "$deploy_sh" ]; then
   echo "FAIL: missing scripts/deploy.sh"
   fails=$((fails + 1))
-elif grep -q 'osd\.py' "$deploy_sh"; then
-  echo "PASS: deploy.sh maps osd.py"
 else
-  echo "FAIL: deploy.sh does not mention osd.py"
-  fails=$((fails + 1))
+  for rel in osd.py mouse_spotlight.py screen_ruler.py; do
+    if grep -qF "$rel" "$deploy_sh"; then
+      echo "PASS: deploy.sh maps $rel"
+    else
+      echo "FAIL: deploy.sh does not mention $rel"
+      fails=$((fails + 1))
+    fi
+  done
 fi
 
 # 1e. session-xrandr.sh offline branch/hardening self-test (no DISPLAY touched)
@@ -441,12 +445,47 @@ if locker:
   fi
 fi
 
+# fontconfig fonts.conf (XML parse; sans-serif -> Inter, monospace -> JetBrainsMono Nerd Font)
+fc_conf="$REPO_ROOT/configs/fontconfig/fonts.conf"
+if [ ! -f "$fc_conf" ]; then
+  echo "SKIP: configs/fontconfig/fonts.conf not present"
+elif ! command -v python3 >/dev/null 2>&1; then
+  echo "SKIP: python3 not found; cannot validate fonts.conf"
+else
+  if python3 -c 'import sys
+import xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+if root.tag != "fontconfig":
+    print("fonts.conf error: root element is not <fontconfig>", file=sys.stderr)
+    raise SystemExit(1)
+aliases = {}
+for alias in root.findall("alias"):
+    family = (alias.findtext("family") or "").strip()
+    prefer = [(f.text or "").strip() for f in alias.findall("prefer/family")]
+    aliases[family] = prefer
+sans = aliases.get("sans-serif") or []
+mono = aliases.get("monospace") or []
+if not sans or sans[0] != "Inter":
+    print("fonts.conf error: sans-serif must prefer Inter, got %r" % (sans,), file=sys.stderr)
+    raise SystemExit(1)
+if not mono or mono[0] != "JetBrainsMono Nerd Font":
+    print("fonts.conf error: monospace must prefer JetBrainsMono Nerd Font, got %r" % (mono,), file=sys.stderr)
+    raise SystemExit(1)
+' "$fc_conf"; then
+    echo "PASS: fontconfig configs/fontconfig/fonts.conf parses (sans-serif -> Inter, monospace -> JetBrainsMono Nerd Font)"
+  else
+    echo "FAIL: fontconfig configs/fontconfig/fonts.conf invalid"
+    fails=$((fails + 1))
+  fi
+fi
+
 # 5. Companion files (expected repo layout; missing files are reported)
 required_companions=(
   "configs/pcmanfm-qt/default/settings.conf"
   "configs/picom/picom.conf"
   "configs/dunst/dunstrc"
   "configs/xsettingsd/xsettingsd.conf"
+  "configs/fontconfig/fonts.conf"
   "configs/gtk-3.0/settings.ini"
   "configs/gtk-3.0/gtk.css"
   "configs/gtk-3.0/bookmarks"

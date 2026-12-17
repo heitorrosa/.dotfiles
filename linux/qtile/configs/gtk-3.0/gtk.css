@@ -422,3 +422,76 @@ dialog .dialog-action-area,
 messagedialog .dialog-action-area {
   padding: 12px;
 }
+
+/* gsimplecal calendar popup (Clock click). Scoped to window#gsimplecal so
+   file managers and other GTK apps keep the base styling above. */
+window#gsimplecal {
+  background-color: @surface_window;
+  color: @text;
+  border: 1px solid @border_strong;
+}
+
+#gsimplecal calendar {
+  background-color: transparent;
+  color: @text;
+  border: none;
+}
+
+#gsimplecal calendar.header {
+  color: @accent;
+  font-weight: bold;
+  padding-bottom: 4px;
+}
+
+#gsimplecal calendar.day-name {
+  color: @muted;
+  font-weight: bold;
+}
+
+#gsimplecal calendar.day-number {
+  color: @text;
+  border-radius: 6px;
+}
+
+#gsimplecal calendar.week-number {
+  color: @muted;
+}
+
+#gsimplecal calendar.weekend {
+  color: @text_secondary;
+}
+
+#gsimplecal calendar.other-month,
+#gsimplecal calendar:disabled {
+  color: @muted;
+}
+
+#gsimplecal calendar:selected {
+  background-color: @accent;
+  color: @on_accent;
+  border-radius: 6px;
+}
+
+#gsimplecal calendar.highlight {
+  color: @muted;
+}
+
+#gsimplecal button {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: @accent;
+  border-radius: 6px;
+  padding: 0 4px;
+}
+
+#gsimplecal button:hover {
+  background-color: @hover;
+  color: @accent_bright;
+}
+
+#gsimplecal button:active,
+#gsimplecal button:checked {
+  background-color: @selected;
+  color: @text;
+}

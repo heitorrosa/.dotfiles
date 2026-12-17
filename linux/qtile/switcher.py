@@ -387,34 +387,100 @@ def _capture_thumbnail(dpy, win, max_w, max_h, out_path):
 
 
 _THUMB_CACHE = {}
-_THUMB_CACHE_NAME = "qtile-switcher-cache"
+_THUMB_CACHE_NAME = "qtile-switcher-cache"  # legacy disk cache, deleted once
 _THUMB_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _THUMB_CACHE_MAX_AGE = 7 * 24 * 60 * 60
-_THUMB_CACHE_TMP_MAX_AGE = 60 * 60
+_THUMB_CACHE_FRESH_SECONDS = 2.0
+_THUMB_CACHE_PRUNE_INTERVAL = 300.0
+_THUMB_CAPTURE_BUDGET = 0.15
+_THUMB_LAST_PRUNE = [None]
+_THUMB_DISK_CLEANED = [False]
 
 
 def _cacheable_wid(wid):
     return isinstance(wid, int) and not isinstance(wid, bool) and wid > 0
 
 
-def _thumb_cache_ok(path):
+def _thumb_cache_total():
+    return sum(entry["size"] for entry in _THUMB_CACHE.values())
+
+
+def _thumb_cache_prune(now=None, max_age=_THUMB_CACHE_MAX_AGE):
+    """Drop stale entries, then evict least-recently-used ones to the RAM cap."""
+    _THUMB_LAST_PRUNE[0] = time.monotonic()
+    current = time.time() if now is None else now
+    removed = 0
+    for wid, entry in list(_THUMB_CACHE.items()):
+        if current - entry["stamp"] > max_age:
+            _THUMB_CACHE.pop(wid, None)
+            removed += 1
+    total = _thumb_cache_total()
+    if total > _THUMB_CACHE_MAX_BYTES:
+        for wid, entry in sorted(
+            _THUMB_CACHE.items(), key=lambda item: item[1]["last"]
+        ):
+            if total <= _THUMB_CACHE_MAX_BYTES:
+                break
+            _THUMB_CACHE.pop(wid, None)
+            total -= entry["size"]
+            removed += 1
+    return removed
+
+
+def _maybe_thumb_cache_prune():
+    now = time.monotonic()
+    last = _THUMB_LAST_PRUNE[0]
+    if last is not None and now - last < _THUMB_CACHE_PRUNE_INTERVAL:
+        return 0
+    return _thumb_cache_prune()
+
+
+def _thumb_cache_get(wid, max_age=None):
+    """Return the cached PNG bytes for wid, or None (touches LRU order)."""
+    if not _cacheable_wid(wid):
+        return None
+    entry = _THUMB_CACHE.get(wid)
+    if entry is None:
+        return None
+    if max_age is not None and time.time() - entry["stamp"] > max_age:
+        return None
+    entry["last"] = time.monotonic()
+    return entry["data"]
+
+
+def _thumb_cache_put(wid, data):
+    """Store PNG bytes in RAM; returns the stored bytes or None."""
+    if not _cacheable_wid(wid) or not data:
+        return None
     try:
-        st = os.lstat(path)
-        if not stat.S_ISREG(st.st_mode):
-            return False
-        if st.st_size <= 0 or st.st_size > _THUMB_CACHE_MAX_BYTES:
-            return False
-        with open(path, "rb") as fh:
-            fh.read(1)
-        return True
+        data = bytes(data)
+    except Exception:
+        return None
+    if len(data) > _THUMB_CACHE_MAX_BYTES:
+        return None
+    _THUMB_CACHE[wid] = {
+        "data": data,
+        "stamp": time.time(),
+        "last": time.monotonic(),
+        "size": len(data),
+    }
+    if _thumb_cache_total() > _THUMB_CACHE_MAX_BYTES:
+        _thumb_cache_prune()
+    else:
+        _maybe_thumb_cache_prune()
+    return data
+
+
+def _thumb_cache_materialize(data, out_path):
+    """Write cached PNG bytes to out_path for PopupImage(filename=...)."""
+    if not data or not out_path:
+        return False
+    try:
+        with open(out_path, "wb") as fh:
+            fh.write(data)
     except Exception:
         return False
-
-
-def _thumb_cache_forget(path):
-    for wid, cached_path in list(_THUMB_CACHE.items()):
-        if cached_path == path:
-            _THUMB_CACHE.pop(wid, None)
+    return True
 
 
 def _thumb_cache_name(name):
@@ -431,119 +497,68 @@ def _thumb_cache_tmp_name(name):
     return wid_part.isdigit() and pid_part.isdigit()
 
 
-def _thumb_cache_dir():
-    base = TMP_BASE if os.path.isdir(TMP_BASE) else tempfile.gettempdir()
-    path = os.path.join(base, _THUMB_CACHE_NAME)
-    try:
-        if os.path.islink(path):
-            return None
-        if not os.path.exists(path):
-            os.makedirs(path, mode=0o700, exist_ok=True)
-        st = os.lstat(path)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
-            return None
-        if stat.S_IMODE(st.st_mode) != 0o700:
-            os.chmod(path, 0o700)
-        return path
-    except Exception:
-        return None
-
-
-def _thumb_cache_prune(now=None, max_age=_THUMB_CACHE_MAX_AGE):
-    cache_dir = _thumb_cache_dir()
-    if cache_dir is None:
+def _thumb_cache_cleanup_disk():
+    """Delete the pre-T120 on-disk thumbnail cache once per process."""
+    if _THUMB_DISK_CLEANED[0]:
         return 0
-    current = time.time() if now is None else now
+    _THUMB_DISK_CLEANED[0] = True
+    base = TMP_BASE if os.path.isdir(TMP_BASE) else tempfile.gettempdir()
+    cache_dir = os.path.join(base, _THUMB_CACHE_NAME)
     removed = 0
     try:
+        if os.path.islink(cache_dir) or not os.path.isdir(cache_dir):
+            return 0
+        st = os.lstat(cache_dir)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+            return 0
         with os.scandir(cache_dir) as entries:
             for entry in entries:
-                name = entry.name
-                is_thumb = _thumb_cache_name(name)
-                is_tmp = _thumb_cache_tmp_name(name)
-                if not is_thumb and not is_tmp:
-                    continue
-                try:
-                    st = entry.stat(follow_symlinks=False)
-                except Exception:
-                    continue
-                if is_thumb:
-                    stale = (
-                        not stat.S_ISREG(st.st_mode)
-                        or st.st_size <= 0
-                        or st.st_size > _THUMB_CACHE_MAX_BYTES
-                        or (current - st.st_mtime) > max_age
-                    )
-                else:
-                    stale = not stat.S_ISREG(st.st_mode) or (
-                        current - st.st_mtime
-                    ) > _THUMB_CACHE_TMP_MAX_AGE
-                if not stale:
+                if not (
+                    _thumb_cache_name(entry.name)
+                    or _thumb_cache_tmp_name(entry.name)
+                ):
                     continue
                 try:
                     os.unlink(entry.path)
                 except Exception:
                     continue
                 removed += 1
-                _thumb_cache_forget(entry.path)
+        with os.scandir(cache_dir) as entries:
+            empty = next(entries, None) is None
+        if empty:
+            with contextlib.suppress(Exception):
+                os.rmdir(cache_dir)
     except Exception:
-        pass
+        return removed
     return removed
 
 
-def _thumb_cache_get(wid):
-    if not _cacheable_wid(wid):
-        return None
-    path = _THUMB_CACHE.get(wid)
-    if path:
-        if _thumb_cache_ok(path):
-            return path
-        _THUMB_CACHE.pop(wid, None)
-    cache_dir = _thumb_cache_dir()
-    if cache_dir is None:
-        return None
-    disk = os.path.join(cache_dir, f"thumb_{wid}.png")
-    if _thumb_cache_ok(disk):
-        _THUMB_CACHE[wid] = disk
-        return disk
-    try:
-        st = os.lstat(disk)
-        if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
-            os.unlink(disk)
-    except Exception:
-        pass
-    return None
+def _resolve_thumbnail(dpy, win, max_w, max_h, out_path, deadline=None):
+    """Present win's thumbnail synchronously, never leaving an empty box.
 
-
-def _thumb_cache_put(wid, src_path):
-    if not _cacheable_wid(wid) or not src_path:
-        return None
-    if not _thumb_cache_ok(src_path):
-        return None
-    cache_dir = _thumb_cache_dir()
-    if cache_dir is None:
-        return None
-    dst = os.path.join(cache_dir, f"thumb_{wid}.png")
-    tmp = f"{dst}.{os.getpid()}.tmp"
-    try:
-        shutil.copyfile(src_path, tmp)
-        os.replace(tmp, dst)
-    except Exception:
-        with contextlib.suppress(Exception):
-            os.remove(tmp)
-        return None
-    _THUMB_CACHE[wid] = dst
-    _thumb_cache_prune()
-    return dst
-
-
-def _resolve_thumbnail(dpy, win, max_w, max_h, out_path):
-    """Capture a fresh thumbnail, caching it per wid, or reuse the last good one."""
+    A fresh in-RAM thumbnail is written to out_path immediately; otherwise the
+    window is captured only while the optional monotonic ``deadline`` allows.
+    On capture failure or timeout the last-good (stale) thumbnail is shown; the
+    caller falls back to an icon/glyph when None is returned.
+    """
     wid = _wid_of(win)
-    if dpy is not None and _capture_thumbnail(dpy, win, max_w, max_h, out_path):
-        cached = _thumb_cache_put(wid, out_path)
-        return cached or out_path
-    return _thumb_cache_get(wid)
+    fresh = _thumb_cache_get(wid, max_age=_THUMB_CACHE_FRESH_SECONDS)
+    if fresh and _thumb_cache_materialize(fresh, out_path):
+        return out_path
+    if dpy is not None and (deadline is None or time.monotonic() < deadline):
+        if _capture_thumbnail(dpy, win, max_w, max_h, out_path):
+            try:
+                with open(out_path, "rb") as fh:
+                    captured = fh.read()
+            except Exception:
+                captured = None
+            if captured:
+                _thumb_cache_put(wid, captured)
+            return out_path
+    stale = _thumb_cache_get(wid)
+    if stale and _thumb_cache_materialize(stale, out_path):
+        return out_path
+    return None
 
 
 def _mask_info(mask):
@@ -783,6 +798,34 @@ def _pointer_screen(qtile):
             except Exception:
                 pass
     return getattr(qtile, "current_screen", None)
+
+
+def _popup_anchor(qtile, screen, popup_w, popup_h):
+    """Return the x/y for ``popup.show(relative_to=1)`` centering on ``screen``.
+
+    qtile_extras offsets x/y by the *current* screen's origin, so the target
+    screen's origin is applied as a delta. This keeps the popup on the cursor
+    monitor even when the focused window lives on another monitor.
+    """
+    if screen is None:
+        return None
+    try:
+        sx = int(screen.x)
+        sy = int(screen.y)
+        sw = int(screen.width)
+        sh = int(screen.height)
+    except Exception:
+        return None
+    current = getattr(qtile, "current_screen", None)
+    try:
+        cx = int(getattr(current, "x", 0) or 0)
+        cy = int(getattr(current, "y", 0) or 0)
+    except Exception:
+        cx = cy = 0
+    return (
+        sx - cx + max(0, (sw - popup_w) // 2),
+        sy - cy + max(0, (sh - popup_h) // 2),
+    )
 
 
 def _active_group(qtile, current=None):
@@ -1045,11 +1088,13 @@ def focus_window(qtile, win):
             win.minimized = False
         if getattr(win, "hidden", False):
             win.unhide()
+        # Cross-monitor group/screen restore is bookkeeping; the final
+        # window focus is the user-visible change, so it warps.
         try:
-            group.focus(win, warp=False)
+            group.focus(win, warp=True)
         except TypeError:
             try:
-                group.focus(win, False)
+                group.focus(win, True)
             except TypeError:
                 group.focus(win)
         if getattr(win, "floating", False):
@@ -1208,6 +1253,7 @@ class Switcher:
     def _open_popup(self, qtile):
         dpy = _xopen()
         self._display = dpy
+        _thumb_cache_cleanup_disk()
         tmp_base = TMP_BASE if os.path.isdir(TMP_BASE) else None
         self._tmpdir = tempfile.mkdtemp(prefix="qtile-switcher-", dir=tmp_base)
         n = len(self.candidates)
@@ -1218,13 +1264,25 @@ class Switcher:
         grid_rows_total = grid_rows * 4
         controls = []
         items = []
+        # Resolve every thumbnail before showing: selected item first, all
+        # under one deadline, so the popup never appears with an empty box.
+        deadline = time.monotonic() + _THUMB_CAPTURE_BUDGET
+        selected = self.index if 0 <= self.index < n else 0
+        thumb_paths = {}
+        for i in [selected] + [j for j in range(n) if j != selected]:
+            out_path = os.path.join(self._tmpdir, f"thumb_{i}.png")
+            thumb_paths[i] = _resolve_thumbnail(
+                dpy,
+                self.candidates[i],
+                THUMB_WIDTH,
+                THUMB_HEIGHT,
+                out_path,
+                deadline=deadline,
+            )
 
         for i, win in enumerate(self.candidates):
             row, col = divmod(i, cols)
-            out_path = os.path.join(self._tmpdir, f"thumb_{i}.png")
-            thumb_path = _resolve_thumbnail(
-                dpy, win, THUMB_WIDTH, THUMB_HEIGHT, out_path
-            )
+            thumb_path = thumb_paths.get(i)
             icon_path = None if thumb_path else _window_icon(win)
 
             def on_click(w=win):
@@ -1312,7 +1370,13 @@ class Switcher:
             hide_on_timeout=0,
         )
         self.popup = popup
-        popup.show(centered=True)
+        anchor = _popup_anchor(
+            qtile, _pointer_screen(qtile), popup_w, popup_h
+        )
+        if anchor is not None:
+            popup.show(x=anchor[0], y=anchor[1], relative_to=1)
+        else:
+            popup.show(centered=True)
         self._apply_selection()
         self._start_keymap_poll()
 
@@ -1709,155 +1773,164 @@ def _self_test():
     assert _DEFAULT._auto_commit_on_alt_release is True
     assert _TASK_VIEW._auto_commit_on_alt_release is False
 
-    # Thumbnail cache: memory + disk hit/miss, stale prune, mode, invalid ids.
+    # Thumbnail cache is memory-only: hit/miss, staleness, RAM cap, bounded
+    # capture, materialize and one-shot legacy disk cleanup.
     orig_tmp_base = TMP_BASE
+    orig_disk_cleaned = _THUMB_DISK_CLEANED[0]
+    _THUMB_DISK_CLEANED[0] = True  # never touch the live cache from tests
     with tempfile.TemporaryDirectory() as td:
         globals()["TMP_BASE"] = td
-        cache_dir = os.path.join(td, _THUMB_CACHE_NAME)
         _THUMB_CACHE.clear()
-        cached = os.path.join(td, "thumb_4242.png")
-        with open(cached, "wb") as fh:
-            fh.write(b"png")
-        _THUMB_CACHE[4242] = cached
-        assert _thumb_cache_get(4242) == cached
-        assert _thumb_cache_get(999999) is None
+        assert _thumb_cache_get(4242) is None
         assert _thumb_cache_get(0) is None
         assert _thumb_cache_get(-7) is None
         assert _thumb_cache_get(None) is None
         assert _thumb_cache_get("bad") is None
 
-        _THUMB_CACHE[4243] = os.path.join(td, "missing.png")
-        assert _thumb_cache_get(4243) is None
-        assert 4243 not in _THUMB_CACHE
+        assert _thumb_cache_put(4242, b"png") == b"png"
+        assert _thumb_cache_get(4242) == b"png"
+        assert _thumb_cache_put(0, b"png") is None
+        assert _thumb_cache_put(-1, b"png") is None
+        assert _thumb_cache_put(None, b"png") is None
+        assert _thumb_cache_put(4243, b"") is None
+        assert not os.path.exists(os.path.join(td, _THUMB_CACHE_NAME))
 
-        src = os.path.join(td, "src.png")
-        with open(src, "wb") as fh:
-            fh.write(b"png")
-        put_path = _thumb_cache_put(4244, src)
-        assert put_path and os.path.isfile(put_path)
-        assert _thumb_cache_get(4244) == put_path
-        assert _thumb_cache_put(0, src) is None
-        assert _thumb_cache_put(-1, src) is None
-        assert _thumb_cache_put(None, src) is None
-        assert (os.stat(cache_dir).st_mode & 0o777) == 0o700
-
-        # Existing cache dir is tightened to 0700.
-        os.chmod(cache_dir, 0o755)
-        assert _thumb_cache_dir() == cache_dir
-        assert (os.stat(cache_dir).st_mode & 0o777) == 0o700
-
-        # Disk fallback survives a lost in-memory map (Qtile reload).
-        _THUMB_CACHE.clear()
-        assert _thumb_cache_get(4244) == put_path
-        assert _THUMB_CACHE.get(4244) == put_path
-        assert _thumb_cache_get(4247) is None
-        assert 4247 not in _THUMB_CACHE
-
-        # Invalid disk entries (empty/oversize) are rejected and removed.
-        empty_disk = os.path.join(cache_dir, "thumb_4248.png")
-        with open(empty_disk, "wb"):
-            pass
-        assert _thumb_cache_get(4248) is None
-        assert not os.path.exists(empty_disk)
-        huge_disk = os.path.join(cache_dir, "thumb_4249.png")
-        with open(huge_disk, "wb") as fh:
-            fh.truncate(_THUMB_CACHE_MAX_BYTES + 1)
-        assert _thumb_cache_get(4249) is None
-        assert not os.path.exists(huge_disk)
-
-        # Stale thumbs, old temp files and symlinks are pruned safely;
-        # fresh thumbs and unrelated files are kept.
-        old_disk = os.path.join(cache_dir, "thumb_4250.png")
-        with open(old_disk, "wb") as fh:
-            fh.write(b"old")
-        old_time = time.time() - _THUMB_CACHE_MAX_AGE - 60
-        os.utime(old_disk, (old_time, old_time))
-        _THUMB_CACHE[4250] = old_disk
-        old_tmp = os.path.join(cache_dir, "thumb_4251.png.123.tmp")
-        with open(old_tmp, "wb") as fh:
-            fh.write(b"tmp")
-        os.utime(old_tmp, (old_time, old_time))
-        link_disk = os.path.join(cache_dir, "thumb_4252.png")
-        os.symlink(src, link_disk)
-        foreign = os.path.join(cache_dir, "notes.txt")
-        with open(foreign, "wb") as fh:
-            fh.write(b"keep")
-        assert _thumb_cache_prune() >= 3
-        assert not os.path.exists(old_disk)
-        assert not os.path.exists(old_tmp)
-        assert not os.path.lexists(link_disk)
-        assert os.path.exists(src)
-        assert os.path.exists(put_path)
-        assert os.path.exists(foreign)
-        assert 4250 not in _THUMB_CACHE
-
-        _THUMB_CACHE[4242] = cached
-        a.wid = 4242
+        out = os.path.join(td, "out.png")
+        assert _thumb_cache_materialize(b"png", out) is True
+        with open(out, "rb") as fh:
+            assert fh.read() == b"png"
+        assert _thumb_cache_materialize(None, out) is False
+        assert _thumb_cache_materialize(b"png", None) is False
         assert (
-            _resolve_thumbnail(
-                None, a, THUMB_WIDTH, THUMB_HEIGHT, os.path.join(td, "out.png")
-            )
-            == cached
-        )
-        a.wid = 0
-        assert (
-            _resolve_thumbnail(
-                None, a, THUMB_WIDTH, THUMB_HEIGHT, os.path.join(td, "out.png")
-            )
-            is None
+            _thumb_cache_materialize(b"png", os.path.join(td, "no", "dir.png"))
+            is False
         )
 
-        # Failed capture (e.g. minimized window) falls back to the cached image.
-        orig_capture = _capture_thumbnail
-        fresh = None
+        # Age pruning and the RAM cap both work in memory.
+        _THUMB_CACHE[4244] = {
+            "data": b"old",
+            "stamp": time.time() - _THUMB_CACHE_MAX_AGE - 60,
+            "last": time.monotonic(),
+            "size": 3,
+        }
+        assert _thumb_cache_get(4244, max_age=_THUMB_CACHE_FRESH_SECONDS) is None
+        assert _thumb_cache_get(4244) == b"old"
+        assert _thumb_cache_prune() >= 1
+        assert 4244 not in _THUMB_CACHE
+        orig_max = _THUMB_CACHE_MAX_BYTES
         try:
+            globals()["_THUMB_CACHE_MAX_BYTES"] = 10
+            _THUMB_CACHE.clear()
+            _thumb_cache_put(5001, b"aaaa")
+            _thumb_cache_put(5002, b"bbbb")
+            _thumb_cache_put(5003, b"cccc")
+            assert set(_THUMB_CACHE) == {5002, 5003}, sorted(_THUMB_CACHE)
+            assert _thumb_cache_total() <= 10
+            assert _thumb_cache_put(5004, b"x" * 11) is None
+        finally:
+            globals()["_THUMB_CACHE_MAX_BYTES"] = orig_max
+        _THUMB_CACHE.clear()
+
+        # Resolve presents synchronously: memory hits never capture, cold
+        # captures are cached, stale entries refresh, failures keep last-good
+        # and an expired deadline skips capture without leaving an empty box.
+        calls = []
+
+        def counting_capture(dpy, win, max_w, max_h, out_path):
+            calls.append(out_path)
+            with open(out_path, "wb") as fh:
+                fh.write(b"new")
+            return True
+
+        orig_capture = _capture_thumbnail
+        try:
+            globals()["_capture_thumbnail"] = counting_capture
+            a.wid = 4300
+            assert _thumb_cache_put(4300, b"cached") == b"cached"
+            first_out = os.path.join(td, "first.png")
+            assert (
+                _resolve_thumbnail(object(), a, THUMB_WIDTH, THUMB_HEIGHT, first_out)
+                == first_out
+            )
+            assert calls == []
+            with open(first_out, "rb") as fh:
+                assert fh.read() == b"cached"
+
+            _THUMB_CACHE.clear()
+            fresh_out = os.path.join(td, "fresh.png")
+            first = _resolve_thumbnail(
+                object(), a, THUMB_WIDTH, THUMB_HEIGHT, fresh_out
+            )
+            assert first == fresh_out and len(calls) == 1
+            assert _thumb_cache_get(4300) == b"new"
+            second_out = os.path.join(td, "second.png")
+            assert (
+                _resolve_thumbnail(object(), a, THUMB_WIDTH, THUMB_HEIGHT, second_out)
+                == second_out
+            )
+            assert len(calls) == 1
+
+            _THUMB_CACHE[4300]["stamp"] = (
+                time.time() - _THUMB_CACHE_FRESH_SECONDS - 1
+            )
+            assert (
+                _resolve_thumbnail(object(), a, THUMB_WIDTH, THUMB_HEIGHT, fresh_out)
+                == fresh_out
+            )
+            assert len(calls) == 2
+
+            _THUMB_CACHE[4300]["stamp"] = (
+                time.time() - _THUMB_CACHE_FRESH_SECONDS - 1
+            )
             globals()["_capture_thumbnail"] = lambda *args, **kwargs: False
-            a.wid = 4242
+            assert (
+                _resolve_thumbnail(object(), a, THUMB_WIDTH, THUMB_HEIGHT, fresh_out)
+                == fresh_out
+            )
+            with open(fresh_out, "rb") as fh:
+                assert fh.read() == b"new"
+
+            globals()["_capture_thumbnail"] = counting_capture
+            calls.clear()
+            _THUMB_CACHE[4300]["stamp"] = (
+                time.time() - _THUMB_CACHE_FRESH_SECONDS - 1
+            )
             assert (
                 _resolve_thumbnail(
                     object(),
                     a,
                     THUMB_WIDTH,
                     THUMB_HEIGHT,
-                    os.path.join(td, "out.png"),
+                    fresh_out,
+                    deadline=time.monotonic() - 1,
                 )
-                == cached
+                == fresh_out
             )
-            a.wid = 0
-
-            # Successful capture is stored in the per-wid cache.
-            def fake_capture(dpy, win, max_w, max_h, out_path):
-                with open(out_path, "wb") as fh:
-                    fh.write(b"fresh")
-                return True
-
-            globals()["_capture_thumbnail"] = fake_capture
-            a.wid = 4245
-            fresh = _resolve_thumbnail(
-                object(),
-                a,
-                THUMB_WIDTH,
-                THUMB_HEIGHT,
-                os.path.join(td, "fresh.png"),
-            )
-            assert fresh and fresh != os.path.join(td, "fresh.png")
-            assert _thumb_cache_get(4245) == fresh
+            assert calls == []
             a.wid = 0
         finally:
             globals()["_capture_thumbnail"] = orig_capture
+        _THUMB_CACHE.clear()
 
-        # Disk-cached thumb is reused after reload when capture is skipped.
-        _THUMB_CACHE.clear()
-        assert fresh
-        a.wid = 4245
-        assert (
-            _resolve_thumbnail(
-                None, a, THUMB_WIDTH, THUMB_HEIGHT, os.path.join(td, "out.png")
-            )
-            == fresh
-        )
-        a.wid = 0
-        _THUMB_CACHE.clear()
+        # The legacy disk cache is deleted once, without following symlinks.
+        legacy = os.path.join(td, _THUMB_CACHE_NAME)
+        os.makedirs(legacy, mode=0o700)
+        for name, payload in (
+            ("thumb_7.png", b"png"),
+            ("thumb_7.png.123.tmp", b"tmp"),
+        ):
+            with open(os.path.join(legacy, name), "wb") as fh:
+                fh.write(payload)
+        foreign = os.path.join(legacy, "notes.txt")
+        with open(foreign, "wb") as fh:
+            fh.write(b"keep")
+        _THUMB_DISK_CLEANED[0] = False
+        assert _thumb_cache_cleanup_disk() == 2
+        assert os.path.exists(foreign)
+        assert not os.path.exists(os.path.join(legacy, "thumb_7.png"))
+        assert not os.path.exists(os.path.join(legacy, "thumb_7.png.123.tmp"))
+        assert _thumb_cache_cleanup_disk() == 0
+        _THUMB_DISK_CLEANED[0] = True
 
     globals()["TMP_BASE"] = orig_tmp_base
     _THUMB_CACHE.clear()
@@ -1908,13 +1981,15 @@ def _self_test():
         globals()["_xclose"] = lambda dpy: None
         globals()["focus_window"] = lambda qt, w: focused.append(w) or True
         with tempfile.TemporaryDirectory() as td:
-            cached = os.path.join(td, "thumb_4242.png")
-            with open(cached, "wb") as fh:
-                fh.write(b"png")
             icon = os.path.join(td, "icon.png")
             with open(icon, "wb") as fh:
                 fh.write(b"png")
-            _THUMB_CACHE[4242] = cached
+            _THUMB_CACHE[4242] = {
+                "data": b"png",
+                "stamp": time.time(),
+                "last": time.monotonic(),
+                "size": 3,
+            }
             globals()["_window_icon"] = (
                 lambda win: icon if win.name == "b" else None
             )
@@ -1934,7 +2009,8 @@ def _self_test():
                 thumb_a = items[1]["controls"][0]
                 thumb_b = items[2]["controls"][0]
                 assert isinstance(thumb_a, _Img)
-                assert thumb_a.kwargs["filename"] == cached
+                with open(thumb_a.kwargs["filename"], "rb") as fh:
+                    assert fh.read() == b"png"
                 assert isinstance(thumb_b, _Img)
                 assert thumb_b.kwargs["filename"] == icon
                 assert isinstance(thumb_cur, _Txt)
@@ -2056,6 +2132,44 @@ def _self_test():
                     qps, current=wl, mru=[wl, wr, wo]
                 )
                 assert fallback_got == [wr], [x.name for x in fallback_got]
+
+                # T133: cursor on screen 1 (focus on screen 2) anchors the
+                # popup on screen 1; the all-monitor union list is unchanged.
+                anchor_left = _popup_anchor(qps, sleft, 400, 200)
+                assert anchor_left is not None
+                assert anchor_left[0] + sright.x == (1920 - 400) // 2, anchor_left
+                assert anchor_left[1] + sright.y == (1080 - 200) // 2, anchor_left
+                anchor_right = _popup_anchor(qps, sright, 400, 200)
+                assert anchor_right is not None
+                assert (
+                    anchor_right[0] + sright.x == 1920 + (1440 - 400) // 2
+                ), anchor_right
+                assert (
+                    anchor_right[1] + sright.y == (1080 - 200) // 2
+                ), anchor_right
+                assert _popup_anchor(qps, None, 400, 200) is None
+                globals()["_pointer_root_xy"] = lambda: (500, 500)
+                sw = Switcher()
+                try:
+                    assert sw.show(qps, mru=[wl, wr, wo]) is True
+                    assert sw.candidates == [wl], [
+                        x.name for x in sw.candidates
+                    ]
+                    shown = sw.popup.shown
+                    grid_kw = sw.popup.kwargs
+                    assert "centered" not in shown, shown
+                    abs_x = shown["x"] + sright.x
+                    abs_y = shown["y"] + sright.y
+                    assert abs_x == (1920 - grid_kw["width"]) // 2, shown
+                    assert abs_y == (1080 - grid_kw["height"]) // 2, shown
+                    union_after = ordered_candidates(
+                        qps, current=wl, mru=[wl, wr, wo], all_monitors=True
+                    )
+                    assert union_after == union_got, [
+                        x.name for x in union_after
+                    ]
+                finally:
+                    sw.cancel()
             finally:
                 globals()["_pointer_root_xy"] = orig_pointer_root_xy
     finally:
@@ -2068,6 +2182,7 @@ def _self_test():
         globals()["focus_window"] = orig_focus
         _MRU[:] = mru_before
 
+    _THUMB_DISK_CLEANED[0] = orig_disk_cleaned
     print("switcher self-test: ok")
 
 

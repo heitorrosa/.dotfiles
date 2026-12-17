@@ -1,11 +1,15 @@
 configuration {
-    /* T74 unified PowerToys Run-style launcher (Alt+Space/Win+R -> rofi -show combi):
-       one query merges powertoys-run (calc/time/unit/web/URL/file fallback via quick-actions),
-       drun apps, window titles and files. Ctrl+Tab still cycles all modes. */
+    /* T74/T89/T138 unified PowerToys Run-style launcher (Win+R -> rofi -show combi):
+       one query merges powertoys-run (calc =, shell >, uuid/hash/base64 values, systemctl
+       services, VS Code workspaces, terminal profiles, Windows settings (lxqt/pavucontrol), time/unit/web/URL/file
+       fallback via quick-actions), drun apps, window titles and files.
+       No mode title/header and no mode cycling (Ctrl+Tab, Shift+Left/Right are unbound);
+       entry text editing uses rofi's built-in bindings (Ctrl+A/E/U/K/W, Alt+B/F, ...). */
     modes: "combi,drun,run,files,quick-actions,window";
     combi-modes: "powertoys-run,drun,window,files";
-    combi-hide-mode-prefix: true;
-    display-combi: "PowerToys Run";
+    combi-display-format: "{text}";
+    kb-mode-next: "";
+    kb-mode-previous: "";
     show-icons: true;
     icon-theme: "Adwaita";
     font: "JetBrainsMono Nerd Font 11";

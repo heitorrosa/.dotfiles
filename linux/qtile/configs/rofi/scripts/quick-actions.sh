@@ -9,6 +9,13 @@
 #   time / date / ...   time, date, unix epoch and format queries; shown as rows
 #   ? query / web query  open DuckDuckGo search via xdg-open
 #   http(s)://...      open URL via xdg-open
+#   > command          shell command mode; requires selecting the confirm row before running
+#   uuid/hash <text>   value generator (uuid/guid, md5/sha1/sha224/sha256/sha384/sha512, hash <algo> <text>)
+#   base64 <text>      base64 encode; base64d <text> or base64 -d <text> decode (rows copy on select)
+#   service <query>    systemd unit lookup; service status|start|stop|restart <unit> (mutations confirm)
+#   code/ws <query>    VS Code workspaces from workspaceStorage (opens code, else xdg-open)
+#   terminal <query>   installed terminal profiles (kitty, alacritty, konsole, foot, xterm)
+#   settings <query>   Windows settings shortcuts; ms-settings:<key> aliases (lxqt/pavucontrol/etc.)
 #   file/empty query   fd/plocate/locate search, else scripts/files.sh list/select
 # Missing python3/xdg-open degrades to a visible row; no rofi-calc/rofi-emoji required.
 set -u
@@ -912,6 +919,417 @@ is_url() {
   return 1
 }
 
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+sanitize_row() {
+  local s="$1"
+  s="${s//$'\n'/ }"
+  s="${s//$'\r'/ }"
+  s="${s//$'\t'/ }"
+  printf '%s' "$s"
+}
+
+launch_detached() {
+  if command -v nohup >/dev/null 2>&1; then
+    nohup "$@" >/dev/null 2>&1 </dev/null &
+  else
+    "$@" >/dev/null 2>&1 </dev/null &
+  fi
+}
+
+copy_clipboard() {
+  local text="$1"
+  if command -v xclip >/dev/null 2>&1; then
+    printf '%s' "$text" | xclip -selection clipboard >/dev/null 2>&1 || true
+  elif command -v xsel >/dev/null 2>&1; then
+    printf '%s' "$text" | xsel --clipboard --input >/dev/null 2>&1 || true
+  elif command -v wl-copy >/dev/null 2>&1; then
+    printf '%s' "$text" | wl-copy >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
+value_generator() {
+  local q="$1" kind="" payload="" value=""
+  case "$q" in
+    [Uu][Uu][Ii][Dd]|[Gg][Uu][Ii][Dd])
+      kind="uuid" ;;
+    [Hh][Aa][Ss][Hh]\ *)
+      kind="hash"; payload="$(trim "${q#* }")" ;;
+    [Mm][Dd]5\ *|[Ss][Hh][Aa]1\ *|[Ss][Hh][Aa]224\ *|[Ss][Hh][Aa]256\ *|[Ss][Hh][Aa]384\ *|[Ss][Hh][Aa]512\ *)
+      kind="hash"; payload="$q" ;;
+    [Bb][Aa][Ss][Ee]64[Dd]\ *|[Bb]64[Dd]\ *|[Uu][Nn][Bb][Aa][Ss][Ee]64\ *)
+      kind="base64d"; payload="$(trim "${q#* }")" ;;
+    [Bb][Aa][Ss][Ee]64\ *|[Bb]64\ *)
+      kind="base64"; payload="$(trim "${q#* }")" ;;
+    *) return 1 ;;
+  esac
+  emit_prompt
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'Value generator unavailable: python3 not found\n'
+    return 0
+  fi
+  value="$(python3 - "$kind" "$payload" <<'PY' 2>/dev/null
+import base64
+import hashlib
+import sys
+import uuid
+
+kind, arg = sys.argv[1], sys.argv[2]
+try:
+    if kind == "uuid":
+        print(uuid.uuid4())
+    elif kind == "hash":
+        parts = arg.split(None, 1)
+        if len(parts) != 2 or not parts[1]:
+            print("ERR: usage: hash <md5|sha1|sha224|sha256|sha384|sha512> <text>")
+        else:
+            algo = parts[0].lower()
+            if algo not in ("md5", "sha1", "sha224", "sha256", "sha384", "sha512"):
+                print("ERR: unsupported hash algorithm " + algo)
+            else:
+                print(hashlib.new(algo, parts[1].encode()).hexdigest())
+    elif kind in ("base64", "base64d"):
+        text = arg
+        decode = kind == "base64d"
+        if text.startswith(("-d ", "--decode ")):
+            decode = True
+            text = text.split(None, 1)[1] if " " in text else ""
+        elif text.startswith(("-e ", "--encode ")):
+            decode = False
+            text = text.split(None, 1)[1] if " " in text else ""
+        if not text:
+            print("ERR: usage: base64 <text> | base64d <text>")
+        elif decode:
+            print(base64.b64decode(text, validate=True).decode("utf-8"))
+        else:
+            print(base64.b64encode(text.encode()).decode("ascii"))
+except Exception:
+    print("ERR: invalid input")
+PY
+)"
+  case "$value" in
+    ERR:*) printf 'Value generator error: %s\n' "${value#ERR:}" ;;
+    "") printf 'Value generator error: evaluation failed\n' ;;
+    *) printf '= %s\n' "$(sanitize_row "$value")" ;;
+  esac
+  return 0
+}
+
+shell_mode() {
+  local cmd
+  cmd="$(trim "$1")"
+  emit_prompt
+  if [ -z "$cmd" ]; then
+    printf 'Shell: type a command after >\n'
+    return 0
+  fi
+  cmd="$(sanitize_row "$cmd")"
+  printf 'Cancel: do not run\n'
+  printf 'CONFIRM-SHELL: %s\n' "$cmd"
+}
+
+is_valid_unit() {
+  local u="$1"
+  [ -n "$u" ] && [ "${#u}" -le 128 ] || return 1
+  case "$u" in
+    -*) return 1 ;;
+  esac
+  case "$u" in
+    *[!A-Za-z0-9_.@:-]*) return 1 ;;
+  esac
+  return 0
+}
+
+service_lookup() {
+  local needle="${1,,}" line unit state found=0
+  emit_prompt
+  if ! command -v systemctl >/dev/null 2>&1; then
+    printf 'Service unavailable: systemctl not found\n'
+    return 0
+  fi
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    unit="${line%% *}"
+    state="${line#* }"
+    state="${state%% *}"
+    [ -n "$unit" ] || continue
+    case "${unit,,}" in
+      *"$needle"*) ;;
+      *) continue ;;
+    esac
+    printf 'service: %s (%s)\n' "$unit" "${state:-unknown}"
+    found=$((found + 1))
+    [ "$found" -lt 50 ] || break
+  done < <(systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null)
+  if [ "$found" -eq 0 ]; then
+    printf 'No matching systemd services\n'
+  fi
+}
+
+service_status() {
+  local unit="$1" out
+  emit_prompt
+  if ! command -v systemctl >/dev/null 2>&1; then
+    printf 'Service unavailable: systemctl not found\n'
+    return 0
+  fi
+  out="$(systemctl show --no-pager --property=Id,Description,ActiveState,SubState,UnitFileState "$unit" 2>/dev/null | tr '\n' ' ')"
+  out="$(trim "$(sanitize_row "$out")")"
+  if [ -n "$out" ]; then
+    printf '= %s\n' "$out"
+  else
+    printf 'Service status unavailable for %s\n' "$unit"
+  fi
+}
+
+service_mode() {
+  local raw="$1" rest low action unit
+  case "${raw,,}" in
+    service\ *|svc\ *|unit\ *|systemctl\ *) ;;
+    service|svc|unit|systemctl)
+      emit_prompt
+      printf 'Service: service <query> or service start|stop|restart|status <unit>\n'
+      return 0 ;;
+    *) return 1 ;;
+  esac
+  rest="$(trim "${raw#* }")"
+  low="${rest,,}"
+  case "$low" in
+    'start '*|'stop '*|'restart '*|'status '*)
+      action="${low%% *}"
+      unit="$(trim "${rest#* }")"
+      if ! is_valid_unit "$unit"; then
+        emit_prompt
+        printf 'Service error: invalid unit name\n'
+        return 0
+      fi
+      if [ "$action" = "status" ]; then
+        service_status "$unit"
+      else
+        emit_prompt
+        printf 'Cancel: do not run systemctl %s %s\n' "$action" "$unit"
+        printf 'CONFIRM-SYSTEMCTL: %s %s\n' "$action" "$unit"
+      fi
+      return 0 ;;
+    start|stop|restart|status)
+      emit_prompt
+      printf 'Service: add a unit name after %s\n' "$low"
+      return 0 ;;
+  esac
+  service_lookup "$rest"
+  return 0
+}
+
+workspace_mode() {
+  local raw="$1" low rest="" out line
+  low="${raw,,}"
+  case "$low" in
+    code|ws|workspace|workspaces)
+      rest="" ;;
+    code\ *|ws\ *|workspace\ *|workspaces\ *)
+      rest="$(trim "${raw#* }")" ;;
+    *) return 1 ;;
+  esac
+  emit_prompt
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'VS Code workspaces unavailable: python3 not found\n'
+    return 0
+  fi
+  out="$(QA_WORKSPACE_QUERY="$rest" python3 - "$HOME" <<'PY' 2>/dev/null
+import json
+import os
+import sys
+import urllib.parse
+from pathlib import Path
+
+home = Path(sys.argv[1]).expanduser()
+query = os.environ.get("QA_WORKSPACE_QUERY", "").strip().lower()
+roots = [
+    home / ".config/Code/User/workspaceStorage",
+    home / ".config/Code - OSS/User/workspaceStorage",
+    home / ".config/VSCodium/User/workspaceStorage",
+]
+found = []
+seen = set()
+for root in roots:
+    if not root.is_dir():
+        continue
+    try:
+        entries = sorted(
+            root.iterdir(),
+            key=lambda p: p.stat().st_mtime if p.exists() else 0,
+            reverse=True,
+        )
+    except Exception:
+        continue
+    for entry in entries:
+        ws = entry / "workspace.json"
+        if not ws.is_file():
+            continue
+        try:
+            data = json.loads(ws.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        raw = data.get("folder") or data.get("workspace")
+        if not isinstance(raw, str):
+            continue
+        parsed = urllib.parse.urlparse(raw)
+        path = urllib.parse.unquote(parsed.path) if parsed.scheme == "file" else raw
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        if query and not all(tok in path.lower() for tok in query.split()):
+            continue
+        found.append(path)
+        if len(found) >= 20:
+            break
+    if len(found) >= 20:
+        break
+for path in found:
+    print(path)
+PY
+)"
+  if [ -z "$out" ]; then
+    printf 'No matching VS Code workspaces\n'
+    return 0
+  fi
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    printf 'VS Code: %s\n' "$(sanitize_row "$line")"
+  done <<< "$out"
+  return 0
+}
+
+terminal_mode() {
+  local raw="$1" low rest="" name found=0
+  low="${raw,,}"
+  case "$low" in
+    terminal|term|tty)
+      rest="" ;;
+    terminal\ *|term\ *|tty\ *)
+      rest="$(trim "${raw#* }")"; rest="${rest,,}" ;;
+    *) return 1 ;;
+  esac
+  emit_prompt
+  for name in kitty alacritty konsole foot xterm; do
+    case "$name" in
+      *"$rest"*) ;;
+      *) continue ;;
+    esac
+    command -v "$name" >/dev/null 2>&1 || continue
+    printf 'Terminal profile: %s\n' "$name"
+    found=$((found + 1))
+  done
+  if [ "$found" -eq 0 ]; then
+    printf 'No matching terminal profiles available\n'
+  fi
+  return 0
+}
+
+settings_id_for_query() {
+  local q="${1,,}"
+  case "$q" in
+    *wifi*|*wi-fi*|*wlan*|*wireless*) printf 'wifi' ;;
+    *display*|*screen*|*resolution*) printf 'display' ;;
+    *network*|*internet*|*ethernet*) printf 'network' ;;
+    *bluetooth*) printf 'bluetooth' ;;
+    *sound*|*audio*|*volume*) printf 'sound' ;;
+    *power*|*battery*|*sleep*) printf 'power' ;;
+    *keyboard*) printf 'keyboard' ;;
+    *appearance*|*personalization*|*theme*) printf 'appearance' ;;
+    *mouse*|*touchpad*|*pointer*) printf 'mouse' ;;
+    all|manager|about|settings) printf 'all' ;;
+    *) return 1 ;;
+  esac
+}
+
+settings_command() {
+  case "$1" in
+    display) printf 'lxqt-config-monitor' ;;
+    network) printf 'nm-connection-editor' ;;
+    wifi) printf 'nm-connection-editor' ;;
+    bluetooth) printf 'blueman-manager' ;;
+    sound) printf 'pavucontrol' ;;
+    power) printf 'lxqt-config' ;;
+    keyboard) printf 'lxqt-config-input' ;;
+    appearance) printf 'lxqt-config-appearance' ;;
+    mouse) printf 'lxqt-config-input' ;;
+    all) printf 'lxqt-config' ;;
+    *) return 1 ;;
+  esac
+}
+
+settings_label() {
+  case "$1" in
+    display) printf 'Display' ;;
+    network) printf 'Network' ;;
+    wifi) printf 'Wi-Fi' ;;
+    bluetooth) printf 'Bluetooth' ;;
+    sound) printf 'Sound' ;;
+    power) printf 'Power' ;;
+    keyboard) printf 'Keyboard' ;;
+    appearance) printf 'Appearance' ;;
+    mouse) printf 'Mouse & Touchpad' ;;
+    all) printf 'All Settings' ;;
+  esac
+}
+
+settings_row() {
+  local id="$1"
+  printf 'Settings: %s (%s)\n' "$id" "$(settings_label "$id")"
+}
+
+settings_mode() {
+  local raw="$1" low rest="" parsed id label found=0
+  low="${raw,,}"
+  case "$low" in
+    ms-settings:*)
+      parsed="${low#ms-settings:}"
+      parsed="${parsed%/}"
+      if id="$(settings_id_for_query "$parsed")"; then
+        emit_prompt
+        settings_row "$id"
+        return 0
+      fi
+      emit_prompt
+      printf 'Unknown Windows settings shortcut: %s\n' "$parsed"
+      return 0 ;;
+    settings|setting|win-settings)
+      rest="" ;;
+    settings\ *|setting\ *|win-settings\ *)
+      rest="$(trim "${raw#* }")"; rest="${rest,,}" ;;
+    *) return 1 ;;
+  esac
+  emit_prompt
+  for id in display network wifi bluetooth sound power keyboard appearance mouse all; do
+    label="$(settings_label "$id")"
+    if [ -n "$rest" ]; then
+      case "$id ${label,,}" in
+        *"$rest"*) ;;
+        *) continue ;;
+      esac
+    fi
+    settings_row "$id"
+    found=$((found + 1))
+  done
+  if [ "$found" -eq 0 ]; then
+    if id="$(settings_id_for_query "$rest")"; then
+      settings_row "$id"
+      found=1
+    fi
+  fi
+  if [ "$found" -eq 0 ]; then
+    printf 'No matching settings shortcuts\n'
+  fi
+  return 0
+}
+
 handle_query() {
   local q="$1"
   if [ -z "$q" ]; then
@@ -923,8 +1341,21 @@ handle_query() {
     '='*)
       calc "${q#=}"
       ;;
+    '>'*)
+      shell_mode "${q:1}"
+      ;;
     *)
-      if is_web_prefix "$q"; then
+      if service_mode "$q"; then
+        :
+      elif workspace_mode "$q"; then
+        :
+      elif terminal_mode "$q"; then
+        :
+      elif settings_mode "$q"; then
+        :
+      elif value_generator "$q"; then
+        :
+      elif is_web_prefix "$q"; then
         web_action "$(strip_web_prefix "$q")"
       elif is_url "$q"; then
         if ! open_url "$q"; then :; fi
@@ -958,7 +1389,63 @@ case "$retv" in
     selected="${arg:-$input}"
     case "$selected" in
       '') exit 0 ;;
-      '='*) exit 0 ;;
+      '='*)
+        copy_clipboard "${selected#= }"
+        exit 0
+        ;;
+      'CONFIRM-SHELL: '*)
+        cmd="${selected#CONFIRM-SHELL: }"
+        [ -n "$cmd" ] || exit 0
+        launch_detached bash -c "$cmd"
+        exit 0
+        ;;
+      'CONFIRM-SYSTEMCTL: '*)
+        rest="${selected#CONFIRM-SYSTEMCTL: }"
+        action="${rest%% *}"
+        unit="${rest#* }"
+        case "$action" in
+          start|stop|restart) ;;
+          *) exit 0 ;;
+        esac
+        if ! is_valid_unit "$unit"; then exit 0; fi
+        if command -v systemctl >/dev/null 2>&1; then
+          systemctl "$action" "$unit" >/dev/null 2>&1 || true
+        fi
+        exit 0
+        ;;
+      'VS Code: '*)
+        ws_path="${selected#VS Code: }"
+        [ -n "$ws_path" ] || exit 0
+        if command -v code >/dev/null 2>&1; then
+          launch_detached code "$ws_path"
+        elif command -v xdg-open >/dev/null 2>&1; then
+          launch_detached xdg-open "$ws_path"
+        fi
+        exit 0
+        ;;
+      'Terminal profile: '*)
+        name="${selected#Terminal profile: }"
+        case "$name" in
+          kitty|alacritty|konsole|foot|xterm) ;;
+          *) exit 0 ;;
+        esac
+        if command -v "$name" >/dev/null 2>&1; then
+          launch_detached "$name"
+        fi
+        exit 0
+        ;;
+      'Settings: '*)
+        rest="${selected#Settings: }"
+        id="${rest%% *}"
+        cmd="$(settings_command "$id" 2>/dev/null || true)"
+        [ -n "$cmd" ] || exit 0
+        if command -v "$cmd" >/dev/null 2>&1; then
+          launch_detached "$cmd"
+        elif command -v lxqt-config >/dev/null 2>&1; then
+          launch_detached lxqt-config
+        fi
+        exit 0
+        ;;
       *)
         if is_web_prefix "$selected"; then
           web_action "$(strip_web_prefix "$selected")"

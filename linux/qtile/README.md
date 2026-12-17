@@ -13,7 +13,7 @@ Documentation source-of-truth for the chosen lean X11 setup: **Qtile 0.37.1 X11 
 | Compositor | picom 13-2 | official `extra` |
 | Desktop + file manager | pcmanfm-qt 2.5.0-1 | official `extra` |
 | Terminal | kitty 0.51.1-1 | official `extra` (replaces qterminal) |
-| Launcher / Alt+Space drun | rofi 2.1.2-1 | official `extra` |
+| Launcher / Win+R drun | rofi 2.1.2-1 | official `extra` |
 | Notifications | dunst 1.13.2-3 | official `extra` (single notification owner) |
 | Settings center | lxqt-config 2.5.1-1 + lxqt-qtplugin 2.5.0-2 | official `extra` |
 | Volume/brightness | pactl/pavucontrol, brightnessctl 0.5.1-3 | official `extra` |
@@ -36,7 +36,7 @@ Documentation source-of-truth for the chosen lean X11 setup: **Qtile 0.37.1 X11 
 
 ## Repo layout
 
-This tree is the source of truth; `scripts/deploy.sh` copies the 31 mapped config and helper-script files into place (dry-run by default, `--apply` copies with backups under `~/.config/qtile-backups/<timestamp>`). See [scripts/README.md](scripts/README.md).
+This tree is the source of truth; `scripts/deploy.sh` copies the 34 mapped config and helper-script files into place (dry-run by default, `--apply` copies with backups under `~/.config/qtile-backups/<timestamp>`). See [scripts/README.md](scripts/README.md).
 
 | Repo path | Target home path |
 |---|---|
@@ -44,6 +44,8 @@ This tree is the source of truth; `scripts/deploy.sh` copies the 31 mapped confi
 | [dock.py](dock.py) | `~/.config/qtile/dock.py` |
 | [switcher.py](switcher.py) | `~/.config/qtile/switcher.py` |
 | [osd.py](osd.py) | `~/.config/qtile/osd.py` |
+| [mouse_spotlight.py](mouse_spotlight.py) | `~/.config/qtile/mouse_spotlight.py` |
+| [screen_ruler.py](screen_ruler.py) | `~/.config/qtile/screen_ruler.py` |
 | [configs/pcmanfm-qt/](configs/pcmanfm-qt/) | `~/.config/pcmanfm-qt/` (`default/settings.conf`) |
 | [configs/picom/](configs/picom/) | `~/.config/picom/` (`picom.conf`, fallback `picom-xrender.conf`) |
 | [configs/dunst/](configs/dunst/) | `~/.config/dunst/` (`dunstrc`) |

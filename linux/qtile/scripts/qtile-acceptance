@@ -1,0 +1,1638 @@
+#!/usr/bin/env bash
+# qtile-acceptance — lightweight, read-only Qtile session acceptance helper.
+# Prints process counts, key inspection commands, and PSS/RSS summary.
+# Changes nothing on the system.
+#
+# Additional benchmark harness modes (run `--help`): pss-run, pss-report,
+# bench, baseline, self-test. Default (no args) behavior is unchanged.
+set -uo pipefail
+
+if [ "${1:-}" = "--self-test" ]; then
+  shift
+  set -- self-test "$@"
+fi
+
+if [ "${#}" -eq 0 ] || [ "${1:-}" = "summary" ]; then
+  if [ "${1:-}" = "summary" ]; then shift; fi
+
+  echo "== Qtile session acceptance (read-only) =="
+  echo "date: $(date -Iseconds 2>/dev/null || date)"
+  echo "session: XDG_SESSION_DESKTOP=${XDG_SESSION_DESKTOP:-<unset>} XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-<unset>}"
+  echo
+
+  # Collect pids for a process label; fixed command/name checks only.
+  proc_pids() {
+    local name="$1"
+    case "$name" in
+      polkit-gnome) pgrep -f 'polkit-gnome-authentication-agent' 2>/dev/null || true ;;
+      *)            pgrep -x "$name" 2>/dev/null || true ;;
+    esac
+  }
+
+  echo "== Process counts =="
+  for name in qtile picom dunst xss-lock polkit-gnome xsettingsd pcmanfm-qt; do
+    mapfile -t pids < <(proc_pids "$name" | sort -n -u)
+    count="${#pids[@]}"
+    if [ "$count" -gt 0 ]; then
+      echo "$name: $count process(es) pids=${pids[*]}"
+    else
+      echo "$name: 0 process(es)"
+    fi
+    if [ "$count" -gt 1 ]; then
+      echo "  WARN: expected one $name instance"
+    fi
+  done
+  echo
+
+  echo "== Key commands (read-only; run in the live session) =="
+  cat <<'EOF'
+  qtile cmd-obj -o root -f status
+  qtile cmd-obj -o root -f display_kb
+  qtile cmd-obj -o cmd -f get_groups
+  xprop -root _NET_SUPPORTING_WM_CHECK
+  tail -n 50 ~/.local/share/qtile/qtile.log
+  tail -n 50 ~/.cache/picom.log
+EOF
+  echo
+
+  echo "== PSS/RSS summary =="
+  total=0
+  metric="PSS"
+  for name in qtile picom dunst xss-lock polkit-gnome xsettingsd pcmanfm-qt; do
+    while IFS= read -r pid; do
+      [ -n "$pid" ] || continue
+      comm="$(cat "/proc/$pid/comm" 2>/dev/null || ps -o comm= -p "$pid" 2>/dev/null | tr -d ' ')"
+      kb=""
+      if [ -r "/proc/$pid/smaps_rollup" ]; then
+        kb="$(awk '/^Pss:/{v=$2} END{print v}' "/proc/$pid/smaps_rollup" 2>/dev/null)"
+      fi
+      if [ -z "$kb" ] || [ "$kb" = "0" ]; then
+        kb="$(ps -o rss= -p "$pid" 2>/dev/null | tr -d ' ')"
+        metric="RSS (PSS unavailable)"
+      fi
+      [ -n "$kb" ] || kb=0
+      total=$((total + kb))
+      echo "$name pid=$pid comm=$comm ${kb} kB"
+    done < <(proc_pids "$name" | sort -n -u)
+  done
+  echo "TOTAL: ${total} kB ($metric), sampled from /proc/<pid>/smaps_rollup with ps RSS fallback"
+  exit 0
+fi
+
+# Benchmark harness + self-test (stdlib Python; optional libqtile/libX11/libXtst
+# only for live latency samples). Exports the script path for the self-test.
+export QTILE_ACCEPTANCE_SCRIPT="$0"
+exec python3 - "$@" <<'PY'
+from __future__ import annotations
+
+import argparse
+import ast
+import ctypes
+import ctypes.util
+import datetime
+import json
+import math
+import os
+import shlex
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+PROCESS_LABELS = (
+    "qtile", "picom", "dunst", "xss-lock", "polkit-gnome",
+    "xsettingsd", "pcmanfm-qt",
+)
+POLKIT_PATTERN = "polkit-gnome-authentication-agent"
+PSS_WARN_KB = 20 * 1024
+PSS_FAIL_KB = 100 * 1024
+GROWTH_LIMIT_KB_PER_MIN = 20 * 1024
+
+METRIC_ORDER = (
+    "total_pss_kb", "qtile_pss_kb", "picom_pss_kb", "pcmanfm_qt_pss_kb",
+    "dunst_pss_kb", "polkit_gnome_pss_kb", "xsettingsd_pss_kb", "xss_lock_pss_kb",
+    "total_cpu_pct", "total_wakeups_per_s", "growth_kb_per_min",
+    "launch_p95_ms", "alt_tab_p95_ms", "dock_hover_p95_ms",
+)
+METRIC_UNITS = {
+    **{m: "kB" for m in METRIC_ORDER if m.endswith("_pss_kb")},
+    "total_cpu_pct": "%",
+    "total_wakeups_per_s": "/s",
+    "growth_kb_per_min": "kB/min",
+    "launch_p95_ms": "ms",
+    "alt_tab_p95_ms": "ms",
+    "dock_hover_p95_ms": "ms",
+}
+
+
+class FreshLoginError(RuntimeError):
+    pass
+
+
+class ProtocolError(RuntimeError):
+    pass
+
+
+def default_state_dir() -> str:
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "state"
+    )
+    return os.path.join(base, "qtile-acceptance")
+
+
+def _read_text(path) -> str | None:
+    try:
+        return Path(path).read_text(errors="replace")
+    except OSError:
+        return None
+
+
+def _proc_int(path, key):
+    text = _read_text(path)
+    if text is None:
+        return None
+    for line in text.splitlines():
+        if line.startswith(key + ":"):
+            parts = line.split(":", 1)[1].split()
+            try:
+                return int(parts[0])
+            except (ValueError, IndexError):
+                return None
+    return None
+
+
+def proc_pids(label: str, proc_root: str = "/proc") -> list[int]:
+    base = Path(proc_root)
+    pids: list[int] = []
+    try:
+        entries = list(base.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if label == "polkit-gnome":
+            cmd = _read_text(entry / "cmdline")
+            if cmd and POLKIT_PATTERN in cmd.replace("\x00", " "):
+                pids.append(pid)
+        else:
+            comm = (_read_text(entry / "comm") or "").strip()
+            if comm == label:
+                pids.append(pid)
+    return sorted(set(pids))
+
+
+def parse_stat_ticks(pid: int, proc_root: str = "/proc") -> int | None:
+    text = _read_text(Path(proc_root) / str(pid) / "stat")
+    if text is None or ")" not in text:
+        return None
+    rest = text.rsplit(")", 1)[1].split()
+    if len(rest) < 13:
+        return None
+    try:
+        return int(rest[11]) + int(rest[12])  # utime + stime
+    except ValueError:
+        return None
+
+
+def parse_ctxt_switches(pid: int, proc_root: str = "/proc") -> tuple[int, int] | None:
+    path = Path(proc_root) / str(pid) / "status"
+    vol = _proc_int(path, "voluntary_ctxt_switches")
+    nonvol = _proc_int(path, "nonvoluntary_ctxt_switches")
+    if vol is None and nonvol is None:
+        return None
+    return (vol or 0, nonvol or 0)
+
+
+def parse_pss_kb(pid: int, proc_root: str = "/proc") -> tuple[int, str]:
+    rollup = _read_text(Path(proc_root) / str(pid) / "smaps_rollup")
+    if rollup is not None:
+        for line in rollup.splitlines():
+            if line.startswith("Pss:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    try:
+                        value = int(parts[1])
+                    except ValueError:
+                        break
+                    if value > 0:
+                        return value, "PSS"
+                    break
+    rss = _proc_int(Path(proc_root) / str(pid) / "status", "VmRSS")
+    if rss is not None:
+        return rss, "RSS"
+    return 0, "missing"
+
+
+def read_mem_available_kb(proc_root: str = "/proc") -> int:
+    value = _proc_int(Path(proc_root) / "meminfo", "MemAvailable")
+    return value if value is not None else 0
+
+
+def snapshot(proc_root: str = "/proc") -> dict:
+    per = {}
+    total_pss = 0
+    total_ticks = 0
+    total_ctxt = 0
+    rss_fallback = False
+    for label in PROCESS_LABELS:
+        pids = proc_pids(label, proc_root)
+        entries = []
+        label_pss = 0
+        label_ticks = 0
+        label_ctxt = 0
+        label_fallback = False
+        for pid in pids:
+            pss_kb, pss_metric = parse_pss_kb(pid, proc_root)
+            ticks = parse_stat_ticks(pid, proc_root)
+            ctxt = parse_ctxt_switches(pid, proc_root)
+            if ticks is None and ctxt is None and pss_metric == "missing":
+                continue
+            if pss_metric != "PSS":
+                label_fallback = True
+            entries.append({
+                "pid": pid,
+                "pss_kb": pss_kb,
+                "pss_metric": pss_metric,
+                "cpu_ticks": ticks or 0,
+                "ctxt_switches": sum(ctxt) if ctxt else 0,
+            })
+            label_pss += pss_kb
+            label_ticks += ticks or 0
+            label_ctxt += sum(ctxt) if ctxt else 0
+        if label_fallback:
+            rss_fallback = True
+        per[label] = {
+            "pids": [e["pid"] for e in entries],
+            "pss_kb": label_pss,
+            "rss_fallback": label_fallback,
+            "cpu_ticks": label_ticks,
+            "ctxt_switches": label_ctxt,
+            "entries": entries,
+        }
+        total_pss += label_pss
+        total_ticks += label_ticks
+        total_ctxt += label_ctxt
+    return {
+        "total_pss_kb": total_pss,
+        "pss_metric": "RSS (PSS unavailable)" if rss_fallback else "PSS",
+        "mem_available_kb": read_mem_available_kb(proc_root),
+        "cpu_ticks": total_ticks,
+        "ctxt_switches": total_ctxt,
+        "processes": per,
+    }
+
+
+def compute_delta(s0: dict, s1: dict, elapsed_s: float, clk_tck: int | None = None) -> dict:
+    if clk_tck is None:
+        clk_tck = os.sysconf("SC_CLK_TCK")
+    elapsed_s = max(float(elapsed_s), 1e-9)
+    per = {}
+    for label in PROCESS_LABELS:
+        a = s0["processes"].get(label, {})
+        b = s1["processes"].get(label, {})
+        d_pss = b.get("pss_kb", 0) - a.get("pss_kb", 0)
+        d_ticks = max(0, b.get("cpu_ticks", 0) - a.get("cpu_ticks", 0))
+        d_ctxt = max(0, b.get("ctxt_switches", 0) - a.get("ctxt_switches", 0))
+        cpu_s = d_ticks / float(clk_tck)
+        per[label] = {
+            "pids": b.get("pids", []),
+            "pss_kb": b.get("pss_kb", 0),
+            "growth_kb_per_min": d_pss * 60.0 / elapsed_s,
+            "cpu_s": cpu_s,
+            "cpu_pct": cpu_s / elapsed_s * 100.0,
+            "wakeups": d_ctxt,
+            "wakeups_per_s": d_ctxt / elapsed_s,
+        }
+    d_total_pss = s1["total_pss_kb"] - s0["total_pss_kb"]
+    total_ticks = max(0, s1.get("cpu_ticks", 0) - s0.get("cpu_ticks", 0))
+    total_ctxt = max(0, s1.get("ctxt_switches", 0) - s0.get("ctxt_switches", 0))
+    total_cpu_s = total_ticks / float(clk_tck)
+    return {
+        "elapsed_s": elapsed_s,
+        "growth_kb_per_min": d_total_pss * 60.0 / elapsed_s,
+        "cpu_pct_total": total_cpu_s / elapsed_s * 100.0,
+        "wakeups_per_s_total": total_ctxt / elapsed_s,
+        "processes": per,
+    }
+
+
+def session_key() -> tuple[str, bool]:
+    boot = (_read_text("/proc/sys/kernel/random/boot_id") or "unknown-boot").strip()
+    sid = os.environ.get("XDG_SESSION_ID", "").strip()
+    if not sid:
+        raw = (_read_text("/proc/self/sessionid") or "").strip()
+        if raw and raw not in ("0", "4294967295"):
+            sid = raw
+    if sid:
+        return f"{boot}:{sid}", True
+    return f"{boot}:nosession", False
+
+
+def now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def load_runs(state_dir: str) -> list[dict]:
+    runs_dir = Path(state_dir) / "runs"
+    if not runs_dir.is_dir():
+        return []
+    runs = []
+    for path in sorted(runs_dir.glob("*.json")):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ProtocolError(f"cannot read run {path}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ProtocolError(f"invalid run JSON: {path}")
+        data["_path"] = str(path)
+        runs.append(data)
+    runs.sort(key=lambda r: (str(r.get("captured_at", "")), str(r.get("_path", ""))))
+    return runs
+
+
+def save_run(state_dir: str, record: dict) -> Path:
+    runs_dir = Path(state_dir) / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    path = runs_dir / f"run-{stamp}.json"
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+    os.replace(tmp, path)
+    return path
+
+
+def capture_run(
+    settle_s: float,
+    growth_s: float,
+    state_dir: str,
+    label: str = "",
+    allow_same_session: bool = False,
+    proc_root: str = "/proc",
+    sleep_fn=time.sleep,
+    clock_fn=time.monotonic,
+) -> tuple[dict, Path]:
+    sleep_fn(float(settle_s))
+    s0 = snapshot(proc_root)
+    t0 = clock_fn()
+    sleep_fn(float(growth_s))
+    s1 = snapshot(proc_root)
+    elapsed = max(clock_fn() - t0, 1e-9)
+    delta = compute_delta(s0, s1, elapsed)
+    skey, reliable = session_key()
+    existing = load_runs(state_dir)
+    if reliable and not allow_same_session:
+        for old in existing:
+            if old.get("session_key") == skey:
+                raise FreshLoginError(
+                    "a run already exists for this login session "
+                    f"({skey}); log out/in before the next 60s sample "
+                    "(or use --allow-same-session for a non-protocol repeat)"
+                )
+    processes = {}
+    for label_name in PROCESS_LABELS:
+        idle = s0["processes"].get(label_name, {})
+        d = delta["processes"].get(label_name, {})
+        processes[label_name] = {
+            "pids": idle.get("pids", []),
+            "pss_kb": idle.get("pss_kb", 0),
+            "rss_fallback": bool(idle.get("rss_fallback", False)),
+            "growth_kb_per_min": d.get("growth_kb_per_min", 0.0),
+            "cpu_s": d.get("cpu_s", 0.0),
+            "cpu_pct": d.get("cpu_pct", 0.0),
+            "wakeups": d.get("wakeups", 0),
+            "wakeups_per_s": d.get("wakeups_per_s", 0.0),
+        }
+    record = {
+        "schema": 1,
+        "captured_at": now_iso(),
+        "label": label,
+        "session_key": skey,
+        "session_reliable": reliable,
+        "settle_s": float(settle_s),
+        "growth_s": float(growth_s),
+        "elapsed_s": delta["elapsed_s"],
+        "idle": {
+            "total_pss_kb": s0["total_pss_kb"],
+            "pss_metric": s0["pss_metric"],
+            "mem_available_kb": s0["mem_available_kb"],
+        },
+        "later": {
+            "total_pss_kb": s1["total_pss_kb"],
+            "mem_available_kb": s1["mem_available_kb"],
+        },
+        "growth_kb_per_min": delta["growth_kb_per_min"],
+        "cpu_pct_total": delta["cpu_pct_total"],
+        "wakeups_per_s_total": delta["wakeups_per_s_total"],
+        "processes": processes,
+    }
+    path = save_run(state_dir, record)
+    return record, path
+
+
+def fmt_num(value, digits: int = 3) -> str:
+    if value is None:
+        return "n/a"
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if abs(v - round(v)) < 1e-9 and abs(v) < 1e15:
+        return str(int(round(v)))
+    return f"{v:.{digits}f}"
+
+
+def fmt_ms(value) -> str:
+    return "n/a" if value is None else fmt_num(value) + "ms"
+
+
+def print_run_summary(record: dict, path: Path) -> None:
+    print("== qtile-acceptance pss-run ==")
+    print(f"sampled: {record['captured_at']}  settle={fmt_num(record['settle_s'])}s "
+          f"growth={fmt_num(record['growth_s'])}s")
+    print(f"{'process':<18} {'pids':<16} {'PSS kB':>9} {'CPU s':>8} {'CPU %':>7} {'wakeups/s':>10}")
+    for label in PROCESS_LABELS:
+        p = record["processes"][label]
+        if not p["pids"] and p["pss_kb"] == 0 and p["cpu_s"] == 0 and p["wakeups"] == 0:
+            continue
+        print(f"{label:<18} {','.join(map(str, p['pids'])) or '-':<16} "
+              f"{p['pss_kb']:>9} {fmt_num(p['cpu_s']):>8} {fmt_num(p['cpu_pct']):>7} "
+              f"{fmt_num(p['wakeups_per_s']):>10}")
+    print(f"TOTAL PSS: {record['idle']['total_pss_kb']} kB ({record['idle']['pss_metric']}), "
+          f"MemAvailable: {record['idle']['mem_available_kb']} kB, "
+          f"growth: {fmt_num(record['growth_kb_per_min'])} kB/min, "
+          f"CPU total: {fmt_num(record['cpu_pct_total'])}%, "
+          f"wakeups total: {fmt_num(record['wakeups_per_s_total'])}/s")
+    print(f"run saved: {path}")
+    if record["growth_kb_per_min"] > GROWTH_LIMIT_KB_PER_MIN:
+        print(f"WARN: PSS growth {fmt_num(record['growth_kb_per_min'])} kB/min exceeds "
+              f"{GROWTH_LIMIT_KB_PER_MIN} kB/min (20 MB/min)")
+    print("next: log out/in, close apps, wait 60s, run `qtile-acceptance pss-run` again "
+          "until 3 runs, then `qtile-acceptance pss-report`")
+
+
+def validate_protocol_runs(runs: list[dict]) -> list[dict]:
+    if len(runs) < 3:
+        raise ProtocolError(
+            f"need 3 fresh-login 3x60s runs; found {len(runs)} "
+            "(run `qtile-acceptance pss-run` after each fresh login)"
+        )
+    selected = runs[-3:]
+    for run in selected:
+        if float(run.get("settle_s", 0)) < 60 or float(run.get("growth_s", 0)) < 60:
+            raise ProtocolError(
+                f"run {run.get('captured_at')} used settle={run.get('settle_s')}s "
+                f"growth={run.get('growth_s')}s; protocol requires >=60s each"
+            )
+    reliable_keys = [
+        str(r.get("session_key", "")) for r in selected
+        if r.get("session_reliable", True)
+        and not str(r.get("session_key", "")).endswith(":nosession")
+    ]
+    if len(set(reliable_keys)) < len(reliable_keys):
+        raise ProtocolError("the 3 runs must come from 3 distinct fresh logins "
+                            "(duplicate session detected)")
+    return selected
+
+
+def median(values):
+    vals = [float(v) for v in values]
+    return statistics.median(vals) if vals else None
+
+
+def compute_current_metrics(runs: list[dict], bench: dict | None) -> dict:
+    metrics = {}
+    total_pss = median([r["idle"]["total_pss_kb"] for r in runs])
+    metrics["total_pss_kb"] = total_pss
+    for label in PROCESS_LABELS:
+        key = label.replace("-", "_") + "_pss_kb"
+        metrics[key] = median([
+            r["processes"].get(label, {}).get("pss_kb", 0) for r in runs
+        ])
+    metrics["total_cpu_pct"] = median([r["cpu_pct_total"] for r in runs])
+    metrics["total_wakeups_per_s"] = median([r["wakeups_per_s_total"] for r in runs])
+    metrics["growth_kb_per_min"] = median([r["growth_kb_per_min"] for r in runs])
+    if bench:
+        for name in ("launch", "alt_tab", "dock_hover"):
+            entry = bench.get("metrics", {}).get(name, {})
+            p95 = entry.get("p95_ms")
+            if entry.get("status") in ("OK", "WARN") and p95 is not None:
+                metrics[f"{name}_p95_ms"] = float(p95)
+    return metrics
+
+
+def freeze_limits(metric: str, value: float) -> tuple[float, float]:
+    value = float(value)
+    if metric == "growth_kb_per_min":
+        return float(GROWTH_LIMIT_KB_PER_MIN), float(GROWTH_LIMIT_KB_PER_MIN)
+    if metric.endswith("_pss_kb"):
+        return value + PSS_WARN_KB, value + PSS_FAIL_KB
+    if metric.endswith("_pct") or metric.endswith("_per_s"):
+        return value + max(0.5, value * 0.25), value + max(1.0, value * 0.5)
+    if metric.endswith("_ms"):
+        return value + max(2.0, value * 0.25), value + max(5.0, value * 0.5)
+    return value, value
+
+
+def build_baseline_rows(metrics: dict) -> dict:
+    rows = {}
+    for metric in METRIC_ORDER:
+        if metric not in metrics or metrics[metric] is None:
+            continue
+        value = float(metrics[metric])
+        warn, fail = freeze_limits(metric, value)
+        rows[metric] = {
+            "unit": METRIC_UNITS.get(metric, ""),
+            "frozen": value,
+            "warn_above": warn,
+            "fail_above": fail,
+        }
+    return rows
+
+
+def _tsv_num(value) -> str:
+    v = float(value)
+    return str(int(round(v))) if v.is_integer() else repr(v)
+
+
+def write_baseline(path: str, rows: dict, meta: dict) -> Path:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["# qtile-acceptance frozen baseline v1"]
+    for key in sorted(meta):
+        lines.append(f"# {key}={meta[key]}")
+    lines.append("metric\tunit\tfrozen\twarn_above\tfail_above")
+    for metric in METRIC_ORDER:
+        if metric not in rows:
+            continue
+        row = rows[metric]
+        lines.append("\t".join([
+            metric, str(row.get("unit", "")), _tsv_num(row["frozen"]),
+            _tsv_num(row["warn_above"]), _tsv_num(row["fail_above"]),
+        ]))
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_text("\n".join(lines) + "\n")
+    os.replace(tmp, target)
+    return target
+
+
+def read_baseline(path: str) -> tuple[dict, dict]:
+    p = Path(path)
+    if not p.is_file():
+        raise ProtocolError(f"baseline not found: {path}")
+    meta = {}
+    rows = {}
+    header_seen = False
+    for lineno, raw in enumerate(p.read_text().splitlines(), 1):
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            body = line.lstrip("# ").strip()
+            if "=" in body:
+                k, v = body.split("=", 1)
+                meta[k.strip()] = v.strip()
+            continue
+        parts = raw.split("\t")
+        if not header_seen:
+            if parts[:5] != ["metric", "unit", "frozen", "warn_above", "fail_above"]:
+                raise ProtocolError(f"{path}:{lineno}: invalid baseline header")
+            header_seen = True
+            continue
+        if len(parts) != 5:
+            raise ProtocolError(f"{path}:{lineno}: expected 5 tab-separated columns")
+        metric, unit = parts[0].strip(), parts[1].strip()
+        try:
+            rows[metric] = {
+                "unit": unit,
+                "frozen": float(parts[2]),
+                "warn_above": float(parts[3]),
+                "fail_above": float(parts[4]),
+            }
+        except ValueError as exc:
+            raise ProtocolError(f"{path}:{lineno}: invalid number") from exc
+    if not header_seen:
+        raise ProtocolError(f"{path}: missing baseline header")
+    return meta, rows
+
+
+def classify(value, warn_above, fail_above) -> str:
+    value = float(value)
+    if value > float(fail_above):
+        return "FAIL"
+    if value > float(warn_above):
+        return "WARN"
+    return "PASS"
+
+
+def compare_metrics(current: dict, baseline: dict) -> list[dict]:
+    rows = []
+    for metric in METRIC_ORDER:
+        if metric not in current and metric not in baseline:
+            continue
+        cur = current.get(metric)
+        base = baseline.get(metric)
+        row = {
+            "metric": metric,
+            "unit": METRIC_UNITS.get(metric) or (base or {}).get("unit", ""),
+            "current": cur,
+            "frozen": base["frozen"] if base else None,
+            "warn_above": base["warn_above"] if base else None,
+            "fail_above": base["fail_above"] if base else None,
+            "delta": (cur - base["frozen"]) if (cur is not None and base) else None,
+        }
+        if base is None:
+            row["status"] = "UNFROZEN"
+        elif cur is None:
+            row["status"] = "SKIP"
+        else:
+            row["status"] = classify(cur, base["warn_above"], base["fail_above"])
+        rows.append(row)
+    return rows
+
+
+def overall_status(rows: list[dict]) -> str:
+    statuses = [r["status"] for r in rows]
+    if any(s == "FAIL" for s in statuses):
+        return "FAIL"
+    if any(s == "WARN" for s in statuses):
+        return "WARN"
+    if any(s == "PASS" for s in statuses):
+        return "PASS"
+    return "NO BASELINE"
+
+
+def print_report_table(rows: list[dict], baseline_present: bool) -> None:
+    if baseline_present:
+        print(f"{'metric':<22} {'current':>12} {'frozen':>12} {'delta':>10} {'status':>8}")
+        print("-" * 68)
+        for row in rows:
+            print(f"{row['metric']:<22} {fmt_num(row['current']):>12} "
+                  f"{fmt_num(row['frozen']):>12} {fmt_num(row['delta']):>10} "
+                  f"{row['status']:>8}")
+    else:
+        print(f"{'metric':<22} {'current':>12} {'status':>12}")
+        print("-" * 48)
+        for row in rows:
+            print(f"{row['metric']:<22} {fmt_num(row['current']):>12} {'UNFROZEN':>12}")
+
+
+def load_bench_optional(state_dir: str) -> dict | None:
+    path = Path(state_dir) / "bench.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ProtocolError(f"cannot read bench {path}: {exc}") from exc
+    return data if isinstance(data, dict) else None
+
+
+# --- latency benchmark helpers -------------------------------------------------
+
+def percentile_p95(values_ms: list[float]) -> float | None:
+    if not values_ms:
+        return None
+    vals = sorted(float(v) for v in values_ms)
+    rank = max(1, math.ceil(0.95 * len(vals)))
+    return vals[rank - 1]
+
+
+def percentile_p50(values_ms: list[float]) -> float | None:
+    if not values_ms:
+        return None
+    return float(statistics.median(float(v) for v in values_ms))
+
+
+def finalize_metric(samples: list[float], failures: list[str],
+                    requested: int, skip_reason: str | None = None) -> dict:
+    if skip_reason:
+        return {
+            "status": "SKIP", "reason": skip_reason, "samples": 0,
+            "failures": [], "samples_ms": [], "p50_ms": None,
+            "p95_ms": None, "max_ms": None,
+        }
+    rounded = [round(float(s), 3) for s in samples]
+    if not rounded:
+        return {
+            "status": "FAIL" if failures else "SKIP",
+            "reason": failures[0] if failures else "no samples collected",
+            "samples": 0, "failures": failures, "samples_ms": [],
+            "p50_ms": None, "p95_ms": None, "max_ms": None,
+        }
+    return {
+        "status": "WARN" if failures else "OK",
+        "reason": "" if not failures else f"{len(failures)}/{requested} samples failed",
+        "samples": len(rounded),
+        "failures": failures,
+        "samples_ms": rounded,
+        "p50_ms": round(percentile_p50(rounded), 3),
+        "p95_ms": round(percentile_p95(rounded), 3),
+        "max_ms": round(max(rounded), 3),
+    }
+
+
+class _XWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int), ("y", ctypes.c_int),
+        ("width", ctypes.c_int), ("height", ctypes.c_int),
+        ("border_width", ctypes.c_int), ("depth", ctypes.c_int),
+        ("visual", ctypes.c_void_p), ("root", ctypes.c_ulong),
+        ("c_class", ctypes.c_int), ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int), ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong), ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int), ("colormap", ctypes.c_ulong),
+        ("map_installed", ctypes.c_int), ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long), ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long), ("override_redirect", ctypes.c_int),
+        ("screen", ctypes.c_void_p),
+    ]
+
+
+class X11Helper:
+    def __init__(self) -> None:
+        x11_name = ctypes.util.find_library("X11") or "libX11.so.6"
+        xtst_name = ctypes.util.find_library("Xtst") or "libXtst.so.6"
+        self.x11 = ctypes.CDLL(x11_name)
+        self.xtst = ctypes.CDLL(xtst_name)
+        c = ctypes
+        self.x11.XOpenDisplay.argtypes = [c.c_char_p]
+        self.x11.XOpenDisplay.restype = c.c_void_p
+        self.x11.XCloseDisplay.argtypes = [c.c_void_p]
+        self.x11.XCloseDisplay.restype = c.c_int
+        self.x11.XDefaultRootWindow.argtypes = [c.c_void_p]
+        self.x11.XDefaultRootWindow.restype = c.c_ulong
+        self.x11.XSync.argtypes = [c.c_void_p, c.c_int]
+        self.x11.XSync.restype = c.c_int
+        self.x11.XKeysymToKeycode.argtypes = [c.c_void_p, c.c_ulong]
+        self.x11.XKeysymToKeycode.restype = c.c_ubyte
+        self.x11.XFree.argtypes = [c.c_void_p]
+        self.x11.XFree.restype = c.c_int
+        self.x11.XQueryTree.argtypes = [
+            c.c_void_p, c.c_ulong, c.POINTER(c.c_ulong),
+            c.POINTER(c.c_ulong), c.POINTER(c.POINTER(c.c_ulong)),
+            c.POINTER(c.c_uint),
+        ]
+        self.x11.XQueryTree.restype = c.c_int
+        self.x11.XGetWindowAttributes.argtypes = [
+            c.c_void_p, c.c_ulong, c.POINTER(_XWindowAttributes),
+        ]
+        self.x11.XGetWindowAttributes.restype = c.c_int
+        self.x11.XQueryPointer.argtypes = [
+            c.c_void_p, c.c_ulong,
+            c.POINTER(c.c_ulong), c.POINTER(c.c_ulong),
+            c.POINTER(c.c_int), c.POINTER(c.c_int),
+            c.POINTER(c.c_int), c.POINTER(c.c_int), c.POINTER(c.c_uint),
+        ]
+        self.x11.XQueryPointer.restype = c.c_int
+        self.xtst.XTestQueryExtension.argtypes = [
+            c.c_void_p, c.POINTER(c.c_int), c.POINTER(c.c_int),
+            c.POINTER(c.c_int), c.POINTER(c.c_int),
+        ]
+        self.xtst.XTestQueryExtension.restype = c.c_int
+        self.xtst.XTestFakeMotionEvent.argtypes = [
+            c.c_void_p, c.c_int, c.c_int, c.c_int, c.c_ulong,
+        ]
+        self.xtst.XTestFakeMotionEvent.restype = c.c_int
+        self.xtst.XTestFakeKeyEvent.argtypes = [
+            c.c_void_p, c.c_uint, c.c_int, c.c_ulong,
+        ]
+        self.xtst.XTestFakeKeyEvent.restype = c.c_int
+        self.dpy = self.x11.XOpenDisplay(None)
+        if not self.dpy:
+            raise RuntimeError("cannot open X display")
+        ev, er, maj, minr = c.c_int(), c.c_int(), c.c_int(), c.c_int()
+        if not self.xtst.XTestQueryExtension(
+            self.dpy, c.byref(ev), c.byref(er), c.byref(maj), c.byref(minr)
+        ):
+            self.close()
+            raise RuntimeError("XTEST extension unavailable")
+        self.root = self.x11.XDefaultRootWindow(self.dpy)
+        self._keycodes = {}
+
+    def close(self) -> None:
+        if getattr(self, "dpy", None):
+            try:
+                self.x11.XCloseDisplay(self.dpy)
+            finally:
+                self.dpy = None
+
+    def _keycode(self, keysym: int) -> int:
+        code = self._keycodes.get(keysym)
+        if code is None:
+            code = int(self.x11.XKeysymToKeycode(self.dpy, keysym))
+            if not code:
+                raise RuntimeError(f"no keycode for keysym {keysym}")
+            self._keycodes[keysym] = code
+        return code
+
+    def key(self, keysym: int, press: bool) -> None:
+        code = self._keycode(keysym)
+        if not self.xtst.XTestFakeKeyEvent(self.dpy, code, 1 if press else 0, 0):
+            raise RuntimeError("XTestFakeKeyEvent failed")
+        self.x11.XSync(self.dpy, 0)
+
+    def move(self, x: int, y: int) -> None:
+        if not self.xtst.XTestFakeMotionEvent(self.dpy, -1, int(x), int(y), 0):
+            raise RuntimeError("XTestFakeMotionEvent failed")
+        self.x11.XSync(self.dpy, 0)
+
+    def pointer(self) -> tuple[int, int]:
+        c = ctypes
+        root_ret, child_ret = c.c_ulong(), c.c_ulong()
+        rx, ry, wx, wy = c.c_int(), c.c_int(), c.c_int(), c.c_int()
+        mask = c.c_uint()
+        if not self.x11.XQueryPointer(
+            self.dpy, self.root, c.byref(root_ret), c.byref(child_ret),
+            c.byref(rx), c.byref(ry), c.byref(wx), c.byref(wy), c.byref(mask)
+        ):
+            raise RuntimeError("XQueryPointer failed")
+        return int(rx.value), int(ry.value)
+
+    def mapped_windows(self) -> set[int]:
+        c = ctypes
+        root_ret, parent_ret = c.c_ulong(), c.c_ulong()
+        children = c.POINTER(c.c_ulong)()
+        nchildren = c.c_uint()
+        if not self.x11.XQueryTree(
+            self.dpy, self.root, c.byref(root_ret), c.byref(parent_ret),
+            c.byref(children), c.byref(nchildren)
+        ):
+            raise RuntimeError("XQueryTree failed")
+        result = set()
+        attrs = _XWindowAttributes()
+        try:
+            for i in range(nchildren.value):
+                wid = int(children[i])
+                if (self.x11.XGetWindowAttributes(self.dpy, wid, c.byref(attrs))
+                        and attrs.map_state == 2):
+                    result.add(wid)
+        finally:
+            if children:
+                self.x11.XFree(children)
+        return result
+
+
+def _qtile_client():
+    from libqtile.command.client import CommandClient
+    return CommandClient()
+
+
+def _internal_windows(client) -> set[int]:
+    return {int(w["id"]) for w in client.call("internal_windows")}
+
+
+def _terminate_process(proc) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=1.0)
+    except Exception:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+
+
+def bench_launch(args, x11: X11Helper) -> dict:
+    cmd = shlex.split(args.launch_cmd)
+    if not cmd:
+        return finalize_metric([], [], args.samples,
+                               "--launch-cmd is empty")
+    if not shutil.which(cmd[0]):
+        return finalize_metric([], [], args.samples,
+                               f"launch command not found: {cmd[0]}")
+    if cmd[0] == "rofi":
+        try:
+            for pid in proc_pids("rofi", "/proc"):
+                return finalize_metric([], [], args.samples,
+                                       "rofi already running")
+        except Exception:
+            pass
+    samples, failures = [], []
+    for _ in range(args.samples):
+        proc = None
+        new_ids = set()
+        try:
+            before = x11.mapped_windows()
+            t0 = time.perf_counter()
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+            deadline = t0 + 15.0
+            while time.perf_counter() < deadline:
+                diff = x11.mapped_windows() - before
+                if diff:
+                    new_ids = diff
+                    samples.append((time.perf_counter() - t0) * 1000.0)
+                    break
+                if proc.poll() is not None:
+                    diff = x11.mapped_windows() - before
+                    if diff:
+                        new_ids = diff
+                        samples.append((time.perf_counter() - t0) * 1000.0)
+                    else:
+                        failures.append("launch command exited before a mapped window appeared")
+                    break
+                time.sleep(0.002)
+            else:
+                failures.append("launch timed out waiting for a mapped window (15s)")
+        except Exception as exc:
+            failures.append(f"launch sample error: {exc}")
+        finally:
+            if proc is not None:
+                _terminate_process(proc)
+            if new_ids:
+                deadline = time.perf_counter() + 2.0
+                while time.perf_counter() < deadline:
+                    try:
+                        if not (new_ids & x11.mapped_windows()):
+                            break
+                    except Exception:
+                        break
+                    time.sleep(0.02)
+            time.sleep(0.05)
+    return finalize_metric(samples, failures, args.samples)
+
+
+def bench_alt_tab(args, x11: X11Helper, client) -> dict:
+    try:
+        windows = client.call("windows")
+        count = len(windows)
+    except Exception as exc:
+        return finalize_metric([], [], args.samples,
+                               f"Qtile IPC unavailable: {exc}")
+    try:
+        raw = client.call(
+            "eval",
+            "len([w for w in self.windows_map.values() "
+            "if getattr(w, 'group', None) is not None "
+            "and w.group.name == self.current_screen.group.name])",
+        )
+        count = int(ast.literal_eval(raw))
+    except Exception:
+        pass
+    if count < 2:
+        return finalize_metric([], [], args.samples,
+                               f"need >=2 windows in current group, found {count}")
+    ALT_L, TAB, ESCAPE = 0xFFE9, 0xFF09, 0xFF1B
+    samples, failures = [], []
+    try:
+        x11._keycode(ALT_L)
+        x11._keycode(TAB)
+        x11._keycode(ESCAPE)
+    except Exception as exc:
+        return finalize_metric([], [], args.samples,
+                               f"XTEST keycode unavailable: {exc}")
+    for _ in range(args.samples):
+        new_id = None
+        latency = None
+        keys_down = set()
+        try:
+            base = _internal_windows(client)
+            x11.key(ALT_L, True)
+            keys_down.add(ALT_L)
+            t0 = time.perf_counter()
+            x11.key(TAB, True)
+            keys_down.add(TAB)
+            x11.key(TAB, False)
+            keys_down.discard(TAB)
+            deadline = t0 + 2.0
+            while time.perf_counter() < deadline:
+                diff = _internal_windows(client) - base
+                if diff:
+                    new_id = min(diff)
+                    latency = (time.perf_counter() - t0) * 1000.0
+                    break
+                time.sleep(0.001)
+            if latency is not None:
+                samples.append(latency)
+            else:
+                failures.append("Alt+Tab popup not detected within 2s")
+            # Cancel while Alt is still held so release cannot commit unexpectedly.
+            x11.key(ESCAPE, True)
+            keys_down.add(ESCAPE)
+            deadline = time.perf_counter() + 0.6
+            while time.perf_counter() < deadline:
+                try:
+                    ids = _internal_windows(client)
+                except Exception:
+                    break
+                if new_id is None or new_id not in ids:
+                    break
+                time.sleep(0.02)
+            time.sleep(0.03)
+        except Exception as exc:
+            failures.append(f"Alt+Tab sample error: {exc}")
+            try:
+                x11.key(ESCAPE, True)
+                keys_down.add(ESCAPE)
+            except Exception:
+                pass
+            time.sleep(0.1)
+        finally:
+            for keysym in (ESCAPE, TAB, ALT_L):
+                if keysym in keys_down or keysym in (ESCAPE, ALT_L):
+                    try:
+                        x11.key(keysym, False)
+                    except Exception:
+                        pass
+            time.sleep(0.05)
+    return finalize_metric(samples, failures, args.samples)
+
+
+def _dock_preview_target(client) -> tuple[int, int] | None:
+    expr = (
+        "[(s.index, w.bar.x + w.offsetx, w.bar.y + w.offsety, "
+        "[(sl['cx'], sl['cy']) for sl in w._compute_slots() "
+        "if getattr(sl['item'], 'kind', None) != 'volume' and "
+        "bool(getattr(sl['item'], 'windows', None))]) "
+        "for s in self.screens if getattr(s, 'bottom', None) is not None "
+        "for w in s.bottom.widgets if type(w).__name__ == 'DockWidget' "
+        "and bool(getattr(w, 'preview_enabled', True))]"
+    )
+    raw = client.call("eval", expr)
+    data = ast.literal_eval(raw)
+    targets = []
+    for screen_index, wx, wy, slots in data or []:
+        if slots:
+            cx, cy = slots[0]
+            targets.append((int(screen_index), int(wx + cx), int(wy + cy)))
+    if not targets:
+        return None
+    targets.sort()
+    return targets[0][1], targets[0][2]
+
+
+def bench_dock_hover(args, x11: X11Helper, client) -> dict:
+    try:
+        target = _dock_preview_target(client)
+    except Exception as exc:
+        return finalize_metric([], [], args.samples,
+                               f"DockWidget probe unavailable: {exc}")
+    if target is None:
+        return finalize_metric([], [], args.samples,
+                               "no dock window item with preview enabled")
+    px, py = target
+    try:
+        original = x11.pointer()
+    except Exception as exc:
+        return finalize_metric([], [], args.samples,
+                               f"pointer probe unavailable: {exc}")
+    away = original if max(abs(original[0] - px), abs(original[1] - py)) > 20 else (0, 0)
+    samples, failures = [], []
+    try:
+        try:
+            x11.move(*away)
+            time.sleep(0.15)
+        except Exception:
+            pass
+        for _ in range(args.samples):
+            new_id = None
+            latency = None
+            try:
+                base = _internal_windows(client)
+                t0 = time.perf_counter()
+                x11.move(px, py)
+                deadline = t0 + 2.0
+                while time.perf_counter() < deadline:
+                    diff = _internal_windows(client) - base
+                    if diff:
+                        new_id = min(diff)
+                        latency = (time.perf_counter() - t0) * 1000.0
+                        break
+                    time.sleep(0.002)
+                if latency is not None:
+                    samples.append(latency)
+                else:
+                    failures.append("dock hover preview not detected within 2s")
+            except Exception as exc:
+                failures.append(f"dock hover sample error: {exc}")
+            try:
+                x11.move(*away)
+                deadline = time.perf_counter() + 1.0
+                while time.perf_counter() < deadline:
+                    ids = _internal_windows(client)
+                    if new_id is None or new_id not in ids:
+                        break
+                    time.sleep(0.02)
+            except Exception:
+                pass
+            time.sleep(0.08)
+    finally:
+        try:
+            x11.move(*original)
+            time.sleep(0.1)
+        except Exception:
+            pass
+    return finalize_metric(samples, failures, args.samples)
+
+
+def cmd_bench(args) -> int:
+    if args.samples < 1:
+        print("error: --samples must be >= 1", file=sys.stderr)
+        return 2
+    result = {
+        "schema": 1,
+        "captured_at": now_iso(),
+        "samples_requested": args.samples,
+        "launch_cmd": args.launch_cmd,
+        "metrics": {},
+    }
+    x11 = None
+    x11_error = None
+    client = None
+    client_error = None
+    try:
+        try:
+            x11 = X11Helper()
+        except Exception as exc:
+            x11_error = str(exc)
+        try:
+            client = _qtile_client()
+        except Exception as exc:
+            client_error = str(exc)
+        metric_calls = {
+            "launch": lambda: (bench_launch(args, x11) if x11 is not None
+                               else finalize_metric([], [], args.samples,
+                                                    f"X11 unavailable: {x11_error}")),
+            "alt_tab": lambda: (
+                finalize_metric([], [], args.samples, f"X11 unavailable: {x11_error}")
+                if x11 is None else
+                finalize_metric([], [], args.samples, f"Qtile IPC unavailable: {client_error}")
+                if client is None else bench_alt_tab(args, x11, client)
+            ),
+            "dock_hover": lambda: (
+                finalize_metric([], [], args.samples, f"X11 unavailable: {x11_error}")
+                if x11 is None else
+                finalize_metric([], [], args.samples, f"Qtile IPC unavailable: {client_error}")
+                if client is None else bench_dock_hover(args, x11, client)
+            ),
+        }
+        skip_flags = {
+            "launch": args.skip_launch,
+            "alt_tab": args.skip_alt_tab,
+            "dock_hover": args.skip_dock_hover,
+        }
+        for name in ("launch", "alt_tab", "dock_hover"):
+            if skip_flags[name]:
+                result["metrics"][name] = finalize_metric(
+                    [], [], args.samples, f"--skip-{name.replace('_', '-')}"
+                )
+                continue
+            try:
+                result["metrics"][name] = metric_calls[name]()
+            except Exception as exc:
+                result["metrics"][name] = finalize_metric(
+                    [], [f"unexpected error: {exc}"], args.samples
+                )
+        state_dir = Path(args.state_dir)
+        state_dir.mkdir(parents=True, exist_ok=True)
+        path = state_dir / "bench.json"
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp, path)
+    finally:
+        if x11 is not None:
+            x11.close()
+    print("== qtile-acceptance latency benchmark (p95) ==")
+    print(f"samples requested: {args.samples}  launch_cmd: {args.launch_cmd}")
+    exit_code = 0
+    for name in ("launch", "alt_tab", "dock_hover"):
+        entry = result["metrics"][name]
+        print(f"{name:<12} status={entry['status']:<4} n={entry['samples']:<3} "
+              f"p50={fmt_ms(entry['p50_ms'])} p95={fmt_ms(entry['p95_ms'])} "
+              f"max={fmt_ms(entry['max_ms'])} failures={len(entry['failures'])}"
+              + (f"  reason={entry['reason']}" if entry.get("reason") else ""))
+        if entry["status"] == "FAIL":
+            exit_code = 1
+    print(f"saved: {Path(args.state_dir) / 'bench.json'}")
+    return exit_code
+
+
+def cmd_pss_report(args) -> int:
+    try:
+        runs = load_runs(args.state_dir)
+        selected = validate_protocol_runs(runs)
+        bench = load_bench_optional(args.state_dir)
+        current = compute_current_metrics(selected, bench)
+        baseline_path = args.baseline or str(
+            Path(args.state_dir) / "frozen-baseline.tsv"
+        )
+        if args.freeze_baseline:
+            if Path(baseline_path).exists() and not args.force:
+                raise ProtocolError(
+                    f"baseline exists: {baseline_path} (use --force to overwrite)"
+                )
+            max_growth = max(float(r["growth_kb_per_min"]) for r in selected)
+            if max_growth > GROWTH_LIMIT_KB_PER_MIN:
+                raise ProtocolError(
+                    f"refusing to freeze baseline: growth {fmt_num(max_growth)} kB/min "
+                    f"exceeds {GROWTH_LIMIT_KB_PER_MIN} kB/min (20 MB/min)"
+                )
+            rows_to_write = build_baseline_rows(current)
+            meta = {
+                "frozen_at": now_iso(),
+                "runs": str(len(selected)),
+                "settle_s": "60",
+                "growth_s": "60",
+            }
+            if args.xfce_pss_kb is not None:
+                meta["xfce_median_pss_kb"] = fmt_num(args.xfce_pss_kb)
+            write_baseline(baseline_path, rows_to_write, meta)
+            baseline = rows_to_write
+        else:
+            baseline = read_baseline(baseline_path)[1] if Path(baseline_path).exists() else None
+    except ProtocolError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print("== qtile-acceptance 3x60s fresh-login PSS report ==")
+    print(f"state: {args.state_dir}")
+    for run in selected:
+        print(f"run {run.get('captured_at')}  label={run.get('label', '') or '-'}  "
+              f"session={run.get('session_key', '?')}  "
+              f"total_pss={run['idle']['total_pss_kb']} kB  "
+              f"growth={fmt_num(run['growth_kb_per_min'])} kB/min  "
+              f"cpu={fmt_num(run['cpu_pct_total'])}%  "
+              f"wakeups={fmt_num(run['wakeups_per_s_total'])}/s")
+    max_growth = max(float(r["growth_kb_per_min"]) for r in selected)
+    med_mem = median([r["idle"]["mem_available_kb"] for r in selected])
+    print(f"median MemAvailable: {fmt_num(med_mem)} kB; "
+          f"max growth: {fmt_num(max_growth)} kB/min "
+          f"(limit {GROWTH_LIMIT_KB_PER_MIN} kB/min)")
+    if args.freeze_baseline:
+        print(f"frozen baseline written: {baseline_path}")
+    elif baseline is None:
+        print(f"baseline: not frozen ({baseline_path} missing)")
+    print()
+    rows = compare_metrics(current, baseline or {})
+    print_report_table(rows, baseline is not None)
+    overall = overall_status(rows) if baseline is not None else "NO BASELINE"
+    if max_growth > GROWTH_LIMIT_KB_PER_MIN:
+        print(f"FAIL: growth {fmt_num(max_growth)} kB/min exceeds 20 MB/min")
+        overall = "FAIL"
+    if args.xfce_pss_kb is not None:
+        xfce = float(args.xfce_pss_kb)
+        qtile_pss = float(current["total_pss_kb"])
+        if qtile_pss <= xfce:
+            status = "PASS"
+        elif qtile_pss > xfce + PSS_FAIL_KB:
+            status = "FAIL"
+        else:
+            status = "WARN"
+        print(f"XFCE median comparison: Qtile {fmt_num(qtile_pss)} kB vs XFCE "
+              f"{fmt_num(xfce)} kB -> {status}")
+        if status == "FAIL" or (status == "WARN" and overall == "PASS"):
+            overall = status
+    print(f"overall: {overall}")
+    return 1 if overall == "FAIL" else 0
+
+
+def cmd_pss_run(args) -> int:
+    if args.settle < 0 or args.growth < 0:
+        print("error: --settle and --growth must be >= 0", file=sys.stderr)
+        return 2
+    if args.settle < 60 or args.growth < 60:
+        print("warning: protocol requires 60s settle and 60s growth; "
+              "pss-report will reject shorter runs", file=sys.stderr)
+    try:
+        record, path = capture_run(
+            settle_s=args.settle, growth_s=args.growth,
+            state_dir=args.state_dir, label=args.label,
+            allow_same_session=args.allow_same_session,
+        )
+    except (FreshLoginError, ProtocolError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print_run_summary(record, path)
+    return 0
+
+
+def cmd_baseline(args) -> int:
+    path = args.baseline or str(Path(args.state_dir) / "frozen-baseline.tsv")
+    try:
+        meta, rows = read_baseline(path)
+    except ProtocolError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"== qtile-acceptance frozen baseline table ==")
+    print(f"path: {path}")
+    for key in sorted(meta):
+        print(f"{key}: {meta[key]}")
+    print(f"{'metric':<22} {'unit':<8} {'frozen':>12} {'warn_above':>12} {'fail_above':>12}")
+    print("-" * 70)
+    for metric in METRIC_ORDER:
+        if metric in rows:
+            row = rows[metric]
+            print(f"{metric:<22} {row['unit']:<8} {fmt_num(row['frozen']):>12} "
+                  f"{fmt_num(row['warn_above']):>12} {fmt_num(row['fail_above']):>12}")
+    return 0
+
+
+# --- self-test ----------------------------------------------------------------
+
+def _write_fixture_proc(root: Path, pid: int, comm: str, cmdline: str,
+                        pss_kb: int | None, vm_rss_kb: int,
+                        utime: int, stime: int, vol: int, nonvol: int) -> None:
+    d = root / str(pid)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "comm").write_text(comm + "\n")
+    (d / "cmdline").write_bytes(cmdline.encode() + b"\0")
+    rest = ["S"] + ["0"] * 19
+    rest[11] = str(utime)
+    rest[12] = str(stime)
+    (d / "stat").write_text(f"{pid} ({comm}) " + " ".join(rest) + "\n")
+    status = (
+        f"Name:\t{comm}\n"
+        f"State:\tS (sleeping)\n"
+        f"VmRSS:\t{vm_rss_kb} kB\n"
+        f"voluntary_ctxt_switches:\t{vol}\n"
+        f"nonvoluntary_ctxt_switches:\t{nonvol}\n"
+    )
+    (d / "status").write_text(status)
+    if pss_kb is not None:
+        (d / "smaps_rollup").write_text(
+            "00400000-00401000 r-xp 00000000 00:00 0\n"
+            f"Pss:            {pss_kb} kB\n"
+        )
+
+
+def self_test() -> int:
+    checks = 0
+
+    def check(cond, msg):
+        nonlocal checks
+        if not cond:
+            raise AssertionError(msg)
+        checks += 1
+
+    # p95 percentile (nearest-rank).
+    check(percentile_p95([]) is None, "empty p95 must be None")
+    check(percentile_p95([10, 20, 30]) == 30.0, "p95 nearest-rank for n=3")
+    check(percentile_p95(list(range(1, 101))) == 95.0, "p95 for 1..100 is 95")
+    check(percentile_p95([7] * 20) == 7.0, "p95 constant")
+    check(percentile_p50([1, 2, 3]) == 2.0, "p50 median")
+
+    tmp_base = "/tmp/opencode" if os.path.isdir("/tmp/opencode") else None
+    old_env = {k: os.environ.get(k) for k in ("XDG_SESSION_ID", "QTILE_ACCEPTANCE_SCRIPT")}
+    try:
+        with tempfile.TemporaryDirectory(prefix="qtile-acceptance-selftest-",
+                                         dir=tmp_base) as td:
+            root = Path(td) / "proc"
+            (root / "sys" / "kernel" / "random").mkdir(parents=True)
+            (root / "sys" / "kernel" / "random" / "boot_id").write_text("test-boot\n")
+            (root / "meminfo").write_text(
+                "MemTotal:       8000000 kB\n"
+                "MemAvailable:    123456 kB\n"
+            )
+            _write_fixture_proc(root, 101, "qtile", "qtile start",
+                                1000, 1200, 100, 50, 10, 5)
+            _write_fixture_proc(root, 102, "qtile", "qtile start",
+                                2000, 2100, 0, 0, 0, 0)
+            _write_fixture_proc(root, 201, "picom", "picom --config x",
+                                None, 400, 10, 5, 4, 1)
+            _write_fixture_proc(root, 301, "polkit-gnome-au",
+                                "polkit-gnome-authentication-agent-1",
+                                50, 60, 1, 1, 1, 0)
+            s0 = snapshot(str(root))
+            check(s0["total_pss_kb"] == 3450, f"total PSS expected 3450, got {s0['total_pss_kb']}")
+            check(s0["pss_metric"] == "RSS (PSS unavailable)", "RSS fallback flag")
+            check(s0["processes"]["qtile"]["pss_kb"] == 3000, "per-label PSS sum")
+            check(s0["processes"]["qtile"]["pids"] == [101, 102], "pid listing")
+            check(s0["processes"]["picom"]["pss_kb"] == 400, "RSS fallback value")
+            check(s0["processes"]["picom"]["rss_fallback"], "picom fallback marker")
+            check(s0["processes"]["polkit-gnome"]["pids"] == [301], "polkit cmdline match")
+            check(s0["mem_available_kb"] == 123456, "MemAvailable parse")
+
+            # Delta: qtile pid101 +500 PSS, +70 ticks, +60 wakeups over 60s.
+            _write_fixture_proc(root, 101, "qtile", "qtile start",
+                                1500, 1700, 160, 60, 70, 5)
+            s1 = snapshot(str(root))
+            d = compute_delta(s0, s1, 60.0)
+            clk = os.sysconf("SC_CLK_TCK")
+            check(abs(d["growth_kb_per_min"] - 500.0) < 1e-6,
+                  f"growth expected 500, got {d['growth_kb_per_min']}")
+            check(abs(d["cpu_pct_total"] - (70.0 / clk / 60.0 * 100.0)) < 1e-6,
+                  "CPU pct from ticks")
+            check(abs(d["wakeups_per_s_total"] - 1.0) < 1e-6, "wakeups per s")
+            check(abs(d["processes"]["qtile"]["growth_kb_per_min"] - 500.0) < 1e-6,
+                  "per-process growth")
+
+            # pss-run protocol, save, duplicate-session guard, fresh login.
+            state = Path(td) / "state"
+            os.environ["XDG_SESSION_ID"] = "selftest-session-1"
+            fake_clock = [0.0]
+            slept = []
+
+            def fake_sleep(sec):
+                slept.append(sec)
+                fake_clock[0] += sec
+
+            rec, path = capture_run(
+                60.0, 60.0, str(state), label="fixture",
+                proc_root=str(root), sleep_fn=fake_sleep,
+                clock_fn=lambda: fake_clock[0],
+            )
+            check(slept == [60.0, 60.0], f"3x60s waits: {slept}")
+            check(abs(rec["elapsed_s"] - 60.0) < 1e-9, "elapsed growth window")
+            check(path.is_file(), "run JSON written")
+            check(rec["idle"]["total_pss_kb"] == 3950, "capture PSS total")
+            try:
+                capture_run(60.0, 60.0, str(state), proc_root=str(root),
+                            sleep_fn=fake_sleep, clock_fn=lambda: fake_clock[0])
+                check(False, "duplicate session should fail")
+            except FreshLoginError:
+                check(True, "duplicate session blocked")
+            state_repeat = Path(td) / "state-repeat"
+            capture_run(60.0, 60.0, str(state_repeat), allow_same_session=True,
+                        proc_root=str(root), sleep_fn=fake_sleep,
+                        clock_fn=lambda: fake_clock[0])
+            check(len(load_runs(str(state_repeat))) == 1,
+                  "allow-same-session run stored")
+            os.environ["XDG_SESSION_ID"] = "selftest-session-2"
+            capture_run(60.0, 60.0, str(state), proc_root=str(root),
+                        sleep_fn=fake_sleep, clock_fn=lambda: fake_clock[0])
+            os.environ["XDG_SESSION_ID"] = "selftest-session-3"
+            capture_run(60.0, 60.0, str(state), proc_root=str(root),
+                        sleep_fn=fake_sleep, clock_fn=lambda: fake_clock[0])
+            runs = load_runs(str(state))
+            check(len(runs) == 3, "three fresh-login runs stored")
+
+            # Protocol validation and report metric medians.
+            try:
+                validate_protocol_runs(runs[:2])
+                check(False, "fewer than 3 runs must fail")
+            except ProtocolError:
+                check(True, "fewer-than-3 runs rejected")
+            dup = [dict(r, session_key="same", session_reliable=True) for r in runs]
+            try:
+                validate_protocol_runs(dup)
+                check(False, "duplicate sessions must fail")
+            except ProtocolError:
+                check(True, "duplicate sessions rejected")
+            selected = validate_protocol_runs(runs)
+            check(len(selected) == 3, "validated 3 runs")
+            bench_fixture = {"metrics": {
+                "launch": {"status": "OK", "p95_ms": 120.0},
+                "alt_tab": {"status": "OK", "p95_ms": 80.5},
+                "dock_hover": {"status": "WARN", "p95_ms": 520.0},
+            }}
+            cur = compute_current_metrics(selected, bench_fixture)
+            check(abs(cur["launch_p95_ms"] - 120.0) < 1e-9, "bench p95 into metrics")
+            check(abs(cur["dock_hover_p95_ms"] - 520.0) < 1e-9, "bench WARN p95")
+            skip_bench = {"metrics": {"alt_tab": {"status": "SKIP", "p95_ms": None}}}
+            check("alt_tab_p95_ms" not in compute_current_metrics(selected, skip_bench),
+                  "skipped bench metric omitted")
+
+            # Frozen baseline table round-trip and comparison.
+            rows = build_baseline_rows(cur)
+            check(abs(rows["total_pss_kb"]["warn_above"]
+                      - (rows["total_pss_kb"]["frozen"] + PSS_WARN_KB)) < 1e-9,
+                  "PSS warn budget")
+            check(abs(rows["total_pss_kb"]["fail_above"]
+                      - (rows["total_pss_kb"]["frozen"] + PSS_FAIL_KB)) < 1e-9,
+                  "PSS fail budget")
+            check(rows["growth_kb_per_min"]["fail_above"] == 20480.0,
+                  "growth limit frozen")
+            bpath = Path(td) / "frozen-baseline.tsv"
+            write_baseline(str(bpath), rows, {"frozen_at": "test", "runs": "3"})
+            meta, loaded = read_baseline(str(bpath))
+            check(meta["runs"] == "3", "baseline metadata")
+            check(abs(loaded["launch_p95_ms"]["frozen"] - 120.0) < 1e-9,
+                  "baseline launch round-trip")
+            check(classify(100.0, 120.0, 150.0) == "PASS", "classify PASS")
+            check(classify(130.0, 120.0, 150.0) == "WARN", "classify WARN")
+            check(classify(160.0, 120.0, 150.0) == "FAIL", "classify FAIL")
+            good = compare_metrics(cur, loaded)
+            check(overall_status(good) == "PASS", "frozen comparison PASS")
+            bad_current = dict(cur)
+            bad_current["total_pss_kb"] = loaded["total_pss_kb"]["fail_above"] + 1
+            bad = compare_metrics(bad_current, loaded)
+            check(overall_status(bad) == "FAIL", "frozen comparison FAIL")
+
+            # Bench metric statuses.
+            m_ok = finalize_metric([1.0, 2.0, 3.0], [], 3)
+            check(m_ok["status"] == "OK" and m_ok["p95_ms"] == 3.0, "finalize OK")
+            m_fail = finalize_metric([], ["boom"], 3)
+            check(m_fail["status"] == "FAIL", "finalize FAIL")
+            m_warn = finalize_metric([1.0], ["one failed"], 2)
+            check(m_warn["status"] == "WARN", "finalize WARN")
+            m_skip = finalize_metric([], [], 2, "no display")
+            check(m_skip["status"] == "SKIP", "finalize SKIP")
+
+            # Default read-only summary still works unchanged.
+            script = os.environ.get("QTILE_ACCEPTANCE_SCRIPT", "")
+            check(bool(script), "script path env present")
+            proc = subprocess.run([script], capture_output=True, text=True, timeout=30)
+            check(proc.returncode == 0, f"default summary exit {proc.returncode}")
+            for marker in ("== Process counts ==", "== Key commands", "== PSS/RSS summary =="):
+                check(marker in proc.stdout, f"default summary missing {marker!r}")
+    finally:
+        for key, val in old_env.items():
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
+
+    print(f"SELF-TEST PASS ({checks} checks)")
+    return 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="qtile-acceptance",
+        description="Qtile session acceptance and baseline benchmark harness",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("summary", help="existing read-only session summary")
+    p.set_defaults(func=None)
+
+    p = sub.add_parser(
+        "pss-run",
+        help="capture one 3x60s fresh-login PSS/CPU/wakeup sample "
+             "(wait 60s idle, measure, wait 60s, measure growth)",
+    )
+    p.add_argument("--settle", type=float, default=60.0,
+                   help="idle settle wait before first sample (default 60)")
+    p.add_argument("--growth", type=float, default=60.0,
+                   help="idle growth window between samples (default 60)")
+    p.add_argument("--state-dir", default=default_state_dir())
+    p.add_argument("--label", default="")
+    p.add_argument("--allow-same-session", action="store_true",
+                   help="allow repeated sample in the same login (not protocol)")
+    p.set_defaults(func=cmd_pss_run)
+
+    p = sub.add_parser(
+        "pss-report",
+        help="median of latest 3 fresh-login runs + frozen baseline compare/freeze",
+    )
+    p.add_argument("--state-dir", default=default_state_dir())
+    p.add_argument("--baseline", default="",
+                   help="frozen baseline TSV path "
+                        "(default STATE_DIR/frozen-baseline.tsv)")
+    p.add_argument("--freeze-baseline", action="store_true",
+                   help="write the frozen baseline TSV from current medians")
+    p.add_argument("--force", action="store_true",
+                   help="overwrite an existing frozen baseline")
+    p.add_argument("--xfce-pss-kb", type=float, default=None,
+                   help="saved XFCE median PSS (kB) for PASS/FAIL comparison")
+    p.set_defaults(func=cmd_pss_report)
+
+    p = sub.add_parser(
+        "bench",
+        help="p95 latency bench: launch, Alt+Tab popup, dock hover preview",
+    )
+    p.add_argument("--state-dir", default=default_state_dir())
+    p.add_argument("--samples", type=int, default=20)
+    p.add_argument("--launch-cmd", default="rofi -show combi")
+    p.add_argument("--skip-launch", action="store_true")
+    p.add_argument("--skip-alt-tab", action="store_true")
+    p.add_argument("--skip-dock-hover", action="store_true")
+    p.set_defaults(func=cmd_bench)
+
+    p = sub.add_parser("baseline", help="print the frozen baseline table")
+    p.add_argument("--state-dir", default=default_state_dir())
+    p.add_argument("--baseline", default="")
+    p.set_defaults(func=cmd_baseline)
+
+    p = sub.add_parser("self-test", help="offline fixture self-test (no X needed)")
+    p.set_defaults(func=lambda a: self_test())
+
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.cmd == "summary":
+        print("error: summary is handled by the bash entry point", file=sys.stderr)
+        return 2
+    return args.func(args) or 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        sys.exit(130)
+PY

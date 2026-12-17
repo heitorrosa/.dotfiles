@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Action
+Name=Folder Size
+Tooltip=Recursive size of the selected folder(s), shown as a notification (du -sh)
+Profiles=profile-zero;
+
+[X-Action-Profile profile-zero]
+MimeTypes=inode/directory;
+Exec=sh -c 'du -sh "$@" | notify-send -a folder-size "Folder size"' sh %F

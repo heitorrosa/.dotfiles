@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Exec=nm-connection-editor
+Icon=preferences-system-network
+Categories=Settings;DesktopSettings;Qt;LXQt;
+OnlyShowIn=LXQt;
+
+Name=Network
+GenericName=Network Settings
+Comment=Manage network connections (NetworkManager) with nm-connection-editor
+Keywords=wifi;wireless;ethernet;vpn;networkmanager;
