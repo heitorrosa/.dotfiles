@@ -17,9 +17,11 @@ T87 caps the tray at ``max_visible`` slots with a chevron overflow popup above
 the bar, and persists the icon order by SNI Id. The bar forwards ButtonPress and
 ButtonRelease to widgets but MotionNotify only as enter/leave, so reordering is
 press-to-pick then release-to-place (a release on the picked icon is a normal
-click) instead of a live drag.
+click) instead of a live drag. Right click prefers the app's qtile-extras
+DBusMenu and only falls back to the SNI ContextMenu when that path fails.
 """
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -187,8 +189,9 @@ def _tray_partition(items, max_visible, patterns=TRAY_HIDE_PATTERNS):
 def _tray_slot_at(pos, padding, icon_size, count):
     """Index of a tray slot at bar coordinate pos, or None outside the slots.
 
-    Mirrors libqtile's find_icon_at_pos: leading padding and everything past
-    the last icon+padding are dead; a gap after an icon belongs to the next.
+    Mirrors libqtile's find_icon_at_pos: leading padding and the trailing
+    padding after the last icon are dead; a gap after an icon belongs to the
+    next icon.
     """
     count = int(count or 0)
     step = int(icon_size) + int(padding)
@@ -198,6 +201,10 @@ def _tray_slot_at(pos, padding, icon_size, count):
     if offset < 0:
         return None
     index = int(offset // step)
+    if index >= count:
+        return None
+    if offset - index * step >= int(icon_size):
+        index += 1
     return index if index < count else None
 
 
@@ -269,6 +276,29 @@ class TrayPopupRow(TrayPopupRowBase):
         self.layout.draw(self.TEXT_LEFT, max(0, (self.height - self.layout.height) // 2))
 
 
+TrayOverflowPopupBase = PopupGridLayout if PopupGridLayout is not None else object
+
+
+class TrayOverflowPopup(TrayOverflowPopupBase):
+    """Overflow popup that tells the tray when it killed or hid itself."""
+
+    def __init__(self, qtile=None, on_close=None, **config):
+        self._tray_on_close = on_close
+        super().__init__(qtile, **config)
+
+    def _tray_notify_closed(self):
+        callback, self._tray_on_close = self._tray_on_close, None
+        if callback is not None:
+            callback(self)
+
+    def kill(self):
+        self._tray_notify_closed()
+        super().kill()
+
+    def hide(self):
+        self._tray_notify_closed()
+        super().hide()
+
 
 # SNI click routing: mouse button -> (action, DBus proxy methods in preference
 # order). Activate/PrimaryActivate are the spec's left-click methods.
@@ -286,23 +316,43 @@ def _tray_click_action(button):
 
 
 def _tray_run(result):
-    """Run an awaitable DBus call on Qtile's loop; sync fakes pass through."""
-    if result is not None and hasattr(result, "__await__"):
-        from libqtile.utils import create_task
+    """Run an awaitable DBus call on Qtile's loop; sync fakes pass through.
 
-        create_task(result)
+    A done callback reads the task's exception back so a failed DBus call is
+    logged instead of being dropped by asyncio.
+    """
+    if result is None or not hasattr(result, "__await__"):
+        return result
+    from libqtile.utils import create_task
+
+    task = create_task(result)
+
+    def _tray_report(task):
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.debug("tray DBus call failed", exc_info=error)
+
+    if hasattr(task, "add_done_callback"):
+        task.add_done_callback(_tray_report)
+    return task
 
 
-def _tray_forward_click(item, button, x=0, y=0):
+def _tray_forward_click(item, button, x=0, y=0, menu_callback=None):
     """Forward a click to an SNI item; returns the action used or None.
 
-    Prefers the item's DBus proxy with pointer coordinates and falls back to
-    the item-level helpers so the qtile-extras context menu still opens when
-    an app does not implement ContextMenu.
+    x and y are global pointer coordinates. For the right button ``menu_callback``
+    is tried first when the item provides a DBusMenu: it returns True when the
+    qtile-extras menu path took over, so the SNI ContextMenu chain (and the
+    item-level show_menu helper) is only the fallback.
     """
     action = _tray_click_action(button)
     if item is None or action is None:
         return None
+    if action == "context_menu" and menu_callback is not None:
+        if getattr(item, "menu", None) is not None and menu_callback(item):
+            return action
     proxy_methods = _TRAY_CLICK_ROUTES[int(button)][1]
     proxy = getattr(item, "item", None)
     for name in proxy_methods:
@@ -517,16 +567,25 @@ class TrayStatusNotifier(TrayStatusNotifierBase):
         self.draw()
 
     def _tray_close_overflow(self):
-        """Kill the overflow popup; True when one was open."""
+        """Kill the overflow popup; True when a live one was closed.
+
+        A popup that killed or hid itself (Escape, focus loss, hide timer)
+        was already cleared by ``_tray_popup_closed``; a stale reference must
+        not swallow the next chevron click.
+        """
         popup, self._tray_popup = self._tray_popup, None
-        if popup is None:
+        if popup is None or getattr(popup, "_killed", False) or getattr(popup, "finalized", False):
             return False
         try:
-            if not (getattr(popup, "_killed", False) or getattr(popup, "finalized", False)):
-                popup.kill()
+            popup.kill()
         except Exception:
             logger.debug("tray overflow close failed", exc_info=True)
         return True
+
+    def _tray_popup_closed(self, popup):
+        """Forget the overflow popup once it killed or hid itself."""
+        if self._tray_popup is popup:
+            self._tray_popup = None
 
     def _tray_show_overflow(self):
         """Open the popup above the bar, right-aligned to the tray (T87)."""
@@ -559,14 +618,19 @@ class TrayStatusNotifier(TrayStatusNotifierBase):
                     highlight=PALETTE["BORDER"],
                     highlight_method="block",
                     mouse_callbacks={
-                        "Button1": lambda item=item: self._tray_popup_click(item, 1),
-                        "Button3": lambda item=item: self._tray_popup_click(item, 3),
+                        "Button1": lambda item=item, row=index: self._tray_popup_click(
+                            item, 1, row
+                        ),
+                        "Button3": lambda item=item, row=index: self._tray_popup_click(
+                            item, 3, row
+                        ),
                     },
                 )
             )
         try:
-            popup = PopupGridLayout(
+            popup = TrayOverflowPopup(
                 qtile,
+                on_close=self._tray_popup_closed,
                 rows=len(rows),
                 cols=1,
                 controls=rows,
@@ -601,17 +665,131 @@ class TrayStatusNotifier(TrayStatusNotifierBase):
         self._tray_popup = popup
         return True
 
-    def _tray_popup_click(self, item, button):
-        """Overflow row click routes like the icon; the popup closes itself."""
-        self._tray_popup = None
+    def _tray_popup_row_position(self, popup, row):
+        """Global centre of an overflow row, for SNI and menu coordinates."""
+        window = getattr(popup, "popup", None)
+        base_x = int(getattr(window, "x", 0) or 0)
+        base_y = int(getattr(window, "y", 0) or 0)
+        controls = list(getattr(popup, "controls", None) or ())
+        index = int(row)
+        control = controls[index] if 0 <= index < len(controls) else None
+        if control is None:
+            return base_x + TRAY_POPUP_WIDTH // 2, base_y + TRAY_ROW_HEIGHT // 2
+        return (
+            base_x
+            + int(getattr(control, "offsetx", 0) or 0)
+            + int(getattr(control, "width", 0) or 0) // 2,
+            base_y
+            + int(getattr(control, "offsety", 0) or 0)
+            + int(getattr(control, "height", 0) or 0) // 2,
+        )
+
+    def _tray_popup_click(self, item, button, row=0):
+        """Overflow row click routes like the icon at the row's real position."""
+        popup, self._tray_popup = self._tray_popup, None
+        x, y = self._tray_popup_row_position(popup, row)
         self.selected_item = item
-        if _tray_forward_click(item, button, 0, 0) is not None and int(button) == 1:
+        if int(button) == 3 and self._tray_open_menu(item, x, y):
+            return
+        if _tray_forward_click(item, button, x, y) is not None and int(button) == 1:
             _tray_focus_app(self, item)
 
     @property
     def available_icons(self):
         shown, _hidden = _split_tray_items(self._tray_ordered())
         return shown
+
+    def _tray_global_position(self, x, y):
+        """Global screen position of a click the bar forwarded widget-local."""
+        bar = getattr(self, "bar", None)
+        if bar is None:
+            return int(x), int(y)
+        if getattr(bar, "horizontal", True):
+            return (
+                int(getattr(bar, "x", 0) or 0)
+                + int(getattr(self, "offsetx", 0) or 0)
+                + int(x),
+                int(getattr(bar, "y", 0) or 0) + int(y),
+            )
+        return (
+            int(getattr(bar, "x", 0) or 0) + int(x),
+            int(getattr(bar, "y", 0) or 0)
+            + int(getattr(self, "offsety", 0) or 0)
+            + int(y),
+        )
+
+    def _tray_menu_position(self, x, y):
+        """display_menu kwargs for a global click position.
+
+        display_menu takes coordinates relative to the current screen for
+        ``relative_to=1`` and places y itself from the bar side, so only the
+        horizontal axis is overridden (the tray sits on a horizontal bar).
+        """
+        bar = getattr(self, "bar", None)
+        screen = getattr(bar, "screen", None) if bar is not None else None
+        if screen is None or not getattr(bar, "horizontal", True):
+            return {}
+        width = int(getattr(self, "menu_width", 200) or 200)
+        border = int(getattr(self, "menu_border_width", 0) or 0)
+        left = int(x) - int(getattr(screen, "x", 0) or 0) - width // 2
+        max_left = int(getattr(screen, "width", 0) or 0) - width - 2 * border
+        return {"x": min(max(left, 0), max(0, max_left))}
+
+    def _tray_open_menu(self, item, x, y):
+        """Start the qtile-extras DBusMenu for item; False when unavailable."""
+        menu = getattr(item, "menu", None)
+        if menu is None:
+            return False
+        from libqtile.utils import create_task
+
+        create_task(self._tray_open_menu_async(item, menu, x, y))
+        return True
+
+    async def _tray_open_menu_async(self, item, menu, x, y):
+        """Fetch and show the item's DBusMenu; SNI ContextMenu on failure.
+
+        StatusNotifierItem.get_menu() runs the fetch in a task whose errors
+        asyncio drops, so the same fetch is driven here to observe them.
+        """
+        fetch = getattr(menu, "_get_menu", None)
+        parse = getattr(menu, "parse_menu", None)
+        shown = False
+        if callable(fetch) and callable(parse):
+            task = asyncio.ensure_future(fetch(0))
+            try:
+                update_needed, _layout = await task
+            except Exception:
+                logger.debug("tray DBusMenu fetch failed", exc_info=True)
+                update_needed = None
+            if update_needed is not None:
+
+                def show(menu_items):
+                    nonlocal shown
+                    if not menu_items:
+                        return
+                    self.display_menu(menu_items, **self._tray_menu_position(x, y))
+                    shown = True
+
+                try:
+                    parse(0, show, task)
+                except Exception:
+                    logger.debug("tray DBusMenu display failed", exc_info=True)
+        if not shown:
+            _tray_forward_click(item, 3, x, y)
+
+    def _tray_click_global(self, icon, button, x, y):
+        """Forward a widget-local click with global coordinates; True if handled."""
+        global_x, global_y = self._tray_global_position(x, y)
+        forwarded = _tray_forward_click(
+            icon,
+            button,
+            global_x,
+            global_y,
+            menu_callback=lambda target: self._tray_open_menu(
+                target, global_x, global_y
+            ),
+        )
+        return forwarded is not None
 
     def button_press(self, x, y, button):
         """Forward clicks to the SNI item; keep the old callback fallback."""
@@ -632,12 +810,12 @@ class TrayStatusNotifier(TrayStatusNotifierBase):
                 return
             self._tray_picked = None
             self.selected_item = icon
-            if _tray_forward_click(icon, button, x, y) is not None:
+            if self._tray_click_global(icon, button, x, y):
                 _tray_focus_app(self, icon)
             self.draw()
             return
         self.selected_item = icon if icon else None
-        if icon is not None and _tray_forward_click(icon, button, x, y) is not None:
+        if icon is not None and self._tray_click_global(icon, button, x, y):
             if int(button) == 1:
                 _tray_focus_app(self, icon)
             return
@@ -657,7 +835,7 @@ class TrayStatusNotifier(TrayStatusNotifierBase):
         if kind == "icon" and icon is picked:
             self._tray_picked = None
             self.selected_item = icon
-            if _tray_forward_click(icon, 1, x, y) is not None:
+            if self._tray_click_global(icon, 1, x, y):
                 _tray_focus_app(self, icon)
             self.draw()
 
@@ -672,6 +850,18 @@ class TrayStatusNotifier(TrayStatusNotifierBase):
             await host.start(on_item_added=self._tray_cache_identity)
         except Exception:
             logger.debug("tray identity cache hook failed", exc_info=True)
+
+    def finalize(self):
+        """Unregister the identity callback so reloads do not stack widgets."""
+        if getattr(self, "_tray_hooked", False):
+            try:
+                from libqtile.widget.helpers.status_notifier import host
+
+                host.unregister_callbacks(on_item_added=self._tray_cache_identity)
+            except Exception:
+                logger.debug("tray identity cache unhook failed", exc_info=True)
+            self._tray_hooked = False
+        super().finalize()
 
     def _tray_cache_identity(self, item):
         from libqtile.utils import create_task

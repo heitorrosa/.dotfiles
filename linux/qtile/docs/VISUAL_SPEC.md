@@ -277,7 +277,8 @@ Notes:
 - The tray shows at most `TRAY_MAX_VISIBLE` (4) icons; a `>` chevron takes the last slot when
   more items exist (T87). Clicking the chevron opens an overflow popup above the bar's right end:
   16 px icon + title rows, left click = the icon's click (focus follows the app window), right
-  click = the item context menu, Escape or an outside click closes. Reorder is drag-free because
+  click = the item context menu (the qtile-extras DBusMenu when the app provides one, the SNI
+  ContextMenu otherwise), Escape or an outside click closes. Reorder is drag-free because
   libqtile's bar forwards only press/release to widgets (no pointer motion): click an icon to
   pick it (outline), click another to place it; the order persists in
   `~/.cache/qtile/tray-order.json` keyed by SNI Id.
