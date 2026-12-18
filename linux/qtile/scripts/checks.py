@@ -1563,9 +1563,16 @@ def tray_filter_problems(config_path=None, tray_path=None):
             if _class_method_source(source, "TrayStatusNotifier", method) is not None:
                 problems.append(f"TrayStatusNotifier still has {method}()")
         press_src = _class_method_source(source, "TrayStatusNotifier", "button_press") or ""
-        if "_tray_forward_click" not in press_src or "mouse_callbacks" not in press_src:
+        if "_tray_click_global" not in press_src or "mouse_callbacks" not in press_src:
             problems.append(
                 "TrayStatusNotifier.button_press does not forward clicks and keep callbacks"
+            )
+        click_src = (
+            _class_method_source(source, "TrayStatusNotifier", "_tray_click_global") or ""
+        )
+        if "_tray_forward_click" not in click_src:
+            problems.append(
+                "TrayStatusNotifier._tray_click_global does not forward clicks"
             )
         length_src = _class_method_source(
             source, "TrayStatusNotifier", "calculate_length"
@@ -1724,6 +1731,45 @@ def tray_click_problems(config_path=None, tray_path=None):
         menu = Item(log, item_methods=("show_menu",))
         if forward(menu, 3) != "context_menu" or log != [("show_menu",)]:
             problems.append(f"right click does not fall back to show_menu(): {log}")
+        log.clear()
+        opened = []
+        dbus_item = Item(log, proxy_methods=("call_context_menu",))
+        dbus_item.menu = object()
+        if (
+            forward(
+                dbus_item,
+                3,
+                4,
+                5,
+                menu_callback=lambda target: opened.append(target) or True,
+            )
+            != "context_menu"
+            or opened != [dbus_item]
+            or log
+        ):
+            problems.append(f"right click does not prefer the DBusMenu path: {log}")
+        log.clear()
+        opened.clear()
+        if (
+            forward(
+                dbus_item,
+                3,
+                4,
+                5,
+                menu_callback=lambda target: opened.append(target) or False,
+            )
+            != "context_menu"
+            or log != [("call_context_menu", 4, 5)]
+        ):
+            problems.append(f"right click does not fall back when the menu fails: {log}")
+        log.clear()
+        no_menu = Item(log, proxy_methods=("call_context_menu",))
+        if (
+            forward(no_menu, 3, 1, 2, menu_callback=lambda target: True)
+            != "context_menu"
+            or log != [("call_context_menu", 1, 2)]
+        ):
+            problems.append("right click skips ContextMenu without a DBusMenu")
         log.clear()
         if forward(item, 9) is not None or log:
             problems.append("unknown mouse button is forwarded")
@@ -1905,6 +1951,135 @@ def tray_focus_problems(config_path=None, tray_path=None):
             problems.append("focusing None succeeded")
     except Exception as exc:
         problems.append(f"tray focus behavior raised: {exc}")
+    return problems
+
+
+def tray_overflow_problems(config_path=None, tray_path=None):
+    """T87: capped tray, overflow popup, persisted order and press/release reorder."""
+    problems = []
+    path = Path(config_path) if config_path else REPO / "config.py"
+    source = _read_source(path)
+    if source is None:
+        return [f"cannot read config.py: {path}"]
+    source = _combined_source(source, _read_ui_source("tray.py", tray_path))
+    cap = _literal_assignment(source, "TRAY_MAX_VISIBLE")
+    if not isinstance(cap, int) or cap < 1:
+        problems.append("config.py missing TRAY_MAX_VISIBLE int cap")
+    notifier_src = _source_function(source, "_status_notifier") or ""
+    if "max_visible=TRAY_MAX_VISIBLE" not in notifier_src:
+        problems.append("_status_notifier does not pass max_visible")
+    for name in (
+        "_tray_item_id",
+        "_tray_cap",
+        "_tray_partition",
+        "_tray_apply_order",
+        "_tray_prune_order",
+        "_tray_move_order",
+        "_tray_slot_at",
+        "_tray_load_order",
+        "_tray_save_order",
+    ):
+        if _source_function(source, name) is None:
+            problems.append(f"config.py missing {name}() tray helper")
+    for method in ("_tray_show_overflow", "_tray_close_overflow", "button_release"):
+        if _class_method_source(source, "TrayStatusNotifier", method) is None:
+            problems.append(f"TrayStatusNotifier missing {method}()")
+    press_src = _class_method_source(source, "TrayStatusNotifier", "button_press") or ""
+    if "_tray_slot(" not in press_src or "_tray_show_overflow(" not in press_src:
+        problems.append("button_press does not hit-test slots or open the overflow")
+    draw_src = _class_method_source(source, "TrayStatusNotifier", "draw") or ""
+    if "_tray_draw_chevron(" not in draw_src:
+        problems.append("draw does not paint the overflow chevron")
+    place_src = _class_method_source(source, "TrayStatusNotifier", "_tray_place") or ""
+    if "_tray_save_order(" not in place_src:
+        problems.append("_tray_place does not persist the order")
+    popup_src = (
+        _class_method_source(source, "TrayStatusNotifier", "_tray_show_overflow") or ""
+    )
+    if "TrayOverflowPopup(" not in popup_src:
+        problems.append("_tray_show_overflow does not build the popup")
+    close_src = (
+        _class_method_source(source, "TrayStatusNotifier", "_tray_close_overflow") or ""
+    )
+    if "_killed" not in close_src:
+        problems.append("_tray_close_overflow does not ignore dead popups")
+    popup_click_src = (
+        _class_method_source(source, "TrayStatusNotifier", "_tray_popup_click") or ""
+    )
+    if "_tray_popup_row_position" not in popup_click_src:
+        problems.append("_tray_popup_click does not use the row position")
+    menu_src = (
+        _class_method_source(source, "TrayStatusNotifier", "_tray_open_menu_async") or ""
+    )
+    if "_get_menu" not in menu_src or "_tray_forward_click" not in menu_src:
+        problems.append("_tray_open_menu_async does not observe the menu or fall back")
+    finalize_src = _class_method_source(source, "TrayStatusNotifier", "finalize") or ""
+    if "unregister_callbacks" not in finalize_src or "_tray_cache_identity" not in finalize_src:
+        problems.append("finalize does not unregister the identity cache callback")
+    parts = []
+    for name in (
+        "_tray_item_hidden",
+        "_split_tray_items",
+        "_tray_item_id",
+        "_tray_cap",
+        "_tray_partition",
+        "_tray_apply_order",
+        "_tray_prune_order",
+        "_tray_move_order",
+        "_tray_slot_at",
+    ):
+        body = _source_function(source, name)
+        if body is None:
+            return problems + [f"config.py missing {name}() tray helper"]
+        parts.append(body)
+    patterns = _literal_assignment(source, "TRAY_HIDE_PATTERNS")
+    ns = {"TRAY_HIDE_PATTERNS": tuple(patterns or ())}
+    try:
+        exec(compile("\n\n".join(parts), "<config.tray_overflow>", "exec"), ns)
+    except Exception as exc:
+        return problems + [f"cannot load tray overflow helpers: {exc}"]
+
+    class Item:
+        def __init__(self, item_id, **kwargs):
+            self._tray_id = item_id
+            self.__dict__.update(kwargs)
+
+    a, b, c, d = Item("a"), Item("b"), Item("c"), Item("d")
+    try:
+        if ns["_tray_cap"]([a, b, c, d], 4) != ([a, b, c, d], []):
+            problems.append("tray cap trims a tray that fits")
+        visible, overflow = ns["_tray_cap"]([a, b, c, d, Item("e")], 4)
+        if visible != [a, b, c] or len(overflow) != 2:
+            problems.append("tray cap does not reserve the chevron slot")
+        if ns["_tray_cap"]([a, b, c], 0)[0] != [a, b, c]:
+            problems.append("tray cap 0 does not disable the cap")
+        if ns["_tray_apply_order"]([a, b, c], ["c", "a"]) != [c, a, b]:
+            problems.append("tray order does not apply the saved order")
+        if ns["_tray_apply_order"]([a, b], ["stale"]) != [a, b]:
+            problems.append("tray order drops unknown ids incorrectly")
+        if ns["_tray_prune_order"](["stale", "b", "a", "b"], [a, b, c]) != [
+            "b",
+            "a",
+            "c",
+        ]:
+            problems.append("tray order prune keeps stale or drops new ids")
+        if ns["_tray_move_order"](["a", "b", "c"], "c", "a") != ["c", "a", "b"]:
+            problems.append("tray move does not shift the order")
+        slot = ns["_tray_slot_at"]
+        if slot(3, 3, 16, 3) != 0 or slot(22, 3, 16, 3) != 1:
+            problems.append("tray slot hit-test misses icons")
+        if slot(2, 3, 16, 3) is not None or slot(60, 3, 16, 3) is not None:
+            problems.append("tray slot hit-test hits dead space")
+        if slot(19, 3, 16, 3) != 1 or slot(21, 3, 16, 3) != 1:
+            problems.append("tray slot hit-test does not give a gap to the next icon")
+        if slot(57, 3, 16, 3) is not None:
+            problems.append("tray slot hit-test hits the trailing padding")
+        mic = Item("m", last_icon_name="audio-input-microphone")
+        vis, over, hid = ns["_tray_partition"]([mic, a, b, c, d], 3)
+        if vis != [a, b] or over != [c, d] or hid != [mic]:
+            problems.append("tray partition mixes hidden, visible and overflow")
+    except Exception as exc:
+        problems.append(f"tray overflow behavior raised: {exc}")
     return problems
 
 
@@ -7487,9 +7662,9 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
     with tempfile.TemporaryDirectory() as td:
         tray_src = (REPO / "ui/tray.py").read_text(encoding="utf-8")
         mutated = tray_src.replace(
-            "_tray_forward_click(icon, button, x, y) is not None",
-            "False",
-            1,
+            "_tray_forward_click",
+            "_forward_click_disabled",
+            -1,
         )
         assert mutated != tray_src, "tray button press mutation did not apply"
         bad_tray = Path(td) / "tray-no-click.py"
@@ -7497,7 +7672,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         prob = tray_filter_problems(tray_path=bad_tray)
         expect(
             "tray without click forwarding fails",
-            any("button_press" in p for p in prob),
+            any("forward" in p for p in prob),
         )
 
     focus_problems = tray_focus_problems()
@@ -7511,7 +7686,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         mutated = tray_src.replace(
             "                _tray_focus_app(self, icon)",
             "                pass",
-            1,
+            -1,
         )
         assert mutated != tray_src, "tray focus mutation did not apply"
         bad_tray = Path(td) / "tray-no-focus.py"
@@ -7520,6 +7695,60 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         expect(
             "tray click without focus follow fails",
             any("focus" in p for p in prob),
+        )
+
+    overflow = tray_overflow_problems()
+    expect(
+        "current tray overflow and reorder checks pass",
+        overflow == [],
+        "; ".join(overflow[:2]),
+    )
+    with tempfile.TemporaryDirectory() as td:
+        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        mutated = cfg_src.replace(
+            "max_visible=TRAY_MAX_VISIBLE,",
+            "",
+            1,
+        )
+        assert mutated != cfg_src, "tray cap wiring mutation did not apply"
+        bad_cfg = Path(td) / "config-tray-uncapped.py"
+        bad_cfg.write_text(mutated, encoding="utf-8")
+        prob = tray_overflow_problems(bad_cfg)
+        expect(
+            "tray without the visible cap fails",
+            any("max_visible" in p for p in prob),
+        )
+
+    with tempfile.TemporaryDirectory() as td:
+        tray_src = (REPO / "ui/tray.py").read_text(encoding="utf-8")
+        mutated = tray_src.replace(
+            "    return shown[: cap - 1], shown[cap - 1 :]",
+            "    return shown, []",
+            1,
+        )
+        assert mutated != tray_src, "tray cap mutation did not apply"
+        bad_tray = Path(td) / "tray-uncapped.py"
+        bad_tray.write_text(mutated, encoding="utf-8")
+        prob = tray_overflow_problems(tray_path=bad_tray)
+        expect(
+            "tray cap that keeps every icon fails",
+            any("chevron slot" in p for p in prob),
+        )
+
+    with tempfile.TemporaryDirectory() as td:
+        tray_src = (REPO / "ui/tray.py").read_text(encoding="utf-8")
+        mutated = tray_src.replace(
+            "_tray_save_order(self.order_path, self._tray_order)",
+            "pass",
+            1,
+        )
+        assert mutated != tray_src, "tray order save mutation did not apply"
+        bad_tray = Path(td) / "tray-no-order-save.py"
+        bad_tray.write_text(mutated, encoding="utf-8")
+        prob = tray_overflow_problems(tray_path=bad_tray)
+        expect(
+            "tray reorder without persistence fails",
+            any("persist" in p for p in prob),
         )
 
     expect(

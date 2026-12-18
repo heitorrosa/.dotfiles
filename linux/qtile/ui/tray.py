@@ -12,12 +12,32 @@ T37 follows a left click with a focus of the app's own window: config.py keeps
 ``focus_on_window_activation = "smart"`` (a global ``"focus"`` would let every
 app steal focus), so the tray resolves the clicked app by its SNI Id/Title and
 switches to the workspace of its most recent window instead.
+
+T87 caps the tray at ``max_visible`` slots with a chevron overflow popup above
+the bar, and persists the icon order by SNI Id. The bar forwards ButtonPress and
+ButtonRelease to widgets but MotionNotify only as enter/leave, so reordering is
+press-to-pick then release-to-place (a release on the picked icon is a normal
+click) instead of a live drag. Right click prefers the app's qtile-extras
+DBusMenu and only falls back to the SNI ContextMenu when that path fails.
 """
+
+import asyncio
+import json
+from pathlib import Path
+
+from libqtile.log_utils import logger
+
+from .geometry import menu_position
 
 try:  # pragma: no cover - qtile-extras is optional
     from qtile_extras import widget as extra
 except Exception:  # pragma: no cover
     extra = None
+
+try:  # pragma: no cover - qtile-extras is optional
+    from qtile_extras.popup.toolkit import PopupGridLayout, PopupText
+except Exception:  # pragma: no cover
+    PopupGridLayout = PopupText = None
 
 
 # Default palette; config.py passes its rice palette explicitly.
@@ -61,6 +81,225 @@ def _split_tray_items(items, patterns=TRAY_HIDE_PATTERNS):
     return visible, hidden
 
 
+# --- T87: capped tray, persisted order and the overflow popup ---------------
+
+TRAY_ORDER_PATH = "~/.cache/qtile/tray-order.json"
+TRAY_ICON_SIZE = 16
+TRAY_ROW_HEIGHT = 22
+TRAY_POPUP_WIDTH = 190
+
+
+def _tray_item_id(item):
+    """Persistent SNI identity: cached Id, then service+path, then a label."""
+    if item is None:
+        return ""
+    for attr in ("_tray_id", "id"):
+        value = getattr(item, attr, None)
+        if value:
+            return str(value)
+    service = str(getattr(item, "service", "") or "")
+    if service:
+        return service + str(getattr(item, "path", "") or "")
+    for attr in ("title", "last_icon_name"):
+        value = getattr(item, attr, None)
+        if value:
+            return str(value)
+    return ""
+
+
+def _tray_item_title(item):
+    """Overflow row label: cached SNI Title, then icon name, then the id."""
+    if item is None:
+        return ""
+    for attr in ("_tray_title", "title"):
+        value = getattr(item, attr, None)
+        if value:
+            return str(value)
+    for attr in ("last_icon_name", "service"):
+        value = getattr(item, attr, None)
+        if value:
+            return str(value)
+    return _tray_item_id(item)
+
+
+def _tray_apply_order(items, order):
+    """Saved id order first, unknown items after it in arrival order."""
+    rank = {}
+    for index, item_id in enumerate(order or ()):
+        rank.setdefault(str(item_id), index)
+    known = []
+    unknown = []
+    for item in items or ():
+        key = _tray_item_id(item)
+        if key in rank:
+            known.append((rank[key], item))
+        else:
+            unknown.append(item)
+    known.sort(key=lambda pair: pair[0])
+    return [item for _rank, item in known] + unknown
+
+
+def _tray_prune_order(order, items):
+    """Order restricted to live ids: saved order, then new ids in arrival order."""
+    live = []
+    for item in items or ():
+        key = _tray_item_id(item)
+        if key and key not in live:
+            live.append(key)
+    saved = []
+    for item_id in order or ():
+        key = str(item_id)
+        if key in live and key not in saved:
+            saved.append(key)
+    return saved + [key for key in live if key not in saved]
+
+
+def _tray_move_order(order, source, target):
+    """Id order with source moved into target's slot; others shift."""
+    order = [str(item_id) for item_id in order or ()]
+    source, target = str(source), str(target)
+    if source == target or source not in order or target not in order:
+        return order
+    order.remove(source)
+    order.insert(order.index(target), source)
+    return order
+
+
+def _tray_cap(shown, max_visible):
+    """Split ordered shown items into (visible, overflow) for the slot cap.
+
+    ``max_visible`` counts slots: while overflowing, the last slot is the
+    chevron, so ``max_visible - 1`` icons stay visible. 0 or less disables
+    the cap.
+    """
+    shown = list(shown or ())
+    cap = int(max_visible or 0)
+    if cap <= 0 or len(shown) <= cap:
+        return shown, []
+    return shown[: cap - 1], shown[cap - 1 :]
+
+
+def _tray_partition(items, max_visible, patterns=TRAY_HIDE_PATTERNS):
+    """(visible, overflow, hidden) after the hide filter and the slot cap."""
+    shown, hidden = _split_tray_items(items, patterns)
+    visible, overflow = _tray_cap(shown, max_visible)
+    return visible, overflow, hidden
+
+
+def _tray_slot_at(pos, padding, icon_size, count):
+    """Index of a tray slot at bar coordinate pos, or None outside the slots.
+
+    Mirrors libqtile's find_icon_at_pos: leading padding and the trailing
+    padding after the last icon are dead; a gap after an icon belongs to the
+    next icon.
+    """
+    count = int(count or 0)
+    step = int(icon_size) + int(padding)
+    if count <= 0 or step <= 0:
+        return None
+    offset = float(pos) - float(padding)
+    if offset < 0:
+        return None
+    index = int(offset // step)
+    if index >= count:
+        return None
+    if offset - index * step >= int(icon_size):
+        index += 1
+    return index if index < count else None
+
+
+def _tray_chevron_points(size):
+    """Polyline of the overflow '>' arrow drawn inside a square slot."""
+    size = float(size)
+    mid = size / 2.0
+    half = size * 0.18
+    return [(size * 0.36, mid - half), (size * 0.58, mid), (size * 0.36, mid + half)]
+
+
+def _tray_load_order(path):
+    """Order ids from the JSON file; a missing or broken file is ignored."""
+    try:
+        data = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if isinstance(data, dict):
+        data = data.get("order")
+    if not isinstance(data, (list, tuple)):
+        return []
+    return [str(item_id) for item_id in data if item_id]
+
+
+def _tray_save_order(path, order):
+    """Persist the order ids; best effort, True when the file was written."""
+    try:
+        target = Path(path).expanduser()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps([str(item_id) for item_id in order or ()], indent=1),
+            encoding="utf-8",
+        )
+        return True
+    except Exception:
+        logger.debug("tray order save failed", exc_info=True)
+        return False
+
+
+TrayPopupRowBase = PopupText if PopupText is not None else object
+
+
+class TrayPopupRow(TrayPopupRowBase):
+    """Overflow row: a 16 px SNI icon followed by the item title."""
+
+    ICON_LEFT = 4
+    TEXT_LEFT = 24
+
+    def __init__(self, icon=None, text="", **config):
+        super().__init__(text=text, **config)
+        self.icon = icon
+
+    def _configure(self, qtile, container):
+        super()._configure(qtile, container)
+        self.layout.width = max(0, self.width - self.TEXT_LEFT)
+
+    def paint(self):
+        self._set_layout_colour()
+        self.clear(self._background)
+        if self.icon is not None:
+            try:
+                self.drawer.draw_image(
+                    self.icon,
+                    self.ICON_LEFT,
+                    max(0, (self.height - self.icon.height) // 2),
+                )
+            except Exception:
+                logger.debug("tray overflow icon paint failed", exc_info=True)
+        self.layout.draw(self.TEXT_LEFT, max(0, (self.height - self.layout.height) // 2))
+
+
+TrayOverflowPopupBase = PopupGridLayout if PopupGridLayout is not None else object
+
+
+class TrayOverflowPopup(TrayOverflowPopupBase):
+    """Overflow popup that tells the tray when it killed or hid itself."""
+
+    def __init__(self, qtile=None, on_close=None, **config):
+        self._tray_on_close = on_close
+        super().__init__(qtile, **config)
+
+    def _tray_notify_closed(self):
+        callback, self._tray_on_close = self._tray_on_close, None
+        if callback is not None:
+            callback(self)
+
+    def kill(self):
+        self._tray_notify_closed()
+        super().kill()
+
+    def hide(self):
+        self._tray_notify_closed()
+        super().hide()
+
+
 # SNI click routing: mouse button -> (action, DBus proxy methods in preference
 # order). Activate/PrimaryActivate are the spec's left-click methods.
 _TRAY_CLICK_ROUTES = {
@@ -77,23 +316,43 @@ def _tray_click_action(button):
 
 
 def _tray_run(result):
-    """Run an awaitable DBus call on Qtile's loop; sync fakes pass through."""
-    if result is not None and hasattr(result, "__await__"):
-        from libqtile.utils import create_task
+    """Run an awaitable DBus call on Qtile's loop; sync fakes pass through.
 
-        create_task(result)
+    A done callback reads the task's exception back so a failed DBus call is
+    logged instead of being dropped by asyncio.
+    """
+    if result is None or not hasattr(result, "__await__"):
+        return result
+    from libqtile.utils import create_task
+
+    task = create_task(result)
+
+    def _tray_report(task):
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.debug("tray DBus call failed", exc_info=error)
+
+    if hasattr(task, "add_done_callback"):
+        task.add_done_callback(_tray_report)
+    return task
 
 
-def _tray_forward_click(item, button, x=0, y=0):
+def _tray_forward_click(item, button, x=0, y=0, menu_callback=None):
     """Forward a click to an SNI item; returns the action used or None.
 
-    Prefers the item's DBus proxy with pointer coordinates and falls back to
-    the item-level helpers so the qtile-extras context menu still opens when
-    an app does not implement ContextMenu.
+    x and y are global pointer coordinates. For the right button ``menu_callback``
+    is tried first when the item provides a DBusMenu: it returns True when the
+    qtile-extras menu path took over, so the SNI ContextMenu chain (and the
+    item-level show_menu helper) is only the fallback.
     """
     action = _tray_click_action(button)
     if item is None or action is None:
         return None
+    if action == "context_menu" and menu_callback is not None:
+        if getattr(item, "menu", None) is not None and menu_callback(item):
+            return action
     proxy_methods = _TRAY_CLICK_ROUTES[int(button)][1]
     proxy = getattr(item, "item", None)
     for name in proxy_methods:
@@ -261,7 +520,15 @@ TrayStatusNotifierBase = extra.StatusNotifier if extra is not None else object
 
 
 class TrayStatusNotifier(TrayStatusNotifierBase):
-    """SNI tray hiding microphone icons; hidden icons are simply not drawn."""
+    """SNI tray hiding microphone icons, capped with an overflow popup (T87)."""
+
+    def __init__(self, **config):
+        self.order_path = str(config.pop("order_path", TRAY_ORDER_PATH))
+        self.max_visible = int(config.pop("max_visible", 0) or 0)
+        self._tray_order = _tray_load_order(self.order_path)
+        self._tray_picked = None
+        self._tray_popup = None
+        super().__init__(**config)
 
     def _tray_items(self):
         try:
@@ -269,16 +536,286 @@ class TrayStatusNotifier(TrayStatusNotifierBase):
         except Exception:
             return []
 
+    def _tray_ordered(self):
+        """SNI items in persisted order; unknown ids keep arrival order."""
+        return _tray_apply_order(self._tray_items(), self._tray_order)
+
+    def _tray_layout(self):
+        """(visible, overflow, hidden) after the hide filter and slot cap."""
+        return _tray_partition(self._tray_ordered(), self.max_visible)
+
+    def _tray_slot(self, pos):
+        """(kind, item) at bar coordinate pos: icon, overflow chevron or none."""
+        visible, overflow, _hidden = self._tray_layout()
+        count = len(visible) + (1 if overflow else 0)
+        index = _tray_slot_at(pos, self.padding, self.icon_size, count)
+        if index is None:
+            return None, None
+        if index < len(visible):
+            return "icon", visible[index]
+        return "overflow", None
+
+    def _tray_place(self, source, target):
+        """Move a picked icon into another's slot and persist the new order."""
+        order = [_tray_item_id(item) for item in self._tray_ordered()]
+        self._tray_order = _tray_move_order(
+            order, _tray_item_id(source), _tray_item_id(target)
+        )
+        self._tray_order = _tray_prune_order(self._tray_order, self._tray_items())
+        self._tray_picked = None
+        _tray_save_order(self.order_path, self._tray_order)
+        self.draw()
+
+    def _tray_close_overflow(self):
+        """Kill the overflow popup; True when a live one was closed.
+
+        A popup that killed or hid itself (Escape, focus loss, hide timer)
+        was already cleared by ``_tray_popup_closed``; a stale reference must
+        not swallow the next chevron click.
+        """
+        popup, self._tray_popup = self._tray_popup, None
+        if popup is None or getattr(popup, "_killed", False) or getattr(popup, "finalized", False):
+            return False
+        try:
+            popup.kill()
+        except Exception:
+            logger.debug("tray overflow close failed", exc_info=True)
+        return True
+
+    def _tray_popup_closed(self, popup):
+        """Forget the overflow popup once it killed or hid itself."""
+        if self._tray_popup is popup:
+            self._tray_popup = None
+
+    def _tray_show_overflow(self):
+        """Open the popup above the bar, right-aligned to the tray (T87)."""
+        if PopupGridLayout is None or TrayPopupRowBase is object:
+            return False
+        qtile = getattr(self, "qtile", None)
+        bar = getattr(self, "bar", None)
+        if qtile is None or bar is None:
+            return False
+        _visible, overflow, _hidden = self._tray_layout()
+        if not overflow:
+            return False
+        rows = []
+        for index, item in enumerate(overflow):
+            try:
+                icon = item.get_icon(TRAY_ICON_SIZE)
+            except Exception:
+                icon = None
+            rows.append(
+                TrayPopupRow(
+                    icon=icon,
+                    text=_tray_item_title(item),
+                    row=index,
+                    col=0,
+                    font=getattr(self, "font", None) or PALETTE["FONT"],
+                    fontsize=10,
+                    foreground=getattr(self, "foreground", None) or PALETTE["FG"],
+                    foreground_highlighted=getattr(self, "foreground", None)
+                    or PALETTE["FG"],
+                    highlight=PALETTE["BORDER"],
+                    highlight_method="block",
+                    mouse_callbacks={
+                        "Button1": lambda item=item, row=index: self._tray_popup_click(
+                            item, 1, row
+                        ),
+                        "Button3": lambda item=item, row=index: self._tray_popup_click(
+                            item, 3, row
+                        ),
+                    },
+                )
+            )
+        try:
+            popup = TrayOverflowPopup(
+                qtile,
+                on_close=self._tray_popup_closed,
+                rows=len(rows),
+                cols=1,
+                controls=rows,
+                width=TRAY_POPUP_WIDTH,
+                height=len(rows) * TRAY_ROW_HEIGHT + 12,
+                margin=6,
+                background=PALETTE["BAR_BG"],
+                border=PALETTE["BORDER"],
+                border_width=1,
+                opacity=1,
+                close_on_click=True,
+                keyboard_navigation=True,
+                initial_focus=None,
+                hide_on_mouse_leave=True,
+                hide_interval=0.25,
+                hide_on_timeout=0,
+            )
+            width = float(getattr(popup, "width", TRAY_POPUP_WIDTH) or TRAY_POPUP_WIDTH)
+            height = float(getattr(popup, "height", 100) or 100)
+            right = (
+                float(getattr(bar, "x", 0) or 0)
+                + float(getattr(self, "offsetx", 0) or 0)
+                + float(getattr(self, "width", 0) or 0)
+            )
+            popup_x, popup_y = menu_position(
+                bar, qtile, right - width / 2.0, width, height
+            )
+            popup.show(x=popup_x, y=popup_y, relative_to=1)
+        except Exception:
+            logger.debug("tray overflow popup failed", exc_info=True)
+            return False
+        self._tray_popup = popup
+        return True
+
+    def _tray_popup_row_position(self, popup, row):
+        """Global centre of an overflow row, for SNI and menu coordinates."""
+        window = getattr(popup, "popup", None)
+        base_x = int(getattr(window, "x", 0) or 0)
+        base_y = int(getattr(window, "y", 0) or 0)
+        controls = list(getattr(popup, "controls", None) or ())
+        index = int(row)
+        control = controls[index] if 0 <= index < len(controls) else None
+        if control is None:
+            return base_x + TRAY_POPUP_WIDTH // 2, base_y + TRAY_ROW_HEIGHT // 2
+        return (
+            base_x
+            + int(getattr(control, "offsetx", 0) or 0)
+            + int(getattr(control, "width", 0) or 0) // 2,
+            base_y
+            + int(getattr(control, "offsety", 0) or 0)
+            + int(getattr(control, "height", 0) or 0) // 2,
+        )
+
+    def _tray_popup_click(self, item, button, row=0):
+        """Overflow row click routes like the icon at the row's real position."""
+        popup, self._tray_popup = self._tray_popup, None
+        x, y = self._tray_popup_row_position(popup, row)
+        self.selected_item = item
+        if int(button) == 3 and self._tray_open_menu(item, x, y):
+            return
+        if _tray_forward_click(item, button, x, y) is not None and int(button) == 1:
+            _tray_focus_app(self, item)
+
     @property
     def available_icons(self):
-        visible, _hidden = _split_tray_items(self._tray_items())
-        return visible
+        shown, _hidden = _split_tray_items(self._tray_ordered())
+        return shown
+
+    def _tray_global_position(self, x, y):
+        """Global screen position of a click the bar forwarded widget-local."""
+        bar = getattr(self, "bar", None)
+        if bar is None:
+            return int(x), int(y)
+        if getattr(bar, "horizontal", True):
+            return (
+                int(getattr(bar, "x", 0) or 0)
+                + int(getattr(self, "offsetx", 0) or 0)
+                + int(x),
+                int(getattr(bar, "y", 0) or 0) + int(y),
+            )
+        return (
+            int(getattr(bar, "x", 0) or 0) + int(x),
+            int(getattr(bar, "y", 0) or 0)
+            + int(getattr(self, "offsety", 0) or 0)
+            + int(y),
+        )
+
+    def _tray_menu_position(self, x, y):
+        """display_menu kwargs for a global click position.
+
+        display_menu takes coordinates relative to the current screen for
+        ``relative_to=1`` and places y itself from the bar side, so only the
+        horizontal axis is overridden (the tray sits on a horizontal bar).
+        """
+        bar = getattr(self, "bar", None)
+        screen = getattr(bar, "screen", None) if bar is not None else None
+        if screen is None or not getattr(bar, "horizontal", True):
+            return {}
+        width = int(getattr(self, "menu_width", 200) or 200)
+        border = int(getattr(self, "menu_border_width", 0) or 0)
+        left = int(x) - int(getattr(screen, "x", 0) or 0) - width // 2
+        max_left = int(getattr(screen, "width", 0) or 0) - width - 2 * border
+        return {"x": min(max(left, 0), max(0, max_left))}
+
+    def _tray_open_menu(self, item, x, y):
+        """Start the qtile-extras DBusMenu for item; False when unavailable."""
+        menu = getattr(item, "menu", None)
+        if menu is None:
+            return False
+        from libqtile.utils import create_task
+
+        create_task(self._tray_open_menu_async(item, menu, x, y))
+        return True
+
+    async def _tray_open_menu_async(self, item, menu, x, y):
+        """Fetch and show the item's DBusMenu; SNI ContextMenu on failure.
+
+        StatusNotifierItem.get_menu() runs the fetch in a task whose errors
+        asyncio drops, so the same fetch is driven here to observe them.
+        """
+        fetch = getattr(menu, "_get_menu", None)
+        parse = getattr(menu, "parse_menu", None)
+        shown = False
+        if callable(fetch) and callable(parse):
+            task = asyncio.ensure_future(fetch(0))
+            try:
+                update_needed, _layout = await task
+            except Exception:
+                logger.debug("tray DBusMenu fetch failed", exc_info=True)
+                update_needed = None
+            if update_needed is not None:
+
+                def show(menu_items):
+                    nonlocal shown
+                    if not menu_items:
+                        return
+                    self.display_menu(menu_items, **self._tray_menu_position(x, y))
+                    shown = True
+
+                try:
+                    parse(0, show, task)
+                except Exception:
+                    logger.debug("tray DBusMenu display failed", exc_info=True)
+        if not shown:
+            _tray_forward_click(item, 3, x, y)
+
+    def _tray_click_global(self, icon, button, x, y):
+        """Forward a widget-local click with global coordinates; True if handled."""
+        global_x, global_y = self._tray_global_position(x, y)
+        forwarded = _tray_forward_click(
+            icon,
+            button,
+            global_x,
+            global_y,
+            menu_callback=lambda target: self._tray_open_menu(
+                target, global_x, global_y
+            ),
+        )
+        return forwarded is not None
 
     def button_press(self, x, y, button):
         """Forward clicks to the SNI item; keep the old callback fallback."""
-        icon = self.find_icon_at_pos(x, y)
+        was_open = self._tray_close_overflow()
+        kind, icon = self._tray_slot(x if self.bar.horizontal else y)
+        if kind == "overflow":
+            if int(button) == 1 and not was_open:
+                self._tray_show_overflow()
+            return
+        if kind == "icon" and int(button) == 1:
+            picked = self._tray_picked
+            if picked is None:
+                self._tray_picked = icon
+                self.draw()
+                return
+            if picked is not icon:
+                self._tray_place(picked, icon)
+                return
+            self._tray_picked = None
+            self.selected_item = icon
+            if self._tray_click_global(icon, button, x, y):
+                _tray_focus_app(self, icon)
+            self.draw()
+            return
         self.selected_item = icon if icon else None
-        if icon is not None and _tray_forward_click(icon, button, x, y) is not None:
+        if icon is not None and self._tray_click_global(icon, button, x, y):
             if int(button) == 1:
                 _tray_focus_app(self, icon)
             return
@@ -286,18 +823,78 @@ class TrayStatusNotifier(TrayStatusNotifierBase):
         if callback is not None:
             callback()
 
+    def button_release(self, x, y, button):
+        """Release over another icon commits a pick; over the pick it is a click."""
+        if int(button) != 1 or self._tray_picked is None:
+            return
+        picked = self._tray_picked
+        kind, icon = self._tray_slot(x if self.bar.horizontal else y)
+        if kind == "icon" and icon is not picked:
+            self._tray_place(picked, icon)
+            return
+        if kind == "icon" and icon is picked:
+            self._tray_picked = None
+            self.selected_item = icon
+            if self._tray_click_global(icon, 1, x, y):
+                _tray_focus_app(self, icon)
+            self.draw()
+
+    async def _config_async(self):
+        await super()._config_async()
+        if getattr(self, "_tray_hooked", False):
+            return
+        self._tray_hooked = True
+        try:
+            from libqtile.widget.helpers.status_notifier import host
+
+            await host.start(on_item_added=self._tray_cache_identity)
+        except Exception:
+            logger.debug("tray identity cache hook failed", exc_info=True)
+
+    def finalize(self):
+        """Unregister the identity callback so reloads do not stack widgets."""
+        if getattr(self, "_tray_hooked", False):
+            try:
+                from libqtile.widget.helpers.status_notifier import host
+
+                host.unregister_callbacks(on_item_added=self._tray_cache_identity)
+            except Exception:
+                logger.debug("tray identity cache unhook failed", exc_info=True)
+            self._tray_hooked = False
+        super().finalize()
+
+    def _tray_cache_identity(self, item):
+        from libqtile.utils import create_task
+
+        create_task(self._tray_cache_identity_async(item))
+
+    async def _tray_cache_identity_async(self, item):
+        item_id, title = await _tray_item_identity(item)
+        if item_id:
+            item._tray_id = item_id
+        if title:
+            item._tray_title = title
+        bar = getattr(self, "bar", None)
+        if bar is not None:
+            try:
+                bar.draw()
+            except Exception:
+                logger.debug("tray identity redraw failed", exc_info=True)
+
     def calculate_length(self):
-        visible, _hidden = _split_tray_items(self._tray_items())
-        if not visible:
+        shown, _hidden = _split_tray_items(self._tray_ordered())
+        visible, overflow = _tray_cap(shown, self.max_visible)
+        if not visible and not overflow:
             return 0
-        return len(visible) * (self.icon_size + self.padding) + self.padding
+        slots = len(visible) + (1 if overflow else 0)
+        return slots * (self.icon_size + self.padding) + self.padding
 
     def draw(self):
         self.drawer.clear(self.background or self.bar.background)
         xoffset = self.padding
         yoffset = (self.bar.size - self.icon_size) // 2
         scaled_icon_size = int(self.icon_size * self.drawer.output_scale)
-        visible, _hidden = _split_tray_items(self._tray_items())
+        visible, overflow, _hidden = self._tray_layout()
         for item in visible:
             icon = item.get_icon(scaled_icon_size)
             icon.resize(height=self.icon_size)
@@ -305,5 +902,34 @@ class TrayStatusNotifier(TrayStatusNotifierBase):
                 self._draw_icon(icon, xoffset, yoffset)
             else:
                 self._draw_icon(icon, yoffset, xoffset)
+            if item is self._tray_picked:
+                self._tray_draw_pick(xoffset, yoffset)
             xoffset += self.icon_size + self.padding
+        if overflow:
+            self._tray_draw_chevron(xoffset, yoffset)
         self.draw_at_default_position()
+
+    def _tray_draw_pick(self, x, y):
+        """Outline the icon picked for reordering."""
+        ctx = self.drawer.ctx
+        ctx.save()
+        ctx.set_line_width(1.5)
+        self.drawer.set_source_rgb(getattr(self, "foreground", None) or PALETTE["FG"])
+        ctx.rectangle(x - 1, y - 2, self.icon_size + 2, self.icon_size + 4)
+        ctx.stroke()
+        ctx.restore()
+
+    def _tray_draw_chevron(self, x, y):
+        """Draw the overflow '>' with lines, independent of the font."""
+        ctx = self.drawer.ctx
+        ctx.save()
+        ctx.set_line_width(1.5)
+        self.drawer.set_source_rgb(getattr(self, "foreground", None) or PALETTE["FG"])
+        for index, (px, py) in enumerate(_tray_chevron_points(self.icon_size)):
+            if index == 0:
+                ctx.move_to(x + px, y + py)
+            else:
+                ctx.line_to(x + px, y + py)
+        ctx.stroke()
+        ctx.restore()
+

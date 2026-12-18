@@ -3065,6 +3065,9 @@ def _groupbox():
     return CompactGroupBox(**GROUPBOX_CORE)
 
 
+TRAY_MAX_VISIBLE = 4  # icons shown before the overflow chevron takes the last slot
+
+
 def _status_notifier():
     if extra is not None:
         try:
@@ -3074,6 +3077,7 @@ def _status_notifier():
                 padding=3,
                 icon_size=16,
                 mask=False,
+                max_visible=TRAY_MAX_VISIBLE,
             )
         except Exception:
             logger.exception("StatusNotifier unavailable; using core Systray")

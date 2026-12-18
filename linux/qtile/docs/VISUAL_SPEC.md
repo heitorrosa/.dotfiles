@@ -255,7 +255,7 @@ bar_widgets = [
         format="%I:%M %p\n%m/%d/%Y", font=FONT, fontsize=9,
         foreground=FG, background=TRANSPARENT, padding=6, update_interval=1,
     ),
-    _status_notifier(),                     # extras.StatusNotifier / Systray fallback
+    _status_notifier(),                     # extras.StatusNotifier capped at TRAY_MAX_VISIBLE + chevron popup (T87)
     _volume_widget(),                       # DockWidget volume 36/22, hover_scale=1.0, animation_ms=0
     _battery(),                             # SysBattery BAT0
     PillSpacer(length=bar.STRETCH, role="trail"),
@@ -274,6 +274,14 @@ Notes:
 - `extras.StatusNotifier` is preferred (qtile-extras 0.37.1 + `python-dbus-fast`/`python-pyxdg`);
   fallback to core `widget.Systray(background=BAR_BG, padding=4)` only if extras import fails
   (SNI-only apps vanish; see [MAINTENANCE.md](./MAINTENANCE.md)).
+- The tray shows at most `TRAY_MAX_VISIBLE` (4) icons; a `>` chevron takes the last slot when
+  more items exist (T87). Clicking the chevron opens an overflow popup above the bar's right end:
+  16 px icon + title rows, left click = the icon's click (focus follows the app window), right
+  click = the item context menu (the qtile-extras DBusMenu when the app provides one, the SNI
+  ContextMenu otherwise), Escape or an outside click closes. Reorder is drag-free because
+  libqtile's bar forwards only press/release to widgets (no pointer motion): click an icon to
+  pick it (outline), click another to place it; the order persists in
+  `~/.cache/qtile/tray-order.json` keyed by SNI Id.
 - `CompactGroupBox` draws 10 px group dots without labels (W16) and collapses paired workspace
   groups (`1`/`1b` … `9`/`9b`, `parsec`/`parsecb`) into one logical dot per base workspace, click
   switching the whole pair (T80); `TaskList` is a local subclass with
@@ -614,9 +622,10 @@ element-text { vertical-align: 0.5; }
 - **DWM Acrylic/Mica, Explorer rounded corners, taskbar acrylic blur:** Windows-only composition
   features. Closest substitute: picom GLX dual_kawase blur + `corner-radius = 12` + warm alpha
   surfaces and Qt/rofi/dunst styling.
-- **Windows 11 Snap Layouts, taskbar grouping/flyouts, system tray overflow, Win11 notification
+- **Windows 11 Snap Layouts, taskbar grouping/flyouts, Win11 notification
   center, PowerToys Run (action search/web search), Explorer tabs/home:** not available as native
-  Qtile stack features; use Qtile layouts/group, rofi drun, dunst, thunar.
+  Qtile stack features; use Qtile layouts/group, rofi drun, dunst, thunar. The tray overflow menu
+  is an in-config popup instead (T87).
 - **Window titlebars:** Qtile is borderless; reference windows largely hide active borders too.
   Accepting no titlebar matches the visual clean look; if a window needs moving/resizing use
   Qtile's floating drag/resize bindings.
