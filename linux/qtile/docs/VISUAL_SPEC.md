@@ -160,7 +160,7 @@ References analyzed (`/home/h/rice-references/`):
 | App window opacity | `0.88` (file manager); `1.0` others | Keep terminal/browser opaque or app-native alpha for legibility |
 | Overlay opacity | `0.94` (rofi/dunst) | Warm brown acrylic |
 | Bar opacity | `0.93` (`#1a1714ee`) | Excludes bar from picom blur for performance; close enough visually |
-| Floating pill | `38 px` transparent bar window; `36 px` pill inset `1 px` (1080p y=1043–1078); content-sized width min `72%` of bar (T48 measured `1382 px` rel x269–1650); radius `18 px`; fill `#1a1714ee` | T43 config / T48 V1/V3 measured; centered pill; transparent outside; `reserve=False` auto-hide 0.55 s |
+| Floating pill | `44 px` transparent bar window; `42 px` pill inset `1 px` (1080p y=1037–1078); content-sized width min `72%` of bar (T48 measured `1382 px` rel x269–1650); radius `18 px`; fill `#1a1714ee` | T43 config / T48 V1/V3 measured; centered pill; transparent outside; `reserve=False` auto-hide 0.55 s |
 | Blur | dual_kawase, `strength = 5`, `size = 5` | Moderate; reference 1.3 is upper bound (~40–60 px visual) |
 | Window corner radius | `12 px` | picom `corner-radius=12`; T48 measured ≈12 px; fullscreen `0` |
 | Overlay radius | `14 px` | Launcher/notifications |
@@ -177,7 +177,7 @@ References analyzed (`/home/h/rice-references/`):
 | UI font | `JetBrainsMono Nerd Font` 10–11 pt (bar/dunst/rofi), reference look ≈ Segoe UI / Inter; accepted Nerd Mono substitution |
 | Terminal font | `JetBrainsMono Nerd Font` 11 pt (installed W17; Noto Sans Mono fallback if absent) |
 | Desktop labels | `JetBrainsMono Nerd Font` 9–10 px (pcmanfm-qt `Font=JetBrainsMono Nerd Font,10`), white `#f2eee8`, label shadow not exposed by settings.conf |
-| Taskbar/bar height | `38 px` bar window, `36 px` centered pill inset `1 px`, radius `18 px`, T48 measured width `1382 px`; padding `6–8 px`; icon size dock `24 px` / TaskList `22 px` (T43) |
+| Taskbar/bar height | `44 px` bar window, `42 px` centered pill inset `1 px`, radius `18 px`, T48 measured width `1382 px`; padding `6–8 px`; icon size dock `24 px` / TaskList `22 px` (T43) |
 | Launcher | width `640 px` (VISUAL_PARITY canonical), max 4 rows, row height `44–48 px`, search text `15–16 px`, result `13–14 px`, subtitle `10–11 px`; 3 px left stripe/2-line subtitles accepted LIMIT |
 | Bar spacing | widget padding `4–8 px`; separator `1 px` line, `padding=8`; gap between centered icons ≈ `6–10 px` |
 | Desktop icons | `DesktopIconSize=40`; grid spacing not exposed by `settings.conf` (closest default; optional qss/theme tuning) |
@@ -192,7 +192,7 @@ file map from [OPERATIONS.md](./OPERATIONS.md).
 
 Layouts/windows:
 
-- `layout.Bsp(margin=6, border_width=0)` is the T52 default (`config.py:1774`), with `layout.Columns`
+- `layout.Bsp(margin=6, border_width=0)` is the T52 default (`config.py:3182`), with `layout.Columns`
   fallback for resize helpers → **12 px inner gaps** (matching GlazeWM `inner_gap: 12px`); outer edge is 6 px in the current plan (exact 12 px outer needs custom layout/screen padding). Keep `border_width=0` on tiled/floating layouts (no focus ring).
 - Floating rules for pcmanfm-qt desktop and dialogs remain as in the existing config; picom handles
   rounding/transparency; do not add Qtile border decorations.
@@ -264,10 +264,10 @@ bar_widgets = [
 ]
 
 bar_obj = FloatingPillBar(
-    bar_widgets, 38,
+    bar_widgets, 44,
     background="#00000000", opacity=1,
     border_width=0, margin=0, reserve=False,
-    # transparent window; centered 36 px/r18 pill drawn by FloatingPillBar (T43/T48)
+    # transparent window; centered 42 px/r18 pill drawn by FloatingPillBar (T43/T48)
 )
 ```
 
@@ -304,11 +304,11 @@ Notes:
   `Clock`, `StatusNotifier`, `_volume_widget()`, `SysBattery`, and a 12 px `ShowDesktopStrip`
   (`_show_desktop_strip()`, T76d) at the right end; taskbar internal windows are restacked above
   eligible normal/floating/kept-above windows and desktop but below higher-layer windows such as
-  focused fullscreen/scratchpad (T78b). Bar is 38 px bottom transparent
-  window, `reserve=False`, centered pill 36 px high inset 1 px, content width min 72% (T48
+  focused fullscreen/scratchpad (T78b). Bar is 44 px bottom transparent
+  window, `reserve=False`, centered pill 42 px high inset 1 px, content width min 72% (T48
   measured 1382 px), radius 18 px (T43/T48); `map_state=2` per screen (T9/W16). The old bar
   LaunchBar path/label widget is not in the current bar widgets (launcher is rofi Win+R).
-- No automatic idle locker/lock key is configured (T14): `Super+L` unbound, power-menu Lock calls
+- No automatic idle locker is started (T14): `Super+L` spawns `light-locker-command -l` but is inert while no locker runs, power-menu Lock calls
   `loginctl lock-session` (inert with no listener/handler); never add xss-lock/slock startup.
   Alt+Tab uses `switcher.py`'s 4×3 thumbnail grid with per-wid cached last-good thumbnails on
   capture failure (T12) and T75c cursor-monitor filtering: the monitor under the pointer's current
@@ -426,7 +426,7 @@ DesktopShortcuts=
   Papirus) approximate the reference.
 - **Work area/bar overlap:** Qtile's bottom bar sets an EWMH strut; pcmanfm-qt should place icons
   inside the remaining work area. Restart `pcmanfm-qt --desktop` after the bar exists; verify with
-  `xprop` / visible icon row that nothing sits under the 38 px bar. Do not enable a second desktop
+  `xprop` / visible icon row that nothing sits under the 44 px bar. Do not enable a second desktop
   manager; keep one `pcmanfm-qt --desktop` from `startup_once`.
 - **Picom relationship:** desktop window type is excluded from blur/rounding/shadow, so the
   wallpaper stays sharp and Windows-like desktop icons remain readable. Desktop file manager
@@ -527,7 +527,7 @@ itself draws square windows); keep padding internal enough for the radius.
 ```
 
 - Picom rule for `dunst` adds blur/radius/shadow; exclude notifications from desktop/bar rules.
-- `offset` places the first notification 12 px from the right and below the 38 px bar (50 px).
+- `offset` places the first notification 12 px from the right and 50 px from the top edge (the bottom bar's 44 px height does not affect this top-right origin).
 - Keep dunst as the sole notification owner (no Qtile Notify widget); system tray via
   extras.StatusNotifier.
 
@@ -659,10 +659,10 @@ Source: `/home/h/.dotfiles/windows/.glzr/glazewm/config.yaml` (read-only analysi
 | Window transparency | `transparency.enabled: false` (focused & others, 95%) | Strong acrylic/blur in Explorer and overlays | picom rules: file manager 0.88 + blur; overlay 0.96 + blur; normal apps opaque; kitty own 0.90 (`kitty.conf`); desktop/bar square |
 | Floating behavior | `floating: centered: true` | Floating Explorer/Spotify centered-ish over desktop | Use Qtile floating layout plus existing float rules; center new floats if configured |
 | Fullscreen | `fullscreen: maximized: true` | Not demonstrated | picom fullscreen rule disables radius/blur/shadow; Qtile fullscreen group behavior |
-| Taskbar | GlazeWM config has none (Windows taskbar outside GlazeWM) | Bottom 38–48 px dark translucent bar, centered icons, right tray/2-line clock | Current: `FloatingPillBar` 38 px transparent window with 36 px centered pill inset 1 px, width min 72% (T48 measured 1382 px), radius 18 px, `#1a1714ee`, `reserve=False`; `PillSpacer` lead/gap markers center `CompactGroupBox` (paired-group dots, T80) + `DockWidget` (T43 open-window icons, `item_width=56`, `icon_size=24`, effective hover 1.45×/100 px/200 ms, T54 screen-group filter, T57 preview clamp/retry, accent underline) + `TaskList` fallback 56 px; right `_volume_widget` (36/22, hover 1.0, `Vol`/`Mute`), two-line `Clock`, `StatusNotifier`, custom `SysBattery` (`BAT n%` + ` CHG`/` AC`), and right-end 12 px `ShowDesktopStrip` (per-monitor Win+D, T76d); taskbar restacked above eligible windows below fullscreen/scratchpad layers (T78b); excluded from picom blur; T16/T48/T72 measured (V8 PASS; V10 accepted primary/left-only LIMIT T79/T70/T83) |
+| Taskbar | GlazeWM config has none (Windows taskbar outside GlazeWM) | Bottom 38–48 px dark translucent bar, centered icons, right tray/2-line clock | Current: `FloatingPillBar` 44 px transparent window with 42 px centered pill inset 1 px, width min 72% (T48 measured 1382 px), radius 18 px, `#1a1714ee`, `reserve=False`; `PillSpacer` lead/gap markers center `CompactGroupBox` (paired-group dots, T80) + `DockWidget` (T43 open-window icons, `item_width=56`, `icon_size=24`, effective hover 1.45×/100 px/200 ms, T54 screen-group filter, T57 preview clamp/retry, accent underline) + `TaskList` fallback 56 px; right `_volume_widget` (36/22, hover 1.0, `Vol`/`Mute`), two-line `Clock`, `StatusNotifier`, custom `SysBattery` (`BAT n%` + ` CHG`/` AC`), and right-end 12 px `ShowDesktopStrip` (per-monitor Win+D, T76d); taskbar restacked above eligible windows below fullscreen/scratchpad layers (T78b); excluded from picom blur; T16/T48/T72 measured (V8 PASS; V10 accepted primary/left-only LIMIT T79/T70/T83) |
 | Task view (Win+Tab) | Windows OS | Windows 11 all-window thumbnail grid | `switcher.py` `TaskView` static all-window grid incl. current window, max 12 items (4×3), cached thumbnails/icon fallback (T24); wired to `Super+Tab` (`mod4+Tab`) in `config.py` (T30); T75c Alt+Tab MRU filters to the cursor monitor's current group with `Win+Alt+Tab` unioning every monitor's current group while `TaskView` stays all-window |
-| OSD popup | none (DockWidget volume only) | Windows volume/brightness overlay | standalone `osd.py` (T25) 240×76 warm popup, ~1.5 s auto-close, qtile-extras `PopupRelativeLayout` or ctypes/libX11 fallback; volume `pactl`→`wpctl`, brightness sysfs (needs `video` group/udev) or `brightnessctl`; wired to `XF86Audio*`/`XF86MonBrightness*` in `config.py` (T30); `python3 osd.py --self-test` |
-| Launcher | PowerToys Run / PowerToys Accents | Warm brown acrylic overlay with rows/icons/subtitles | rofi modes `drun,run,files,quick-actions` overlay 640 px / radius 14 / 4 lines / warm panel + placeholder/active/urgent states; `quick-actions` `=` safe calculator, `?`/`web` DuckDuckGo, URL/file passthrough; 3 px stripe + 2-line subtitles + no plugins/web previews accepted LIMIT; T16 V7 PASS (640 px, 4 rows) |
+| OSD popup | none (DockWidget volume only) | Windows volume/brightness overlay | standalone `osd.py` (T25) 240×76 warm popup, ~1.5 s auto-close, qtile-extras `PopupRelativeLayout` (the only OSD window; no ctypes/libX11 fallback); volume `pactl`→`wpctl`, brightness sysfs (needs `video` group/udev) or `brightnessctl`; wired to `XF86Audio*`/`XF86MonBrightness*` in `config.py` (T30); `python3 osd.py --self-test` |
+| Launcher | PowerToys Run / PowerToys Accents | Warm brown acrylic overlay with rows/icons/subtitles | rofi modes `combi,drun,run,files,quick-actions,window,powertoys-run` (combi-modes `powertoys-run,drun,window,files`) overlay 640 px / radius 14 / 4 lines / warm panel + placeholder/active/urgent states; `quick-actions` `=` safe calculator, `?`/`web` DuckDuckGo, URL open, `> CMD` confirmed shell mode, uuid/hash/base64/service helpers, fd/plocate file search; 3 px stripe + 2-line subtitles + no plugins/web previews accepted LIMIT; T16 V7 PASS (640 px, 4 rows) |
 | Wallpaper/desktop | Not in GlazeWM config | Warm amber/red anime wallpaper, colorful desktop icons | pcmanfm-qt desktop, `kaworu.png` with `WallpaperMode=zoom` and `PerScreenWallpaper=true`, 40 px icons (`DesktopIconSize=40`), shortcuts `Home,Trash,Computer,Network` (W17); T79/T70/T83 accepted V10 LIMIT: all 8 shortcuts (4 pcmanfm-qt + 4 helpers) primary/left only via one union `DesktopWindow`, right icon-free (Windows primary-only; no upstream patch planned) |
 | Window transparency discrepancy | Config disables transparency (95% enabled=false) yet screenshots are heavily translucent | Acrylic comes from Windows DWM/Explorer/PowerToys layers, not GlazeWM | Don’t copy `transparency.enabled=false`; use targeted picom opacity rules only where the reference needs acrylic |
 

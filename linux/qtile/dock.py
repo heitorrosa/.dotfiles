@@ -79,8 +79,11 @@ Public API
 
 Interactions
 ------------
-* Left click item: focus running window, or launch pinned app if it has no
-  window (clicking a multi-window pinned app focuses its current/first window).
+* Left click item: Windows taskbar toggle for a running window: the focused
+  window is minimized, a minimized or unfocused one is restored and focused;
+  a pinned app with no window launches instead (clicking a multi-window pinned
+  app toggles its current/first window). A focused fullscreen window is left
+  alone (no minimize) so its fullscreen state is never stranded.
 * Middle click taskbar item: close all windows in this bar's current
   group/workspace; on the volume item it toggles mute.
 * Ctrl+left click taskbar item (Windhawk keysToEndTask): end all windows in
@@ -99,10 +102,10 @@ Interactions
   the top of its slot.
 * Hovering a task item for ``preview_delay`` seconds shows a small window
   preview popup above the dock using in-RAM XComposite thumbnails from
-  ``switcher._resolve_thumbnail``: thumbnails are prewarmed one capture per
+  ``thumbnails._resolve_thumbnail``: thumbnails are prewarmed one capture per
   tick during the delay and the popup is built synchronously with a bounded
   capture budget (icon/glyph fallback; disabled safely if the preview toolkit
-  or switcher is unavailable).
+  or thumbnails module is unavailable).
 * Auto-hide hides only the dock widget itself while keeping the bar and its
   other widgets visible; pointer polling uses ``qtile.core.get_mouse_position``
   and the bar's ``reserve`` flag is never modified. Re-reads window/group
@@ -112,7 +115,8 @@ Known limitations / degradation
 -------------------------------
 * Icons come from the XDG icon theme or listed paths; missing or undecodable
   icons fall back to Nerd Font glyphs, then to the item name's first letter.
-  Surfaces are cached per path and lookup size.
+  Surfaces are cached per path and lookup size in a bounded LRU (128 entries;
+  evicted surfaces are finished at the end of the draw pass).
 * Volume controls require the ``pactl`` binary and a running PulseAudio or
   PipeWire server; failures are logged once and leave the volume item inert.
 * Context menu requires ``qtile_extras.popup.menu``; if unavailable the menu
@@ -141,13 +145,40 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
+from collections import OrderedDict
 from libqtile import bar, hook
 from libqtile.log_utils import logger
-from libqtile.utils import rgb as _libqtile_rgb
 from libqtile.widget import base
+
+_DOCK_DIR = (
+    os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else ""
+)
+if _DOCK_DIR and _DOCK_DIR not in sys.path:
+    sys.path.insert(0, _DOCK_DIR)
+
+from ui.dock_draw import (
+    DockPainter,
+    clear_colour,
+    decode_icon_surface,
+    fit_icon_px as _fit_icon_px,
+    fit_icon_rect as _fit_icon_rect,
+    icon_size,
+)
+from ui.menus import MenuMixin, _menu_geometry_self_test
+from ui.volume import VolumeIconMixin
+from ui.previews import (
+    PreviewMixin,
+    _DEFAULT_GLYPH,
+    _preview_cache_self_test,
+    _preview_gating_self_test,
+    _preview_geometry_self_test,
+    _preview_strip_self_test,
+    _safe_getattr,
+)
 
 try:
     import cairocffi
@@ -159,18 +190,6 @@ try:
     from xdg.IconTheme import getIconPath as _xdg_get_icon_path
 except Exception:  # pragma: no cover - optional dependency
     _xdg_get_icon_path = None
-
-try:
-    from qtile_extras.popup.menu import PopupMenu, PopupMenuItem
-except Exception:  # pragma: no cover - optional dependency
-    PopupMenu = None
-    PopupMenuItem = None
-
-try:
-    from qtile_extras.popup.toolkit import PopupGridLayout, PopupImage, PopupText
-except Exception:  # pragma: no cover - optional dependency
-    PopupGridLayout = PopupImage = PopupText = None
-
 
 PINNED = [
     {
@@ -211,10 +230,7 @@ PINNED = [
     },
 ]
 
-_DEFAULT_GLYPH = "\uf15b"
-_PREVIEW_SYNC_BUDGET = 0.15
-_PREVIEW_PREWARM_SLICE = 0.03
-_VOLUME_RE = re.compile(r"(\d+)%")
+_SURFACE_CACHE_CAP = 128
 _X11_CONTROL_MASK = 0x0004
 _GLYPH_RULES = (
     (("terminal", "kitty", "alacritty", "wezterm", "foot", "xterm", "konsole"), "\uf120"),
@@ -250,42 +266,6 @@ _ICON_ALIASES = {
 }
 
 
-def _safe_getattr(obj, name, default=None):
-    try:
-        return getattr(obj, name, default)
-    except Exception:
-        return default
-
-
-def _taskbar_menu_position(bar, qtile, anchor_x, width, height, gap=6):
-    """Return PopupGridLayout.show(relative_to=1) coords above the taskbar."""
-    bar_x = float(_safe_getattr(bar, "x", 0) or 0)
-    bar_y = float(_safe_getattr(bar, "y", 0) or 0)
-    bar_w = float(_safe_getattr(bar, "width", 0) or 0)
-    bar_h = float(_safe_getattr(bar, "height", 0) or 0)
-    current_screen = _safe_getattr(qtile, "current_screen", None)
-    bar_screen = _safe_getattr(bar, "screen", None)
-    screen = bar_screen if bar_screen is not None else current_screen
-    sx = float(_safe_getattr(screen, "x", 0) or 0)
-    sy = float(_safe_getattr(screen, "y", 0) or 0)
-    sw = float(_safe_getattr(screen, "width", 0) or 0)
-    sh = float(_safe_getattr(screen, "height", 0) or 0)
-    if anchor_x is None:
-        anchor_x = bar_x + bar_w / 2.0
-    abs_x = float(anchor_x) - width / 2.0
-    abs_y = bar_y - height - gap
-    if sh > 0 and abs_y < sy:
-        abs_y = bar_y + bar_h + gap
-    if sw > 0:
-        abs_x = min(max(abs_x, sx), sx + sw - width)
-    if sh > 0:
-        abs_y = min(max(abs_y, sy), sy + sh - height)
-    origin = current_screen if current_screen is not None else screen
-    origin_x = float(_safe_getattr(origin, "x", 0) or 0)
-    origin_y = float(_safe_getattr(origin, "y", 0) or 0)
-    return int(round(abs_x - origin_x)), int(round(abs_y - origin_y))
-
-
 def _window_ident(win):
     """Stable identity for a window across item refresh/reorder."""
     ident = _safe_getattr(win, "wid", None)
@@ -293,18 +273,6 @@ def _window_ident(win):
         inner = _safe_getattr(win, "window", None)
         ident = _safe_getattr(inner, "wid", None) or _safe_getattr(inner, "id", None)
     return ident if ident is not None else id(win)
-
-
-def _preview_strip_index(x, count, cell_width, margin=4):
-    """Map popup-local x to a thumbnail column index (clamped)."""
-    if count <= 0:
-        return None
-    try:
-        width = float(cell_width) or 1.0
-        index = int((float(x) - float(margin)) // width)
-    except Exception:
-        return None
-    return max(0, min(int(count) - 1, index))
 
 
 def _safe_str(value):
@@ -492,32 +460,6 @@ def icon_path(name, size=48, extra_names=()):
         if found:
             return found
     return None
-
-
-def _fit_icon_rect(src_w, src_h, size):
-    """Largest aspect-preserving centred rect (x, y, w, h) inside a size box."""
-    try:
-        sw = float(src_w)
-        sh = float(src_h)
-        box = float(size)
-    except (TypeError, ValueError):
-        return (0.0, 0.0, 0.0, 0.0)
-    if sw <= 0.0 or sh <= 0.0 or box <= 0.0:
-        return (0.0, 0.0, 0.0, 0.0)
-    scale = min(box / sw, box / sh)
-    w = sw * scale
-    h = sh * scale
-    return ((box - w) / 2.0, (box - h) / 2.0, w, h)
-
-
-def _fit_icon_px(src_w, src_h, px):
-    """Aspect-preserving raster size for an icon decoded into a px box."""
-    try:
-        box = max(1, int(px))
-    except (TypeError, ValueError):
-        box = 1
-    _x, _y, w, h = _fit_icon_rect(src_w, src_h, box)
-    return max(1, int(round(w))), max(1, int(round(h)))
 
 
 def normalize_apps(apps=None):
@@ -784,7 +726,7 @@ class _DockItem:
         return f"_DockItem({self.kind!r}, {self.key!r}, windows={len(self.windows)})"
 
 
-class DockWidget(base._Widget):
+class DockWidget(PreviewMixin, MenuMixin, VolumeIconMixin, base._Widget):
     """Rounded hover-magnifying dock for pinned apps and running windows."""
 
     defaults = [
@@ -871,7 +813,8 @@ class DockWidget(base._Widget):
         self._hooks_subscribed = False
         self._hook_handler = None
         self._hooked_events = []
-        self._surface_cache = {}
+        self._surface_cache = OrderedDict()
+        self._surface_finish_queue = []
         self._icon_path_cache = {}
         self._menu = None
         self._volume = None
@@ -954,15 +897,9 @@ class DockWidget(base._Widget):
                 except Exception:
                     pass
         for surface in list(self._surface_cache.values()):
-            if surface is None:
-                continue
-            finish = _safe_getattr(surface, "finish", None)
-            if callable(finish):
-                try:
-                    finish()
-                except Exception:
-                    pass
+            self._queue_surface_finish(surface)
         self._surface_cache.clear()
+        self._flush_surface_finish()
         try:
             super().finalize()
         except Exception:
@@ -1374,9 +1311,12 @@ class DockWidget(base._Widget):
         self._icon_path_cache[key] = path
         return path
 
+    def _window_icon(self, win, size=48):
+        return window_icon(win, size)
+
     def _item_glyph(self, item):
         if item.kind == "volume":
-            return self.mute_glyph if self._muted else self.volume_glyph
+            return self._volume_glyph()
         if item.kind == "app" and item.spec is not None:
             glyph = item.spec.get("glyph")
             if glyph:
@@ -1586,19 +1526,50 @@ class DockWidget(base._Widget):
         elif action == "keep_above":
             self._toggle_keep_above(win)
 
+    def _taskbar_click_action(self, win):
+        """Decide a left click on a task item: "minimize", "focus" or "none".
+
+        Windows taskbar toggle: the focused window minimizes; a minimized or
+        unfocused window is restored/focused. A focused window of another
+        group is focused (never minimized) and a focused fullscreen window is
+        left alone, so fullscreen state is never stranded (the bar sits below
+        it anyway, T78b).
+        """
+        if win is None:
+            return "none"
+        if bool(_safe_getattr(win, "minimized", False)):
+            return "focus"
+        if not self._window_is_active(win):
+            return "focus"
+        group = _safe_getattr(win, "group", None)
+        active = self._active_group()
+        if group is not None and active is not None and group is not active:
+            return "focus"
+        if bool(_safe_getattr(win, "fullscreen", False)):
+            return "focus"
+        return "minimize"
+
+    def _activate_window(self, win):
+        if win is None:
+            return
+        if self._taskbar_click_action(win) == "minimize":
+            self._minimize_window(win)
+        else:
+            self._focus_window(win)
+
     def _activate_item(self, item):
         if item is None:
             return
         if item.kind == "app":
             win = self._target_window(item)
             if win is not None:
-                self._focus_window(win)
+                self._activate_window(win)
             else:
                 self._launch(item.spec)
         elif item.kind == "window":
             win = self._target_window(item)
             if win is not None:
-                self._focus_window(win)
+                self._activate_window(win)
         elif item.kind == "volume":
             self._toggle_mute()
         try:
@@ -1657,229 +1628,11 @@ class DockWidget(base._Widget):
         except Exception:
             logger.debug("DockWidget: click pulse failed", exc_info=True)
 
-    # ------------------------------------------------------------------ volume
-    def _pactl(self, *args):
-        cmd = ["pactl", *args]
-        try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=1.0, check=False)
-        except Exception as exc:
-            if not self._pactl_warned:
-                self._pactl_warned = True
-                logger.warning("DockWidget: pactl unavailable (%s); volume controls disabled", exc)
-            return None
-        if res.returncode != 0 and not self._pactl_warned:
-            self._pactl_warned = True
-            logger.warning(
-                "DockWidget: pactl failed (%s): %s",
-                " ".join(cmd),
-                (res.stderr or "").strip(),
-            )
-        return res
-
-    def _query_volume_state(self):
-        volume = None
-        muted = None
-        res = self._pactl("get-sink-volume", "@DEFAULT_SINK@")
-        if res is not None and res.returncode == 0:
-            match = _VOLUME_RE.search(res.stdout or "")
-            if match:
-                try:
-                    volume = max(0, min(100, int(match.group(1))))
-                except Exception:
-                    volume = None
-        res = self._pactl("get-sink-mute", "@DEFAULT_SINK@")
-        if res is not None and res.returncode == 0:
-            out = (res.stdout or "").strip().lower()
-            if "yes" in out:
-                muted = True
-            elif "no" in out:
-                muted = False
-            elif out.endswith("1") or out.endswith("true"):
-                muted = True
-            elif out.endswith("0") or out.endswith("false"):
-                muted = False
-        return volume, muted
-
-    def _initial_volume_query(self):
-        if getattr(self, "finalized", False) or not self.volume_enabled:
-            return
-        try:
-            volume, muted = self._query_volume_state()
-            changed = False
-            if volume is not None and volume != self._volume:
-                self._volume = volume
-                changed = True
-            if muted is not None and muted != self._muted:
-                self._muted = muted
-                changed = True
-            if changed and not self._auto_hidden:
-                self._redraw()
-        except Exception:
-            logger.exception("DockWidget: initial volume query failed")
-
     def _focused_window_fullscreen(self):
         """True when the focused window is fullscreen (taskbar stays below it, T78b)."""
         qtile = getattr(self, "qtile", None)
         win = _safe_getattr(qtile, "current_window", None)
         return bool(_safe_getattr(win, "fullscreen", False))
-
-    def _adjust_volume(self, delta):
-        if self._focused_window_fullscreen():
-            return
-        res = self._pactl("set-sink-volume", "@DEFAULT_SINK@", f"{int(delta):+d}%")
-        if res is None or res.returncode != 0:
-            return
-        volume, muted = self._query_volume_state()
-        if volume is None and self._volume is not None:
-            volume = max(0, min(100, int(round(self._volume)) + int(delta)))
-        if volume is not None:
-            self._volume = volume
-        if muted is not None:
-            self._muted = muted
-        self._redraw()
-
-    def _toggle_mute(self):
-        if self._focused_window_fullscreen():
-            return
-        res = self._pactl("set-sink-mute", "@DEFAULT_SINK@", "toggle")
-        if res is None or res.returncode != 0:
-            return
-        volume, muted = self._query_volume_state()
-        if volume is not None:
-            self._volume = volume
-        if muted is not None:
-            self._muted = muted
-        else:
-            self._muted = not self._muted
-        self._redraw()
-
-    # ------------------------------------------------------------------ context menu
-    def _menu_item(self, text, callback):
-        if PopupMenuItem is None:
-            return None
-        kwargs = {
-            "text": text,
-            "font": self.font,
-            "fontsize": int(self.menu_fontsize),
-            "foreground": self.foreground,
-            "foreground_highlighted": self.foreground,
-            "highlight": self.menu_highlight,
-            "highlight_method": "block",
-            "mouse_callbacks": {"Button1": callback},
-        }
-        try:
-            return PopupMenuItem(**kwargs)
-        except Exception:
-            try:
-                return PopupMenuItem(text=text, mouse_callbacks={"Button1": callback})
-            except Exception:
-                logger.exception("DockWidget: could not create menu item %r", text)
-                return None
-
-    def _open_context_menu(self, slot):
-        if slot is None:
-            return
-        if PopupMenu is None or PopupMenuItem is None:
-            logger.warning("DockWidget: qtile_extras PopupMenu unavailable; context menu disabled")
-            return
-        if getattr(self, "finalized", False) or not getattr(self, "configured", False):
-            return
-        item = slot["item"]
-        try:
-            old = self._menu
-            self._menu = None
-            if old is not None:
-                fn = _safe_getattr(old, "kill", None) or _safe_getattr(old, "hide", None)
-                if callable(fn):
-                    try:
-                        fn()
-                    except Exception:
-                        pass
-            entries = []
-            if item.kind == "volume":
-                entries.append(("Mute" if not self._muted else "Unmute", self._toggle_mute))
-                entries.append(("Volume +2%", lambda: self._adjust_volume(2)))
-                entries.append(("Volume -2%", lambda: self._adjust_volume(-2)))
-            else:
-                win = self._target_window(item)
-                if win is not None:
-                    entries.append(("Minimize", lambda w=win: self._minimize_window(w)))
-                    entries.append(("Maximize", lambda w=win: self._maximize_window(w)))
-                    above_label = "Unkeep above" if self._is_kept_above(win) else "Keep above"
-                    entries.append((above_label, lambda w=win: self._toggle_keep_above(w)))
-                    entries.append(("Close", lambda w=win: self._close_window(w)))
-                    if item.kind == "app" and len(item.windows) > 1:
-                        windows = list(item.windows)
-                        entries.append(
-                            (
-                                f"Close all ({len(windows)})",
-                                lambda ws=windows: [self._close_window(w) for w in ws],
-                            )
-                        )
-                elif item.kind == "app" and item.spec is not None:
-                    spec = item.spec
-                    entries.append(("Launch", lambda s=spec: self._launch(s)))
-            menu_items = []
-            for text, callback in entries:
-                widget = self._menu_item(text, callback)
-                if widget is not None:
-                    menu_items.append(widget)
-            if not menu_items:
-                return
-            menu = PopupMenu.generate(
-                self.qtile,
-                menuitems=menu_items,
-                font=self.font,
-                fontsize=int(self.menu_fontsize),
-                menu_width=int(self.menu_width),
-                background=self.menu_background,
-                border=self.pill_border or self.foreground_dim,
-                border_width=1,
-                margin=6,
-                hide_on_mouse_leave=True,
-            )
-            menu_h = int(round(float(_safe_getattr(menu, "height", 0) or 0)))
-            if menu_h <= 0:
-                rows = sum(int(_safe_getattr(it, "row_span", 2) or 2) for it in menu_items)
-                menu_h = rows * int(self.menu_fontsize)
-            menu_w = int(round(float(_safe_getattr(menu, "width", 0) or 0)))
-            if menu_w <= 0:
-                menu_w = int(self.menu_width)
-            bar = getattr(self, "bar", None)
-            bar_x = float(_safe_getattr(bar, "x", 0) or 0)
-            ox = float(getattr(self, "offsetx", 0) or 0)
-            cx = slot["cx"] if "cx" in slot else None
-            anchor_x = bar_x + ox + float(cx) if cx is not None else None
-            menu_x, menu_y = _taskbar_menu_position(
-                bar, self.qtile, anchor_x, menu_w, menu_h
-            )
-            self._menu = menu
-            try:
-                menu.show(x=menu_x, y=menu_y, relative_to=1)
-            except TypeError:
-                try:
-                    menu.show()
-                except Exception:
-                    logger.debug("DockWidget: menu show failed", exc_info=True)
-        except Exception:
-            logger.exception("DockWidget: context menu failed")
-            self._menu = None
-
-    def _menu_open(self):
-        menu = self._menu
-        if menu is None:
-            return False
-        for attr in ("_killed", "killed"):
-            if bool(_safe_getattr(menu, attr, False)):
-                self._menu = None
-                return False
-        widget = _safe_getattr(menu, "widget", None)
-        if widget is not None:
-            visible = _safe_getattr(widget, "visible", None)
-            if visible is False:
-                self._menu = None
-                return False
-        return True
 
     # ------------------------------------------------------------------ hover/animation
     def _reset_scales(self):
@@ -2057,22 +1810,6 @@ class DockWidget(base._Widget):
         except Exception:
             return None
 
-    def _pointer_in_preview(self, pointer_root=None):
-        rect = getattr(self, "_preview_rect", None)
-        if not rect:
-            return False
-        if pointer_root is None:
-            pointer_root = self._get_pointer_root()
-        if pointer_root is None:
-            return False
-        try:
-            x = float(pointer_root[0])
-            y = float(pointer_root[1])
-            rx, ry, rw, rh = [float(v) for v in rect]
-            return rx <= x <= rx + rw and ry <= y <= ry + rh
-        except Exception:
-            return False
-
     def _update_pointer(self, now, pointer_root):
         if self._auto_hidden or self.bar is None:
             return False
@@ -2149,501 +1886,6 @@ class DockWidget(base._Widget):
             delay = max(0.02, float(self.poll_interval))
         if delay is not None:
             self._schedule_next(delay)
-
-    # ------------------------------------------------------------------ preview popup
-    def _on_hover_key_changed(self, now, new_key):
-        if new_key is not None:
-            # Subtle bounce on hover enter/icon change; reuses the click pulse.
-            self._trigger_pulse(new_key, 0.35)
-        if self._preview_key is not None and self._preview_key != new_key:
-            self._hide_preview()
-            self._preview_key = None
-        if new_key is None:
-            self._preview_deadline = None
-            self._prewarm = None
-        elif new_key != self._preview_key:
-            try:
-                delay = max(0.0, float(self.preview_delay))
-            except Exception:
-                delay = 0.5
-            self._preview_deadline = now + delay
-            self._prewarm = None
-
-    def _update_preview(self, now):
-        if (
-            not self.preview_enabled
-            or self._auto_hidden
-            or not self._hovering
-            or self._hovered_key is None
-        ):
-            if self._preview is not None or self._preview_key is not None or self._preview_deadline is not None:
-                self._hide_preview()
-                self._preview_key = None
-                self._preview_deadline = None
-            return
-        key = self._hovered_key
-        if self._preview_key == key:
-            return
-        if self._preview_deadline is None:
-            try:
-                delay = max(0.0, float(self.preview_delay))
-            except Exception:
-                delay = 0.5
-            self._preview_deadline = now + delay
-        if now < self._preview_deadline:
-            try:
-                self._prewarm_preview(now, key)
-            except Exception:
-                logger.debug("DockWidget: preview prewarm skipped", exc_info=True)
-            return
-        self._preview_deadline = None
-        self._prewarm = None
-        try:
-            shown = self._show_preview(key)
-        except Exception:
-            logger.debug("DockWidget: preview show failed", exc_info=True)
-            self._hide_preview()
-            shown = False
-        self._preview_key = key if shown else None
-
-    def _hide_preview(self):
-        self._prewarm = None
-        self._preview_strip = None
-        self._preview_drag = None
-        self._preview_rect = None
-        popup = getattr(self, "_preview", None)
-        self._preview = None
-        if popup is None:
-            return
-        kill = _safe_getattr(popup, "kill", None)
-        if callable(kill):
-            try:
-                kill()
-                return
-            except Exception:
-                pass
-        hide = _safe_getattr(popup, "hide", None)
-        if callable(hide):
-            try:
-                hide()
-            except Exception:
-                pass
-
-    def _preview_file(self, wid):
-        """Scratch path used to present one dock preview image."""
-        path = getattr(self, "_preview_tmpdir", None)
-        if not path or not os.path.isdir(path):
-            try:
-                path = tempfile.mkdtemp(prefix="qtile-dock-preview-")
-            except Exception:
-                return None
-            self._preview_tmpdir = path
-        return os.path.join(path, f"preview_{wid}.png")
-
-    def _preview_targets(self, key):
-        """Return (slot, windows) for a hover key, or (None, [])."""
-        slots = self._slots or self._compute_slots()
-        slot = None
-        for candidate in slots:
-            if candidate["item"].key == key:
-                slot = candidate
-                break
-        if slot is None:
-            return None, []
-        item = slot["item"]
-        windows = self._ordered_windows(key, item.windows)
-        if not windows:
-            win = self._target_window(item)
-            if win is not None:
-                windows = [win]
-        return slot, windows
-
-    def _prewarm_preview(self, now, key):
-        """Capture at most one thumbnail per tick during the hover delay.
-
-        Fills the in-RAM switcher cache so the synchronous _show_preview at the
-        deadline presents images instead of stalling on capture.
-        """
-        if getattr(self, "qtile", None) is None:
-            return
-        state = getattr(self, "_prewarm", None)
-        if not isinstance(state, dict) or state.get("key") != key:
-            slot, windows = self._preview_targets(key)
-            state = {"key": key, "windows": list(windows), "index": 0}
-            self._prewarm = state
-        if state["index"] >= len(state["windows"]):
-            return
-        win = state["windows"][state["index"]]
-        state["index"] += 1
-        try:
-            import switcher
-        except Exception:
-            return
-        get_cached = _safe_getattr(switcher, "_thumb_cache_get", None)
-        resolve = _safe_getattr(switcher, "_resolve_thumbnail", None)
-        wid_of = _safe_getattr(switcher, "_wid_of", None)
-        if not callable(get_cached) or not callable(resolve) or not callable(wid_of):
-            return
-        try:
-            wid = wid_of(win)
-        except Exception:
-            wid = 0
-        fresh = _safe_getattr(switcher, "_THUMB_CACHE_FRESH_SECONDS", None)
-        try:
-            if get_cached(wid, max_age=fresh) is not None:
-                return
-        except Exception:
-            pass
-        out_path = self._preview_file(wid)
-        if not out_path:
-            return
-        try:
-            width = max(24, int(self.preview_width))
-            height = max(24, int(self.preview_height))
-        except Exception:
-            width, height = 200, 120
-        dpy = None
-        try:
-            opener = _safe_getattr(switcher, "_xopen", None)
-            if callable(opener):
-                dpy = opener()
-            resolve(
-                dpy,
-                win,
-                width,
-                height,
-                out_path,
-                deadline=time.monotonic() + _PREVIEW_PREWARM_SLICE,
-            )
-        except Exception:
-            logger.debug("DockWidget: preview prewarm failed", exc_info=True)
-        finally:
-            closer = _safe_getattr(switcher, "_xclose", None)
-            if dpy is not None and callable(closer):
-                try:
-                    closer(dpy)
-                except Exception:
-                    pass
-
-    def _preview_image_path(self, win, item, width, height):
-        path = None
-        try:
-            import switcher
-        except Exception:
-            switcher = None
-        if switcher is not None:
-            resolve = _safe_getattr(switcher, "_resolve_thumbnail", None)
-            wid = 0
-            wid_of = _safe_getattr(switcher, "_wid_of", None)
-            if callable(wid_of):
-                try:
-                    wid = wid_of(win)
-                except Exception:
-                    wid = 0
-            out_path = self._preview_file(wid)
-            get_cached = _safe_getattr(switcher, "_thumb_cache_get", None)
-            materialize = _safe_getattr(switcher, "_thumb_cache_materialize", None)
-            if callable(get_cached) and callable(materialize) and out_path:
-                try:
-                    max_age = _safe_getattr(
-                        switcher, "_THUMB_CACHE_FRESH_SECONDS", None
-                    )
-                    data = get_cached(wid, max_age=max_age)
-                except Exception:
-                    data = None
-                if data:
-                    try:
-                        if materialize(data, out_path):
-                            path = out_path
-                    except Exception:
-                        path = None
-            if path is None and callable(resolve) and out_path:
-                dpy = None
-                try:
-                    opener = _safe_getattr(switcher, "_xopen", None)
-                    if callable(opener):
-                        dpy = opener()
-                    path = resolve(
-                        dpy,
-                        win,
-                        width,
-                        height,
-                        out_path,
-                        deadline=time.monotonic() + _PREVIEW_SYNC_BUDGET,
-                    )
-                except Exception:
-                    logger.debug(
-                        "DockWidget: thumbnail resolve failed", exc_info=True
-                    )
-                    path = None
-                finally:
-                    closer = _safe_getattr(switcher, "_xclose", None)
-                    if dpy is not None and callable(closer):
-                        try:
-                            closer(dpy)
-                        except Exception:
-                            pass
-        if path:
-            try:
-                if os.path.isfile(path) and os.path.getsize(path) > 0:
-                    return path
-            except Exception:
-                pass
-        try:
-            icon = window_icon(win, max(32, min(width, height)))
-        except Exception:
-            icon = None
-        if icon:
-            return icon
-        try:
-            return self._item_icon_path(item)
-        except Exception:
-            return None
-
-    def _preview_position(self, slot, width, height):
-        bar = getattr(self, "bar", None)
-        qtile = getattr(self, "qtile", None)
-        bar_x = float(_safe_getattr(bar, "x", 0) or 0)
-        bar_y = float(_safe_getattr(bar, "y", 0) or 0)
-        bar_h = float(_safe_getattr(bar, "height", 0) or 0)
-        ox = float(getattr(self, "offsetx", 0) or 0)
-        oy = float(getattr(self, "offsety", 0) or 0)
-        current_screen = _safe_getattr(qtile, "current_screen", None)
-        bar_screen = _safe_getattr(bar, "screen", None)
-        screen = bar_screen if bar_screen is not None else current_screen
-        sx = float(_safe_getattr(screen, "x", 0) or 0)
-        sy = float(_safe_getattr(screen, "y", 0) or 0)
-        sw = float(_safe_getattr(screen, "width", 0) or 0)
-        sh = float(_safe_getattr(screen, "height", 0) or 0)
-        abs_x = bar_x + ox + float(slot["cx"]) - width / 2.0
-        abs_y = bar_y + oy - height - 6.0
-        if sh > 0 and abs_y < sy:
-            abs_y = bar_y + bar_h + 6.0
-        if sw > 0:
-            abs_x = min(max(abs_x, sx), sx + sw - width)
-        if sh > 0:
-            abs_y = min(max(abs_y, sy), sy + sh - height)
-        # PopupGridLayout.show(relative_to=1) offsets by current_screen, even
-        # when bar.screen differs (follow_mouse_focus=False).
-        origin = current_screen if current_screen is not None else screen
-        origin_x = float(_safe_getattr(origin, "x", 0) or 0)
-        origin_y = float(_safe_getattr(origin, "y", 0) or 0)
-        return int(round(abs_x - origin_x)), int(round(abs_y - origin_y))
-
-    def _bind_preview_drag(self, popup, strip):
-        orig_click = _safe_getattr(popup, "process_button_click", None)
-        orig_motion = _safe_getattr(popup, "process_pointer_motion", None)
-        orig_release = _safe_getattr(popup, "process_button_release", None)
-
-        def on_click(x, y, button):
-            if button == 1 and self._preview_drag_press(x, y, button):
-                return
-            if callable(orig_click):
-                orig_click(x, y, button)
-
-        def on_motion(x, y):
-            if self._preview_drag_motion(x, y):
-                return
-            if callable(orig_motion):
-                orig_motion(x, y)
-
-        def on_release(x, y, button):
-            if self._preview_drag_release(x, y, button):
-                return
-            if callable(orig_release):
-                orig_release(x, y, button)
-
-        popup.process_button_click = on_click
-        popup.process_pointer_motion = on_motion
-        popup.process_button_release = on_release
-
-    def _preview_drag_press(self, x, y, button=1):
-        if button != 1:
-            return False
-        strip = getattr(self, "_preview_strip", None)
-        if not strip:
-            return False
-        windows = strip.get("windows") or []
-        index = _preview_strip_index(
-            x, len(windows), strip.get("cell_width", 1.0), strip.get("margin", 4)
-        )
-        if index is None:
-            return False
-        self._preview_drag = {
-            "key": strip.get("key"),
-            "source": index,
-            "start_x": float(x),
-            "target": index,
-            "active": False,
-        }
-        return True
-
-    def _preview_drag_motion(self, x, y):
-        drag = getattr(self, "_preview_drag", None)
-        strip = getattr(self, "_preview_strip", None)
-        if not drag or not strip or drag.get("key") != strip.get("key"):
-            return False
-        try:
-            threshold = max(1.0, float(getattr(self, "preview_drag_threshold", 6)))
-        except Exception:
-            threshold = 6.0
-        try:
-            dx = abs(float(x) - float(drag.get("start_x", x)))
-        except Exception:
-            dx = 0.0
-        if dx >= threshold:
-            drag["active"] = True
-        if drag.get("active"):
-            windows = strip.get("windows") or []
-            index = _preview_strip_index(
-                x, len(windows), strip.get("cell_width", 1.0), strip.get("margin", 4)
-            )
-            if index is not None:
-                drag["target"] = index
-        return bool(drag.get("active"))
-
-    def _preview_drag_release(self, x, y, button=1):
-        drag = getattr(self, "_preview_drag", None)
-        self._preview_drag = None
-        strip = getattr(self, "_preview_strip", None)
-        if button != 1 or not drag or not strip or drag.get("key") != strip.get("key"):
-            return False
-        windows = strip.get("windows") or []
-        index = _preview_strip_index(
-            x, len(windows), strip.get("cell_width", 1.0), strip.get("margin", 4)
-        )
-        if drag.get("active") and index is not None:
-            source = drag.get("source", 0)
-            if source != index:
-                self._reorder_group_window(drag.get("key"), source, index)
-                self._hide_preview()
-                self._preview_key = None
-                self._preview_deadline = 0.0
-                schedule = getattr(self, "_schedule_next", None)
-                if callable(schedule):
-                    try:
-                        schedule(0.001)
-                    except Exception:
-                        pass
-            return True
-        source = drag.get("source", 0)
-        if 0 <= source < len(windows):
-            win = windows[source]
-            try:
-                self._focus_window(win)
-                self._trigger_pulse(drag.get("key"))
-            except Exception:
-                logger.debug("DockWidget: preview thumbnail click failed", exc_info=True)
-        return True
-
-    def _show_preview(self, key):
-        if PopupGridLayout is None or PopupImage is None or PopupText is None:
-            return False
-        qtile = getattr(self, "qtile", None)
-        if qtile is None or getattr(self, "bar", None) is None:
-            return False
-        slot, windows = self._preview_targets(key)
-        if slot is None or not windows:
-            return False
-        item = slot["item"]
-        try:
-            width = max(24, int(self.preview_width))
-            height = max(24, int(self.preview_height))
-        except Exception:
-            width, height = 200, 120
-        count = len(windows)
-        total_width = width * count
-        margin = 4
-        controls = []
-        for index, win in enumerate(windows):
-            path = self._preview_image_path(win, item, width, height)
-            control_kwargs = {
-                "row": 0,
-                "col": index,
-                "row_span": 1,
-                "col_span": 1,
-                "background": "#241f1b",
-                "can_focus": False,
-            }
-            control = None
-            if path:
-                try:
-                    control = PopupImage(filename=path, **control_kwargs)
-                except Exception:
-                    logger.debug("DockWidget: preview image failed", exc_info=True)
-                    control = None
-            if control is None:
-                try:
-                    glyph = self._item_glyph(item) or _DEFAULT_GLYPH
-                    control = PopupText(
-                        text=glyph,
-                        font=self.font,
-                        fontsize=max(12, min(width, height) // 3),
-                        foreground=self.foreground,
-                        h_align="center",
-                        v_align="middle",
-                        **control_kwargs,
-                    )
-                except Exception:
-                    logger.debug("DockWidget: preview fallback text failed", exc_info=True)
-                    return False
-            controls.append(control)
-        try:
-            popup = PopupGridLayout(
-                qtile,
-                rows=1,
-                cols=count,
-                controls=controls,
-                width=total_width,
-                height=height,
-                margin=margin,
-                background=self.menu_background,
-                border=self.pill_border or self.foreground_dim,
-                border_width=1,
-                opacity=1,
-                close_on_click=False,
-                keyboard_navigation=False,
-                initial_focus=None,
-                hide_on_mouse_leave=False,
-                hide_on_timeout=0,
-            )
-        except Exception:
-            logger.debug("DockWidget: preview popup creation failed", exc_info=True)
-            return False
-        strip = {
-            "key": key,
-            "windows": list(windows),
-            "cell_width": float(_safe_getattr(popup, "col_width", None) or width),
-            "margin": float(margin),
-            "count": count,
-        }
-        self._preview_strip = strip
-        if count > 1:
-            self._bind_preview_drag(popup, strip)
-        self._preview = popup
-        try:
-            x, y = self._preview_position(slot, total_width, height)
-            current_screen = _safe_getattr(qtile, "current_screen", None)
-            origin = current_screen if current_screen is not None else _safe_getattr(
-                getattr(self, "bar", None), "screen", None
-            )
-            origin_x = float(_safe_getattr(origin, "x", 0) or 0)
-            origin_y = float(_safe_getattr(origin, "y", 0) or 0)
-            self._preview_rect = (
-                origin_x + float(x),
-                origin_y + float(y),
-                float(total_width),
-                float(height),
-            )
-            try:
-                popup.show(x=x, y=y, relative_to=1)
-            except TypeError:
-                popup.show(x=x, y=y)
-        except Exception:
-            logger.debug("DockWidget: preview popup show failed", exc_info=True)
-            self._hide_preview()
-            return False
-        return True
 
     # ------------------------------------------------------------------ auto-hide
     def _hide_bar(self):
@@ -2831,259 +2073,113 @@ class DockWidget(base._Widget):
         self._activate_item(item)
 
     # ------------------------------------------------------------------ drawing helpers
+    def _dock_painter(self):
+        return DockPainter(
+            self.drawer,
+            width=self.width,
+            height=self.height,
+            font=self.font,
+            pill_margin=self.pill_margin,
+            pill_radius=self.pill_radius,
+            pill_background=self.pill_background,
+            pill_border=self.pill_border,
+            pill_border_width=self.pill_border_width,
+            foreground=self.foreground,
+            foreground_dim=self.foreground_dim,
+            accent=self.accent,
+            danger=self.danger,
+            icon_size=self._icon_size(),
+            show_labels=self.show_labels,
+            label_size=self.label_size,
+            muted=self._muted,
+        )
+
     def _clear_colour(self):
-        user_config = getattr(self, "_user_config", None) or {}
-        if user_config.get("clear_color"):
-            return self.clear_color
-        if user_config.get("background"):
-            return self.background
-        bar_obj = getattr(self, "bar", None)
-        if bar_obj is None:
-            return self.clear_color
-        bar_bg = _safe_getattr(bar_obj, "background", None)
-        opacity = _safe_getattr(bar_obj, "opacity", 1.0)
-        try:
-            opacity_value = float(opacity)
-        except Exception:
-            opacity_value = 1.0
-        if bar_bg and opacity_value >= 0.999 and self._colour_opaque(bar_bg):
-            return bar_bg
-        return self.clear_color
-
-    @staticmethod
-    def _colour_opaque(colour):
-        try:
-            return _libqtile_rgb(colour)[3] >= 0.999
-        except Exception:
-            return True
-
-    def _rounded_rect(self, ctx, x, y, width, height, radius):
-        radius = max(0.0, min(float(radius), width / 2.0, height / 2.0))
-        ctx.new_sub_path()
-        if radius <= 0:
-            ctx.rectangle(x, y, width, height)
-            return
-        ctx.arc(x + width - radius, y + radius, radius, -math.pi / 2.0, 0.0)
-        ctx.arc(x + width - radius, y + height - radius, radius, 0.0, math.pi / 2.0)
-        ctx.arc(x + radius, y + height - radius, radius, math.pi / 2.0, math.pi)
-        ctx.arc(x + radius, y + radius, radius, math.pi, 3.0 * math.pi / 2.0)
-        ctx.close_path()
+        return clear_colour(
+            self.clear_color,
+            self.background,
+            getattr(self, "bar", None),
+            getattr(self, "_user_config", None),
+        )
 
     def _icon_size(self):
-        height = float(self.height or 0)
-        available = height - 2.0 * float(self.pill_margin) - 6.0
-        size = float(self.icon_size)
-        if available > 4.0:
-            size = min(size, available)
-        return max(6.0, size)
+        return icon_size(self.height, self.pill_margin, self.icon_size)
 
     def _load_icon(self, path, px):
         key = (path, int(px))
-        if key in self._surface_cache:
-            return self._surface_cache[key]
+        cache = self._surface_cache
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
         surface = None
         if cairocffi is not None:
             try:
                 with open(path, "rb") as fh:
                     data = fh.read()
-                width = height = int(px)
-                pixbuf_decode = getattr(cairocffi.pixbuf, "decode_to_pixbuf", None)
-                if pixbuf_decode is not None:
-                    try:
-                        pixbuf, _fmt = pixbuf_decode(data)
-                        width, height = _fit_icon_px(
-                            pixbuf.get_width(), pixbuf.get_height(), int(px)
-                        )
-                    except Exception:
-                        width = height = int(px)
-                result = cairocffi.pixbuf.decode_to_image_surface(data, width, height)
-                surface = result[0] if isinstance(result, tuple) else result
+                surface = decode_icon_surface(data, int(px))
             except Exception:
                 logger.debug("DockWidget: could not load icon %r", path, exc_info=True)
                 surface = None
-        self._surface_cache[key] = surface
+        self._cache_surface(key, surface)
         return surface
 
-    def _draw_surface(self, surface, cx, cy, size):
-        if cairocffi is None or surface is None or size <= 0:
-            return False
-        try:
-            sw = float(surface.get_width())
-            sh = float(surface.get_height())
-        except Exception:
-            return False
-        if sw <= 0 or sh <= 0:
-            return False
-        ctx = self.drawer.ctx
-        try:
-            x, y, w, h = _fit_icon_rect(sw, sh, size)
-            if w <= 0.0 or h <= 0.0:
-                return False
-            pattern = cairocffi.SurfacePattern(surface)
-            pattern.set_filter(cairocffi.FILTER_BEST)
-            matrix = cairocffi.Matrix()
-            matrix.scale(sw / w, sh / h)
-            pattern.set_matrix(matrix)
-            ctx.save()
-            ctx.translate(cx - size / 2.0 + x, cy - size / 2.0 + y)
-            ctx.set_source(pattern)
-            ctx.rectangle(0.0, 0.0, w, h)
-            ctx.fill()
-            ctx.restore()
-            return True
-        except Exception:
-            logger.debug("DockWidget: icon surface draw failed", exc_info=True)
+    def _cache_surface(self, key, surface):
+        """Insert into the bounded LRU; evictions finish at end of the draw pass."""
+        cache = self._surface_cache
+        cache[key] = surface
+        cache.move_to_end(key)
+        while len(cache) > _SURFACE_CACHE_CAP:
+            _evicted_key, evicted = cache.popitem(last=False)
+            self._queue_surface_finish(evicted)
+
+    def _queue_surface_finish(self, surface):
+        if surface is None:
+            return
+        finish = _safe_getattr(surface, "finish", None)
+        if callable(finish):
+            self._surface_finish_queue.append(finish)
+
+    def _flush_surface_finish(self):
+        pending = self._surface_finish_queue
+        self._surface_finish_queue = []
+        for finish in pending:
             try:
-                ctx.restore()
+                finish()
             except Exception:
                 pass
-            return False
 
-    def _draw_text_centered(self, text, cx, cy, size, colour, font=None):
-        if not text:
-            return
-        layout = None
-        try:
-            layout = self.drawer.textlayout(
-                text,
-                colour,
-                font or self.font,
-                max(1, int(round(size))),
-                None,
-                wrap=False,
-            )
-            width = layout.width
-            height = layout.height
-            layout.draw(cx - width / 2.0, cy - height / 2.0)
-        except Exception:
-            logger.debug("DockWidget: text draw failed for %r", text, exc_info=True)
-        finally:
-            if layout is not None:
-                try:
-                    layout.finalize()
-                except Exception:
-                    pass
-
-    def _draw_pill(self):
-        margin = float(self.pill_margin)
-        x = margin
-        y = margin
-        width = float(self.width) - 2.0 * margin
-        height = float(self.height) - 2.0 * margin
-        if width <= 0 or height <= 0:
-            return
-        ctx = self.drawer.ctx
-        if self.pill_background:
-            try:
-                ctx.new_path()
-                self._rounded_rect(ctx, x, y, width, height, float(self.pill_radius))
-                self.drawer.set_source_rgb(self.pill_background)
-                ctx.fill()
-            except Exception:
-                logger.debug("DockWidget: pill fill failed", exc_info=True)
-        border_width = float(self.pill_border_width or 0)
-        if border_width > 0 and self.pill_border:
-            try:
-                ctx.new_path()
-                self._rounded_rect(ctx, x + border_width / 2.0, y + border_width / 2.0, width - border_width, height - border_width, max(0.0, float(self.pill_radius) - border_width / 2.0))
-                self.drawer.set_source_rgb(self.pill_border)
-                ctx.set_line_width(border_width)
-                ctx.stroke()
-            except Exception:
-                logger.debug("DockWidget: pill border failed", exc_info=True)
-
-    def _draw_item_background(self, slot, colour):
-        if not colour:
-            return
-        width = float(slot["w"]) + 2.0
-        x = float(slot["cx"]) - width / 2.0
-        y = float(slot["y"]) + 2.0
-        height = max(1.0, float(slot["h"]) - 4.0)
-        ctx = self.drawer.ctx
-        try:
-            ctx.new_path()
-            self._rounded_rect(ctx, x, y, width, height, height / 2.0)
-            self.drawer.set_source_rgb(colour)
-            ctx.fill()
-        except Exception:
-            logger.debug("DockWidget: item background failed", exc_info=True)
-
-    def _draw_hover_background(self, slot):
-        self._draw_item_background(slot, self.hover_background)
-
-    def _draw_indicator(self, slot, active, running):
-        if not running and not active:
-            return
-        ctx = self.drawer.ctx
-        cx = float(slot["cx"])
-        # V5: a 2 px accent underline for the active/focused item and a short
-        # dim underline for running but unfocused windows (no dot markers).
-        height = 2.0
-        y = float(slot["y"]) + float(slot["h"]) - 2.6
-        if active:
-            width = min(21.0, max(14.0, float(slot["w"]) * 0.5))
-            width = min(width, max(4.0, float(slot["w"]) - 12.0))
-            colour = self.accent
-        else:
-            width = 6.0
-            colour = self.foreground_dim
-        x = cx - width / 2.0
-        try:
-            ctx.new_path()
-            self._rounded_rect(ctx, x, y, width, height, height / 2.0)
-            self.drawer.set_source_rgb(colour)
-            ctx.fill()
-        except Exception:
-            logger.debug("DockWidget: indicator draw failed", exc_info=True)
-
-    def _draw_volume(self, slot):
-        scale = self._scale_for(slot["item"].key)
-        cx = float(slot["cx"])
-        cy = float(slot["cy"])
-        base_size = self._icon_size()
-        colour = self.foreground if not self._muted else self.foreground_dim
-        glyph = self.mute_glyph if self._muted else self.volume_glyph
-        glyph_factor = 0.82 if len(glyph) <= 1 else 0.34
-        glyph_size = base_size * scale * glyph_factor
-        self._draw_text_centered(glyph, cx, cy, glyph_size, colour, self.font)
-
-    def _draw_label(self, slot, item, scale):
-        if not self.show_labels:
-            return
-        name = self._item_name(item)
-        if not name:
-            return
-        size = max(6.0, float(self.label_size))
-        y = float(self.height) - float(self.pill_margin) - size * 0.55
-        self._draw_text_centered(name, slot["cx"], y, size, self.foreground_dim, self.font)
-
-    def _draw_item(self, slot):
+    def _draw_item(self, slot, painter):
         item = slot["item"]
-        key = item.key
-        scale = self._scale_for(key)
+        scale = self._scale_for(item.key)
         cx = float(slot["cx"])
         cy = float(slot["cy"])
-        base_size = self._icon_size()
         if item.kind == "volume":
-            self._draw_volume(slot)
+            painter.draw_volume(slot, self._volume_glyph(), scale)
             return
-        icon_size = base_size * scale
+        draw_size = painter.icon_size * scale
         surface = None
         path = self._item_icon_path(item)
         if path:
-            px = max(32, int(round(base_size * max(1.0, float(self._effective_hover_scale())) * 2.0)))
+            px = max(
+                32,
+                int(
+                    round(
+                        painter.icon_size
+                        * max(1.0, float(self._effective_hover_scale()))
+                        * 2.0
+                    )
+                ),
+            )
             surface = self._load_icon(path, px)
         drew = False
         if surface is not None:
-            drew = self._draw_surface(surface, cx, cy, icon_size)
+            drew = painter.draw_surface(surface, cx, cy, draw_size)
         if not drew:
-            glyph = self._item_glyph(item)
-            colour = self.foreground
-            if item.kind == "volume" and self._muted:
-                colour = self.foreground_dim
-            self._draw_text_centered(glyph, cx, cy, icon_size * 0.80, colour, self.font)
-        self._draw_indicator(slot, self._item_is_active(item), bool(item.windows))
-        self._draw_label(slot, item, scale)
+            painter.draw_text(
+                self._item_glyph(item), cx, cy, draw_size * 0.80, self.foreground
+            )
+        painter.draw_indicator(slot, self._item_is_active(item), bool(item.windows))
+        painter.draw_label(slot, self._item_name(item) if painter.show_labels else None)
 
     def _control_buttons(self, slot):
         if not self.show_controls:
@@ -3115,25 +2211,6 @@ class DockWidget(base._Widget):
             buttons.append((action, bx, y, size, size, glyph, colour))
         return buttons
 
-    def _draw_controls(self, buttons):
-        ctx = self.drawer.ctx
-        for _action, bx, by, bw, bh, glyph, colour in buttons:
-            cx = bx + bw / 2.0
-            cy = by + bh / 2.0
-            radius = min(bw, bh) / 2.0
-            try:
-                ctx.new_path()
-                ctx.arc(cx, cy, radius, 0.0, 2.0 * math.pi)
-                ctx.close_path()
-                self.drawer.set_source_rgb("#1a1714ee")
-                ctx.fill_preserve()
-                self.drawer.set_source_rgb(self.pill_border or self.foreground_dim)
-                ctx.set_line_width(1.0)
-                ctx.stroke()
-            except Exception:
-                logger.debug("DockWidget: control circle failed", exc_info=True)
-            self._draw_text_centered(glyph, cx, cy - 0.5, max(7.0, radius * 1.15), colour, self.font)
-
     def draw(self):
         try:
             self.drawer.clear(self._clear_colour())
@@ -3151,27 +2228,30 @@ class DockWidget(base._Widget):
         try:
             self._ensure_items()
             self._slots = self._compute_slots()
-            self._draw_pill()
+            painter = self._dock_painter()
+            painter.draw_pill()
             if self._hovered_key is not None:
                 for slot in self._slots:
                     if slot["item"].key == self._hovered_key:
-                        self._draw_hover_background(slot)
+                        painter.draw_item_background(slot, self.hover_background)
                         break
             for slot in self._slots:
                 if self._item_is_active(slot["item"]):
-                    self._draw_item_background(slot, self.active_background)
+                    painter.draw_item_background(slot, self.active_background)
             ordered = sorted(self._slots, key=lambda s: (self._scale_for(s["item"].key), s["cx"]))
             for slot in ordered:
-                self._draw_item(slot)
+                self._draw_item(slot, painter)
             if self._hovered_key is not None:
                 for slot in self._slots:
                     if slot["item"].key == self._hovered_key:
                         buttons = self._control_buttons(slot)
                         if buttons:
-                            self._draw_controls(buttons)
+                            painter.draw_controls(buttons)
                         break
         except Exception:
             logger.exception("DockWidget: draw failed")
+        finally:
+            self._flush_surface_finish()
         try:
             self.draw_at_default_position()
         except Exception:
@@ -3199,152 +2279,6 @@ class DockWidget(base._Widget):
                 draw()
             except Exception:
                 logger.exception("DockWidget: bar.draw failed")
-
-
-def _preview_gating_self_test():
-    """Offline assertions for hover preview delay/show/hide gating."""
-    dock = DockWidget.__new__(DockWidget)
-    dock.preview_enabled = True
-    dock.preview_delay = 0.5
-    dock._auto_hidden = False
-    dock._hovering = True
-    dock._hovered_key = "a"
-    dock._preview = None
-    dock._preview_key = None
-    dock._preview_deadline = None
-    shown = []
-    hidden = [0]
-
-    def fake_show(key):
-        shown.append(key)
-        return True
-
-    def fake_hide():
-        hidden[0] += 1
-        dock._preview = None
-
-    dock._show_preview = fake_show
-    dock._hide_preview = fake_hide
-
-    dock._on_hover_key_changed(10.0, "a")
-    assert dock._preview_deadline == 10.5, dock._preview_deadline
-    DockWidget._update_preview(dock, 10.2)
-    assert shown == [], shown
-    DockWidget._update_preview(dock, 10.5)
-    assert shown == ["a"], shown
-    DockWidget._update_preview(dock, 10.9)
-    assert shown == ["a"], shown
-
-    # Moving to another item hides the old preview and restarts the delay.
-    dock._hovered_key = "b"
-    dock._on_hover_key_changed(11.0, "b")
-    assert hidden[0] == 1 and dock._preview_key is None
-    assert dock._preview_deadline == 11.5
-    DockWidget._update_preview(dock, 11.4)
-    assert shown == ["a"], shown
-    DockWidget._update_preview(dock, 11.5)
-    assert shown == ["a", "b"], shown
-
-    # Leaving clears the pending/shown preview immediately.
-    dock._hovering = False
-    dock._hovered_key = None
-    DockWidget._update_preview(dock, 12.0)
-    assert dock._preview_key is None and dock._preview_deadline is None
-
-    # A failed show must not latch _preview_key; it retries after the delay.
-    dock.preview_enabled = True
-    dock._hovering = True
-    attempts = [0]
-
-    def fail_then_ok(key):
-        attempts[0] += 1
-        return attempts[0] >= 2
-
-    dock._show_preview = fail_then_ok
-    dock._hovered_key = "retry"
-    dock._on_hover_key_changed(20.0, "retry")
-    assert dock._preview_deadline == 20.5, dock._preview_deadline
-    DockWidget._update_preview(dock, 20.5)
-    assert attempts == [1] and dock._preview_key is None, (attempts, dock._preview_key)
-    DockWidget._update_preview(dock, 20.6)
-    assert dock._preview_deadline == 21.1, dock._preview_deadline
-    DockWidget._update_preview(dock, 21.1)
-    assert attempts == [2] and dock._preview_key == "retry"
-    shown_after_retry = list(shown)
-
-    # Disabled or unavailable toolkit is inert and never raises.
-    dock.preview_enabled = False
-    dock._hovering = True
-    dock._hovered_key = "c"
-    dock._on_hover_key_changed(12.0, "c")
-    DockWidget._update_preview(dock, 13.0)
-    assert shown == shown_after_retry == ["a", "b"], shown
-
-    dock.preview_enabled = True
-    dock.qtile = None
-    dock.bar = None
-    dock._slots = []
-    dock._compute_slots = lambda: []
-    global PopupGridLayout
-    saved = PopupGridLayout
-    PopupGridLayout = None
-    try:
-        assert DockWidget._show_preview(dock, "c") is False
-    finally:
-        PopupGridLayout = saved
-    return True
-
-
-def _preview_geometry_self_test():
-    """Offline assertions for preview clamping across monitors."""
-    from types import SimpleNamespace
-
-    s0 = SimpleNamespace(x=0, y=0, width=1920, height=1080)
-    s1 = SimpleNamespace(x=1920, y=0, width=1920, height=1080)
-    slot = {"cx": 1900.0}
-    dock = DockWidget.__new__(DockWidget)
-    dock.offsetx = 0
-    dock.offsety = 0
-    dock.bar = SimpleNamespace(x=1920, y=1042, height=38, screen=s1)
-    dock.qtile = SimpleNamespace(current_screen=s1)
-    # Focused screen1: clamp at its right edge, return screen1-relative coords.
-    assert DockWidget._preview_position(dock, slot, 200, 120) == (1720, 916)
-    # Screen0 focused while bar lives on screen1: clamp against bar.screen and
-    # convert to current_screen-relative coordinates for relative_to=1.
-    dock.qtile.current_screen = s0
-    assert DockWidget._preview_position(dock, slot, 200, 120) == (3640, 916)
-    # Bar on screen0 while screen1 is focused: screen-relative x is negative.
-    dock.bar = SimpleNamespace(x=0, y=1042, height=38, screen=s0)
-    dock.qtile.current_screen = s1
-    assert DockWidget._preview_position(dock, slot, 200, 120) == (-200, 916)
-    # Top-positioned bar flips popup below the bar within its own screen.
-    dock.bar = SimpleNamespace(x=1920, y=0, height=38, screen=s1)
-    dock.qtile.current_screen = s0
-    assert DockWidget._preview_position(dock, slot, 200, 120) == (3640, 44)
-    return True
-
-
-def _menu_geometry_self_test():
-    """Offline assertions for context menus opening upward across monitors."""
-    from types import SimpleNamespace
-
-    s0 = SimpleNamespace(x=0, y=0, width=1920, height=1080)
-    s1 = SimpleNamespace(x=1920, y=0, width=1920, height=1080)
-    bar = SimpleNamespace(x=1920, y=1042, width=1920, height=38, screen=s1)
-    qtile = SimpleNamespace(current_screen=s1)
-    # Bottom taskbar: bottom edge sits above the bar, clamped to screen1.
-    assert _taskbar_menu_position(bar, qtile, 3820, 240, 110) == (1680, 926)
-    # Current screen differs from bar screen: coords stay current-relative.
-    qtile.current_screen = s0
-    assert _taskbar_menu_position(bar, qtile, 3820, 240, 110) == (3600, 926)
-    bar = SimpleNamespace(x=0, y=1042, width=1920, height=38, screen=s0)
-    qtile.current_screen = s1
-    assert _taskbar_menu_position(bar, qtile, 1900, 240, 110) == (-240, 926)
-    # Top taskbar flips the menu below the bar.
-    bar = SimpleNamespace(x=1920, y=0, width=1920, height=38, screen=s1)
-    qtile.current_screen = s0
-    assert _taskbar_menu_position(bar, qtile, 3820, 240, 110) == (3600, 44)
-    return True
 
 
 def _hover_pulse_self_test():
@@ -3790,6 +2724,32 @@ def _click_semantics_self_test():
     assert w2.toggles == 1 and w2.killed == 0
     dock._hovered_key = None
 
+    # T34: Windows taskbar toggle - focused minimizes, minimized/unfocused restores.
+    reset_windows()
+    dock = make_dock(0)
+    qtile.current_window = w1
+    w1.minimized = False
+    assert dock._taskbar_click_action(w1) == "minimize"
+    slot = slot_map(dock)[("window", 101)]
+    dock.button_press(slot["cx"], slot["cy"], 1)
+    assert w1.toggles == 1, w1.toggles
+    assert g1.focus_calls == [], g1.focus_calls
+    w1.minimized = True
+    assert dock._taskbar_click_action(w1) == "focus"
+    dock.button_press(slot["cx"], slot["cy"], 1)
+    assert w1.minimized is False and w1.toggles == 1, (w1.minimized, w1.toggles)
+    assert g1.focus_calls == [w1], g1.focus_calls
+    # Focused window of another group is focused, never minimized.
+    qtile.current_window = w_other
+    assert dock._taskbar_click_action(w_other) == "focus"
+    # Focused fullscreen window is ignored (no minimize, fullscreen left alone).
+    qtile.current_window = w1
+    w1.fullscreen = True
+    assert dock._taskbar_click_action(w1) == "focus"
+    del w1.fullscreen
+    assert dock._taskbar_click_action(None) == "none"
+    qtile.current_window = w2
+
     # Ctrl+left click ends all taskbar windows in this bar's group only.
     reset_windows()
     dock = make_dock(0x4)
@@ -4181,270 +3141,6 @@ def _hover_timer_self_test():
     return True
 
 
-def _preview_strip_self_test():
-    """T92: offline assertions for grouped preview strip, drag-reorder and clicks."""
-    from types import SimpleNamespace
-
-    class FakeWin:
-        def __init__(self, wid):
-            self.wid = wid
-            self.minimized = False
-            self.hidden = False
-
-    class FakeImage:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    class FakeText:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    class FakePopup:
-        col_width = 196.0
-
-        def __init__(self, *args, **kwargs):
-            self.args = args
-            self.kwargs = kwargs
-            self.col_width = 196.0
-            self.shown = []
-            self.killed = False
-            self.process_button_click = None
-            self.process_pointer_motion = None
-            self.process_button_release = None
-            created.append(self)
-
-        def show(self, **kwargs):
-            self.shown.append(kwargs)
-
-        def kill(self):
-            self.killed = True
-
-    created = []
-    global PopupGridLayout, PopupImage, PopupText
-    saved = (PopupGridLayout, PopupImage, PopupText)
-    PopupGridLayout, PopupImage, PopupText = FakePopup, FakeImage, FakeText
-    try:
-        w1, w2, w3, w4 = FakeWin(1), FakeWin(2), FakeWin(3), FakeWin(4)
-        key = ("app", "term")
-        item = _DockItem("app", key, spec={"id": "term"}, windows=[w1, w2, w3])
-        screen = SimpleNamespace(x=0, y=0)
-        dock = DockWidget.__new__(DockWidget)
-        dock.qtile = SimpleNamespace(current_screen=screen)
-        dock.bar = SimpleNamespace(screen=screen)
-        dock._slots = [{"item": item, "cx": 100.0, "w": 42.0}]
-        dock.preview_width = 200
-        dock.preview_height = 120
-        dock.menu_background = "#000000"
-        dock.pill_border = "#111111"
-        dock.foreground_dim = "#222222"
-        dock.foreground = "#ffffff"
-        dock.font = None
-        dock._preview = None
-        dock._preview_key = None
-        dock._preview_deadline = None
-        dock._preview_strip = None
-        dock._preview_drag = None
-        dock._preview_rect = None
-        dock._group_orders = {}
-        dock._items = [item]
-        dock._preview_image_path = lambda win, it, w, h: f"/tmp/win-{win.wid}.png"
-        dock._preview_position = lambda slot, w, h: (10, 20)
-        focused, pulses, schedules = [], [], []
-        dock._focus_window = lambda win: focused.append(win)
-        dock._trigger_pulse = lambda k: pulses.append(k)
-        dock._schedule_next = lambda delay: schedules.append(delay)
-
-        assert _preview_strip_index(0, 3, 196.0, 4) == 0
-        assert _preview_strip_index(200, 3, 196.0, 4) == 1
-        assert _preview_strip_index(999, 3, 196.0, 4) == 2
-        assert _preview_strip_index(0, 0, 196.0, 4) is None
-
-        assert DockWidget._show_preview(dock, key) is True
-        popup = dock._preview
-        assert popup is created[-1]
-        assert popup.kwargs["cols"] == 3 and popup.kwargs["rows"] == 1
-        assert popup.kwargs["width"] == 600 and popup.kwargs["height"] == 120
-        assert popup.kwargs["margin"] == 4
-        controls = popup.kwargs["controls"]
-        assert len(controls) == 3
-        for index, control in enumerate(controls):
-            assert control.kwargs["filename"] == f"/tmp/win-{index + 1}.png"
-            assert control.kwargs["row"] == 0 and control.kwargs["col"] == index
-            assert control.kwargs["can_focus"] is False
-        assert dock._preview_strip["windows"] == [w1, w2, w3]
-        assert dock._preview_strip["cell_width"] == 196.0
-        assert dock._preview_strip["count"] == 3
-        assert dock._preview_rect == (10.0, 20.0, 600.0, 120.0)
-        assert popup.shown and popup.shown[0].get("relative_to") == 1
-
-        # Pointer over the preview keeps hover alive across dock mouse_leave.
-        dock._hovering = True
-        dock._get_pointer_root = lambda: (20, 30)
-        assert DockWidget._pointer_in_preview(dock) is True
-        DockWidget.mouse_leave(dock, 0.0, 0.0)
-        assert dock._hovering is True and dock._preview is popup
-        dock._get_pointer_root = lambda: (1, 1)
-        assert DockWidget._pointer_in_preview(dock) is False
-
-        # Clicking a thumbnail focuses its window and pulses the item.
-        popup.process_button_click(50.0, 10.0, 1)
-        popup.process_button_release(50.0, 10.0, 1)
-        assert focused == [w1], focused
-        assert pulses == [key], pulses
-        assert dock._preview_drag is None
-
-        # Dragging a thumbnail across the strip reorders the item's windows.
-        popup.process_button_click(50.0, 10.0, 1)
-        assert dock._preview_drag["source"] == 0
-        popup.process_pointer_motion(250.0, 10.0)
-        popup.process_button_release(250.0, 10.0, 1)
-        assert item.windows == [w2, w1, w3], item.windows
-        assert dock._group_orders[key] == [2, 1, 3]
-        assert dock._preview_strip is None and dock._preview_drag is None
-        assert dock._preview_rect is None
-        assert popup.killed is True
-        assert dock._preview_key is None and dock._preview_deadline == 0.0
-        assert schedules and schedules[-1] == 0.001
-
-        # A short motion is a click, not a drag: release still focuses.
-        focused.clear()
-        assert DockWidget._show_preview(dock, key) is True
-        popup2 = dock._preview
-        popup2.process_button_click(50.0, 10.0, 1)
-        popup2.process_pointer_motion(52.0, 10.0)
-        assert dock._preview_drag["active"] is False
-        popup2.process_button_release(52.0, 10.0, 1)
-        assert focused == [w2], focused
-        assert item.windows == [w2, w1, w3]
-
-        # Order persists when windows are refreshed/recollected.
-        assert DockWidget._ordered_windows(dock, key, [w3, w1, w2, w4]) == [
-            w2,
-            w1,
-            w3,
-            w4,
-        ]
-        reordered = DockWidget._reorder_group_window(dock, key, 0, 2)
-        assert reordered == [w1, w3, w2], reordered
-        assert item.windows == [w1, w3, w2]
-        assert dock._group_orders[key] == [1, 3, 2]
-        assert DockWidget._ordered_windows(dock, key, [w2, w1, w3]) == [
-            w1,
-            w3,
-            w2,
-        ]
-
-        # Single-window items use one column and do not bind drag wrappers.
-        item.windows = [w4]
-        assert DockWidget._show_preview(dock, key) is True
-        single = dock._preview
-        assert single.kwargs["cols"] == 1 and single.kwargs["width"] == 200
-        assert single.process_button_click is None
-        assert dock._preview_strip["count"] == 1
-    finally:
-        PopupGridLayout, PopupImage, PopupText = saved
-    return True
-
-
-def _preview_cache_self_test():
-    """T120: memory hit opens no X; bounded miss captures; prewarm fills RAM."""
-    import sys
-    import types
-    from types import SimpleNamespace
-
-    dock = DockWidget.__new__(DockWidget)
-    win = SimpleNamespace(wid=77)
-    with tempfile.TemporaryDirectory() as td:
-        dock._preview_tmpdir = td
-        calls = {"gets": [], "opens": 0, "closes": 0, "resolve": [], "put": []}
-        state = {"hit": True}
-
-        def fake_get(wid, max_age=None):
-            calls["gets"].append((wid, max_age))
-            return b"png" if state["hit"] else None
-
-        def fake_materialize(data, out_path):
-            calls["put"].append((data, out_path))
-            with open(out_path, "wb") as fh:
-                fh.write(data)
-            return True
-
-        def fake_open():
-            calls["opens"] += 1
-            return "dpy"
-
-        def fake_close(dpy):
-            calls["closes"] += 1
-            assert dpy == "dpy"
-
-        def fake_resolve(dpy, w, width, height, out_path, deadline=None):
-            calls["resolve"].append((dpy, w, width, height, out_path, deadline))
-            with open(out_path, "wb") as fh:
-                fh.write(b"captured")
-            return out_path
-
-        fake = types.SimpleNamespace(
-            _THUMB_CACHE_FRESH_SECONDS=2.0,
-            _wid_of=lambda w: w.wid,
-            _thumb_cache_get=fake_get,
-            _thumb_cache_materialize=fake_materialize,
-            _resolve_thumbnail=fake_resolve,
-            _xopen=fake_open,
-            _xclose=fake_close,
-        )
-        saved = sys.modules.get("switcher")
-        sys.modules["switcher"] = fake
-        try:
-            expected = os.path.join(td, "preview_77.png")
-            path = DockWidget._preview_image_path(dock, win, object(), 200, 120)
-            assert path == expected, path
-            assert calls["gets"] == [(77, 2.0)], calls
-            assert calls["opens"] == 0 and calls["resolve"] == [], calls
-            assert calls["put"] == [(b"png", expected)], calls
-
-            state["hit"] = False
-            path2 = DockWidget._preview_image_path(dock, win, object(), 200, 120)
-            assert path2 == expected, path2
-            assert calls["opens"] == 1 and calls["closes"] == 1, calls
-            assert len(calls["resolve"]) == 1, calls
-            dpy, w, width, height, out_path, deadline = calls["resolve"][0]
-            assert dpy == "dpy" and w is win and (width, height) == (200, 120)
-            assert out_path == expected, out_path
-            assert deadline is not None
-
-            # Prewarm captures one window per tick during the hover delay and
-            # skips windows already in the in-RAM cache.
-            prewarmed = []
-            fake._thumb_cache_get = lambda wid, max_age=None: (
-                b"png" if wid in prewarmed else None
-            )
-
-            def prewarm_resolve(dpy, w, width, height, out_path, deadline=None):
-                prewarmed.append(w.wid)
-                return out_path
-
-            fake._resolve_thumbnail = prewarm_resolve
-            dock.preview_width = 200
-            dock.preview_height = 120
-            dock.qtile = SimpleNamespace()
-            dock._slots = [
-                {"item": SimpleNamespace(key="app", windows=[win]), "cx": 0.0}
-            ]
-            dock._ordered_windows = lambda key, windows: list(windows)
-            dock._prewarm = None
-            DockWidget._prewarm_preview(dock, 1.0, "app")
-            assert prewarmed == [77], prewarmed
-            dock._prewarm = None
-            DockWidget._prewarm_preview(dock, 1.1, "app")
-            assert prewarmed == [77], prewarmed
-        finally:
-            if saved is None:
-                sys.modules.pop("switcher", None)
-            else:
-                sys.modules["switcher"] = saved
-    return True
-
-
 def _focus_warp_self_test():
     """T80: dock window focus must never warp the pointer."""
     from types import SimpleNamespace
@@ -4531,11 +3227,45 @@ def _icon_rendering_self_test():
             surface = cairocffi.ImageSurface(cairocffi.FORMAT_ARGB32, 8, 4)
             surface.write_to_png(path)
             dock = DockWidget.__new__(DockWidget)
-            dock._surface_cache = {}
+            dock._surface_cache = OrderedDict()
+            dock._surface_finish_queue = []
             loaded = DockWidget._load_icon(dock, path, 16)
             assert loaded is not None, "aspect-preserving icon decode failed"
             got = (loaded.get_width(), loaded.get_height())
             assert got == (16, 8), got
+    return True
+
+
+def _surface_cache_self_test():
+    """Offline assertions for the bounded icon-surface LRU (cap 2, insert 3)."""
+    global _SURFACE_CACHE_CAP
+    finished = []
+
+    class _Surface:
+        def __init__(self, name):
+            self.name = name
+
+        def finish(self):
+            finished.append(self.name)
+
+    dock = DockWidget.__new__(DockWidget)
+    dock._surface_cache = OrderedDict()
+    dock._surface_finish_queue = []
+    old_cap = _SURFACE_CACHE_CAP
+    _SURFACE_CACHE_CAP = 2
+    try:
+        dock._cache_surface(("a", 16), _Surface("a"))
+        dock._cache_surface(("b", 16), _Surface("b"))
+        dock._cache_surface(("c", 16), _Surface("c"))
+        assert list(dock._surface_cache) == [("b", 16), ("c", 16)], list(
+            dock._surface_cache
+        )
+        assert finished == [], "evicted surface finished mid-pass: %r" % (finished,)
+        dock._flush_surface_finish()
+        assert finished == ["a"], finished
+        assert dock._surface_finish_queue == []
+    finally:
+        _SURFACE_CACHE_CAP = old_cap
     return True
 
 
@@ -4552,5 +3282,6 @@ if __name__ == "__main__":
     _click_semantics_self_test()
     _fullscreen_volume_self_test()
     _hover_timer_self_test()
+    _surface_cache_self_test()
     _icon_rendering_self_test()
     print("dock self-test: OK")

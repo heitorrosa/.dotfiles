@@ -11,3 +11,16 @@ export QT_QPA_PLATFORMTHEME=lxqt
 if [ -x "${HOME}/.config/qtile/scripts/session-xrandr.sh" ]; then
   "${HOME}/.config/qtile/scripts/session-xrandr.sh" || true
 fi
+
+# Heavy session daemons (T17): long-running autostarts live here instead of
+# the Qtile startup hook. Each is guarded and detached so a missing binary
+# cannot block login.
+if command -v picom >/dev/null 2>&1; then
+  picom --config "${HOME}/.config/picom/picom.conf" &
+fi
+if command -v dunst >/dev/null 2>&1; then
+  dunst &
+fi
+if command -v pcmanfm-qt >/dev/null 2>&1; then
+  pcmanfm-qt --desktop &
+fi

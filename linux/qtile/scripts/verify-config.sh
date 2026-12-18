@@ -48,7 +48,8 @@ if command -v bash >/dev/null 2>&1; then
   for rel in scripts/visual-smoke.sh scripts/desktop-shortcuts.sh \
              scripts/deploy.sh scripts/deploy-reload.sh scripts/verify-config.sh \
              scripts/session-xrandr.sh \
-             configs/rofi/scripts/quick-actions.sh configs/rofi/scripts/files.sh; do
+             configs/rofi/scripts/quick-actions.sh configs/rofi/scripts/files.sh \
+             configs/rofi/scripts/powertoys-run.sh; do
     f="$REPO_ROOT/$rel"
     if [ ! -f "$f" ]; then
       echo "FAIL: missing $rel"
@@ -65,7 +66,7 @@ else
   fails=$((fails + 1))
 fi
 
-# 1c. Rofi config modes include quick-actions
+# 1c. Rofi config modes include quick-actions, and every named combi submode is enabled
 rofi_conf="$REPO_ROOT/configs/rofi/config.rasi"
 if [ ! -f "$rofi_conf" ]; then
   echo "SKIP: configs/rofi/config.rasi not present"
@@ -74,6 +75,14 @@ elif grep -Eq '^[[:space:]]*modes[[:space:]]*:[[:space:]]*"[^"]*quick-actions' "
 else
   echo "FAIL: rofi modes missing quick-actions"
   fails=$((fails + 1))
+fi
+if [ -f "$rofi_conf" ] && grep -Eq '^[[:space:]]*combi-modes[[:space:]]*:[[:space:]]*"[^"]*powertoys-run' "$rofi_conf"; then
+  if grep -Eq '^[[:space:]]*modes[[:space:]]*:[[:space:]]*"[^"]*powertoys-run' "$rofi_conf"; then
+    echo "PASS: rofi powertoys-run combi submode is enabled in modes"
+  else
+    echo "FAIL: rofi combi-modes names powertoys-run but modes does not enable it"
+    fails=$((fails + 1))
+  fi
 fi
 
 # 1d. deploy.sh maps the Qtile Python modules

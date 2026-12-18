@@ -3,7 +3,7 @@
 T1 wiring contract (config.py):
 
     import switcher
-    # Alt+Tab: first press opens on the MRU window; presses while open advance.
+    # Alt+Tab: first press opens on the MRU window, presses while open advance.
     Key([mod], "Tab", lazy.function(switcher.next))
     # Optional reverse direction:
     Key([mod, "shift"], "Tab", lazy.function(switcher.previous))
@@ -34,20 +34,21 @@ index with ``task_view_select(index)``, and commits with
 ``task_view_commit(qtile, index)`` or a click. Escape or ``task_view_cancel()``
 closes it. Alt+Tab's MRU ``next``/``previous`` state machine is unchanged.
 
+Layout: this core keeps the popup, MRU and candidate ordering; thumbnail
+capture/cache lives in ``thumbnails.py`` and the workspace/monitor helpers in
+``workspaces.py``.
+
 Dependencies: libqtile, qtile_extras (PopupGridLayout/PopupImage/PopupText),
-cairocffi (bundled with Qtile), ctypes + libX11/libXcomposite (system).
-No python-xlib, Pillow, PyQt, xdotool or ImageMagick are required.
+xdg (icon theme), cairocffi (bundled with Qtile), ctypes + libX11/libXcomposite
+(system). No python-xlib, Pillow, PyQt, xdotool or ImageMagick are required.
 """
 
 from __future__ import annotations
 
 import contextlib
-import ctypes
-import ctypes.util
 import math
 import os
 import shutil
-import stat
 import tempfile
 import time
 
@@ -60,14 +61,32 @@ except Exception:  # pragma: no cover - offline environments without qtile_extra
     PopupGridLayout = PopupImage = PopupText = None
 
 try:
-    import cairocffi
-except Exception:  # pragma: no cover
-    cairocffi = None
-
-try:
     from xdg.IconTheme import getIconPath
 except Exception:  # pragma: no cover
     getIconPath = None
+
+import thumbnails as _thumbnails
+from thumbnails import (
+    TMP_BASE,
+    _THUMB_CACHE,
+    _THUMB_CAPTURE_BUDGET,
+    _resolve_thumbnail,
+    _thumb_cache_cleanup_disk,
+    _x_keysym_to_keycode,
+    _x_query_keymap,
+    _xclose,
+    _xopen,
+)
+
+import workspaces as _workspaces
+from workspaces import (
+    _active_group,
+    _all_monitor_groups,
+    _pair_group_members,
+    _pointer_screen,
+    _popup_anchor,
+    _screen_at_xy,
+)
 
 # ---------------------------------------------------------------------------
 # Configurable look and geometry (edit here or override on Switcher config)
@@ -75,28 +94,32 @@ except Exception:  # pragma: no cover
 COLS = 4
 MAX_ROWS = 3
 MAX_ITEMS = COLS * MAX_ROWS
-THUMB_WIDTH = 220
-THUMB_HEIGHT = 132
-LABEL_HEIGHT = 44
-ITEM_HEIGHT = THUMB_HEIGHT + LABEL_HEIGHT
-MARGIN = 12
+CARD_WIDTH = 320
+CARD_HEIGHT = 220
+CARD_GAP = 16
+CARD_PAD = 8
+CARD_RADIUS = 14
+MARGIN = 16
+LABEL_HEIGHT = 40
+THUMB_WIDTH = CARD_WIDTH - 2 * CARD_PAD
+THUMB_HEIGHT = CARD_HEIGHT - LABEL_HEIGHT - 2 * CARD_PAD
+ICON_SIZE = 20
 
 BG = "#1a1714"
 BORDER = "#4a4035"
 THUMB_BG = "#241f1b"
+CARD_BG_SELECTED = "#2e2822"
 ACCENT = "#d2b48c"
 FG = "#f2eee8"
 FG_DIM = "#b3aba0"
 FONT = "JetBrainsMono Nerd Font"
 TITLE_FONTSIZE = 11
-TITLE_MAX_CHARS = 30
-ICON_FONTSIZE = 42
+TITLE_MAX_CHARS = 34
+ICON_FONTSIZE = 16
 ICON_GLYPH = "\uf2d0"  # Nerd Font window-maximize fallback
 
 POLL_INTERVAL = 0.05
 FALLBACK_COMMIT_SECONDS = 0.6
-TMP_BASE = "/tmp/opencode"
-
 _EXCLUDED_WM_TYPES = {
     "desktop",
     "dock",
@@ -111,537 +134,97 @@ _EXCLUDED_WM_TYPES = {
     "dnd",
 }
 
+
 # ---------------------------------------------------------------------------
-# X11 / XComposite bindings via ctypes
-
-_X11 = None
-_XCOMP = None
-_XLIB_TRIED = False
-_XERR_COUNT = [0]
+# Pure card-grid layout and hit testing (no X, no qtile; exercised by checks.py)
 
 
-class _XWindowAttributes(ctypes.Structure):
-    _fields_ = [
-        ("x", ctypes.c_int),
-        ("y", ctypes.c_int),
-        ("width", ctypes.c_int),
-        ("height", ctypes.c_int),
-        ("border_width", ctypes.c_int),
-        ("depth", ctypes.c_int),
-        ("visual", ctypes.c_void_p),
-        ("root", ctypes.c_ulong),
-        ("c_class", ctypes.c_int),
-        ("bit_gravity", ctypes.c_int),
-        ("win_gravity", ctypes.c_int),
-        ("backing_store", ctypes.c_int),
-        ("backing_planes", ctypes.c_ulong),
-        ("backing_pixel", ctypes.c_ulong),
-        ("save_under", ctypes.c_int),
-        ("colormap", ctypes.c_ulong),
-        ("map_installed", ctypes.c_int),
-        ("map_state", ctypes.c_int),
-        ("all_event_masks", ctypes.c_long),
-        ("your_event_mask", ctypes.c_long),
-        ("do_not_propagate_mask", ctypes.c_long),
-        ("override_redirect", ctypes.c_int),
-        ("screen", ctypes.c_void_p),
-    ]
+def layout_geometry(
+    n,
+    max_width=None,
+    card_width=CARD_WIDTH,
+    card_height=CARD_HEIGHT,
+    gap=CARD_GAP,
+    margin=MARGIN,
+    max_cols=COLS,
+):
+    """Return the popup geometry for n cards.
 
-
-class _XImage(ctypes.Structure):
-    # Only the prefix needed to read pixels; layout matches Xlib.h on 64-bit.
-    _fields_ = [
-        ("width", ctypes.c_int),
-        ("height", ctypes.c_int),
-        ("xoffset", ctypes.c_int),
-        ("format", ctypes.c_int),
-        ("data", ctypes.c_void_p),
-        ("byte_order", ctypes.c_int),
-        ("bitmap_unit", ctypes.c_int),
-        ("bitmap_bit_order", ctypes.c_int),
-        ("bitmap_pad", ctypes.c_int),
-        ("depth", ctypes.c_int),
-        ("bytes_per_line", ctypes.c_int),
-        ("bits_per_pixel", ctypes.c_int),
-        ("red_mask", ctypes.c_ulong),
-        ("green_mask", ctypes.c_ulong),
-        ("blue_mask", ctypes.c_ulong),
-    ]
-
-
-_XERR_CB_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
-
-
-@_XERR_CB_TYPE
-def _xerr_handler(_display, _event):
-    _XERR_COUNT[0] += 1
-    return 0
-
-
-_XERR_CB_PTR = ctypes.cast(_xerr_handler, ctypes.c_void_p)
-
-
-def _init_xlib():
-    global _X11, _XCOMP, _XLIB_TRIED
-    if _XLIB_TRIED:
-        return _X11 is not None
-    _XLIB_TRIED = True
-    try:
-        name = ctypes.util.find_library("X11") or "libX11.so.6"
-        x11 = ctypes.CDLL(name)
-        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-        x11.XOpenDisplay.restype = ctypes.c_void_p
-        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-        x11.XCloseDisplay.restype = ctypes.c_int
-        x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        x11.XSync.restype = ctypes.c_int
-        x11.XGetWindowAttributes.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.c_void_p,
-        ]
-        x11.XGetWindowAttributes.restype = ctypes.c_int
-        x11.XGetImage.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_uint,
-            ctypes.c_uint,
-            ctypes.c_ulong,
-            ctypes.c_int,
-        ]
-        x11.XGetImage.restype = ctypes.c_void_p
-        x11.XDestroyImage.argtypes = [ctypes.c_void_p]
-        x11.XDestroyImage.restype = ctypes.c_int
-        x11.XFreePixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-        x11.XFreePixmap.restype = ctypes.c_int
-        x11.XQueryKeymap.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_ubyte),
-        ]
-        x11.XQueryKeymap.restype = ctypes.c_int
-        x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-        x11.XKeysymToKeycode.restype = ctypes.c_ubyte
-        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-        x11.XDefaultRootWindow.restype = ctypes.c_ulong
-        x11.XQueryPointer.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.POINTER(ctypes.c_ulong),
-            ctypes.POINTER(ctypes.c_ulong),
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_uint),
-        ]
-        x11.XQueryPointer.restype = ctypes.c_int
-        x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
-        x11.XSetErrorHandler.restype = ctypes.c_void_p
-        _X11 = x11
-    except Exception:
-        _X11 = None
-        return False
-    try:
-        comp_name = ctypes.util.find_library("Xcomposite") or "libXcomposite.so.1"
-        comp = ctypes.CDLL(comp_name)
-        comp.XCompositeNameWindowPixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-        comp.XCompositeNameWindowPixmap.restype = ctypes.c_ulong
-        _XCOMP = comp
-    except Exception:
-        _XCOMP = None
-    return True
-
-
-class _XErrorTrap:
-    """Trap Xlib errors from one request without killing the process.
-
-    Xlib's default error handler exits the process on BadWindow/BadMatch. The
-    switcher runs inside Qtile, so every fallible request is wrapped in this
-    temporary handler and followed by XSync to surface the error.
+    Columns shrink below max_cols when max_width cannot fit them; rows follow
+    from n. The result is the single source of truth for the popup size, the
+    card rects and the checks.py geometry assertions.
     """
-
-    def __init__(self, dpy):
-        self.dpy = dpy
-        self.prev = None
-        self.count = 0
-
-    def __enter__(self):
-        _XERR_COUNT[0] = 0
-        self.prev = _X11.XSetErrorHandler(_XERR_CB_PTR)
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        with contextlib.suppress(Exception):
-            _X11.XSync(self.dpy, 0)
-        self.count = _XERR_COUNT[0]
-        with contextlib.suppress(Exception):
-            prev = ctypes.c_void_p(self.prev) if self.prev else ctypes.c_void_p(0)
-            _X11.XSetErrorHandler(prev)
-        return False
-
-
-def _xopen():
-    if not _init_xlib():
-        return None
     try:
-        dpy = _X11.XOpenDisplay(None)
-    except Exception:
-        dpy = None
-    return dpy or None
-
-
-def _xclose(dpy):
-    if dpy and _X11 is not None:
-        with contextlib.suppress(Exception):
-            _X11.XCloseDisplay(dpy)
-
-
-def _wid_of(win):
-    wid = getattr(win, "wid", None)
-    if wid is None:
-        backend = getattr(win, "window", None)
-        wid = getattr(backend, "wid", None)
-    try:
-        return int(wid) if wid else 0
-    except Exception:
-        return 0
-
-
-def _window_attributes(dpy, wid):
-    attrs = _XWindowAttributes()
-    try:
-        with _XErrorTrap(dpy) as trap:
-            ok = _X11.XGetWindowAttributes(dpy, wid, ctypes.byref(attrs))
-        if trap.count or not ok:
-            return None
-    except Exception:
-        return None
-    if attrs.width <= 0 or attrs.height <= 0:
-        return None
-    return attrs
-
-
-def _capture_thumbnail(dpy, win, max_w, max_h, out_path):
-    """Grab a mapped window via XComposite + XGetImage, scale, save PNG."""
-    if dpy is None or _X11 is None or cairocffi is None:
-        return False
-    wid = _wid_of(win)
-    if not wid:
-        return False
-    attrs = _window_attributes(dpy, wid)
-    if attrs is None or attrs.map_state != 2:  # IsViewable; hidden groups are unmapped
-        return False
-
-    pixmap = 0
-    if _XCOMP is not None:
+        count = int(n)
+    except (TypeError, ValueError):
+        count = 0
+    count = max(1, count)
+    cols = min(max(1, int(max_cols)), count)
+    if max_width is not None:
         try:
-            with _XErrorTrap(dpy) as trap:
-                pixmap = _XCOMP.XCompositeNameWindowPixmap(dpy, wid)
-            if trap.count:
-                pixmap = 0
-        except Exception:
-            pixmap = 0
-
-    imgp = None
-    try:
-        # Prefer the composited pixmap; fall back to the mapped window itself
-        # when no compositor redirected the window.
-        drawables = ([pixmap] if pixmap else []) + [wid]
-        for drawable in drawables:
-            try:
-                with _XErrorTrap(dpy) as trap:
-                    imgp = _X11.XGetImage(
-                        dpy,
-                        drawable,
-                        0,
-                        0,
-                        attrs.width,
-                        attrs.height,
-                        ctypes.c_ulong(-1).value,
-                        2,  # ZPixmap
-                    )
-                if trap.count:
-                    imgp = None
-                if imgp:
-                    break
-            except Exception:
-                imgp = None
-        if pixmap:
-            with contextlib.suppress(Exception):
-                with _XErrorTrap(dpy):
-                    _X11.XFreePixmap(dpy, pixmap)
-            pixmap = 0
-        if not imgp:
-            return False
-        return _save_ximage_png(imgp, max_w, max_h, out_path)
-    finally:
-        if imgp:
-            with contextlib.suppress(Exception):
-                _X11.XDestroyImage(imgp)
-        if pixmap:
-            with contextlib.suppress(Exception):
-                with _XErrorTrap(dpy):
-                    _X11.XFreePixmap(dpy, pixmap)
-
-
-_THUMB_CACHE = {}
-_THUMB_CACHE_NAME = "qtile-switcher-cache"  # legacy disk cache, deleted once
-_THUMB_CACHE_MAX_BYTES = 16 * 1024 * 1024
-_THUMB_CACHE_MAX_AGE = 7 * 24 * 60 * 60
-_THUMB_CACHE_FRESH_SECONDS = 2.0
-_THUMB_CACHE_PRUNE_INTERVAL = 300.0
-_THUMB_CAPTURE_BUDGET = 0.15
-_THUMB_LAST_PRUNE = [None]
-_THUMB_DISK_CLEANED = [False]
-
-
-def _cacheable_wid(wid):
-    return isinstance(wid, int) and not isinstance(wid, bool) and wid > 0
-
-
-def _thumb_cache_total():
-    return sum(entry["size"] for entry in _THUMB_CACHE.values())
-
-
-def _thumb_cache_prune(now=None, max_age=_THUMB_CACHE_MAX_AGE):
-    """Drop stale entries, then evict least-recently-used ones to the RAM cap."""
-    _THUMB_LAST_PRUNE[0] = time.monotonic()
-    current = time.time() if now is None else now
-    removed = 0
-    for wid, entry in list(_THUMB_CACHE.items()):
-        if current - entry["stamp"] > max_age:
-            _THUMB_CACHE.pop(wid, None)
-            removed += 1
-    total = _thumb_cache_total()
-    if total > _THUMB_CACHE_MAX_BYTES:
-        for wid, entry in sorted(
-            _THUMB_CACHE.items(), key=lambda item: item[1]["last"]
+            limit = int(max_width)
+        except (TypeError, ValueError):
+            limit = None
+        while (
+            limit is not None
+            and cols > 1
+            and margin * 2 + cols * card_width + (cols - 1) * gap > limit
         ):
-            if total <= _THUMB_CACHE_MAX_BYTES:
-                break
-            _THUMB_CACHE.pop(wid, None)
-            total -= entry["size"]
-            removed += 1
-    return removed
-
-
-def _maybe_thumb_cache_prune():
-    now = time.monotonic()
-    last = _THUMB_LAST_PRUNE[0]
-    if last is not None and now - last < _THUMB_CACHE_PRUNE_INTERVAL:
-        return 0
-    return _thumb_cache_prune()
-
-
-def _thumb_cache_get(wid, max_age=None):
-    """Return the cached PNG bytes for wid, or None (touches LRU order)."""
-    if not _cacheable_wid(wid):
-        return None
-    entry = _THUMB_CACHE.get(wid)
-    if entry is None:
-        return None
-    if max_age is not None and time.time() - entry["stamp"] > max_age:
-        return None
-    entry["last"] = time.monotonic()
-    return entry["data"]
-
-
-def _thumb_cache_put(wid, data):
-    """Store PNG bytes in RAM; returns the stored bytes or None."""
-    if not _cacheable_wid(wid) or not data:
-        return None
-    try:
-        data = bytes(data)
-    except Exception:
-        return None
-    if len(data) > _THUMB_CACHE_MAX_BYTES:
-        return None
-    _THUMB_CACHE[wid] = {
-        "data": data,
-        "stamp": time.time(),
-        "last": time.monotonic(),
-        "size": len(data),
+            cols -= 1
+    rows = math.ceil(count / cols)
+    return {
+        "n": count,
+        "cols": cols,
+        "rows": rows,
+        "width": margin * 2 + cols * card_width + (cols - 1) * gap,
+        "height": margin * 2 + rows * card_height + (rows - 1) * gap,
+        "card_width": card_width,
+        "card_height": card_height,
+        "gap": gap,
+        "margin": margin,
     }
-    if _thumb_cache_total() > _THUMB_CACHE_MAX_BYTES:
-        _thumb_cache_prune()
-    else:
-        _maybe_thumb_cache_prune()
-    return data
 
 
-def _thumb_cache_materialize(data, out_path):
-    """Write cached PNG bytes to out_path for PopupImage(filename=...)."""
-    if not data or not out_path:
-        return False
+def card_rects(n, geometry=None):
+    """Return [(x, y, width, height), ...] card rectangles inside the popup."""
+    geo = dict(geometry) if geometry else layout_geometry(n)
+    rects = []
+    for index in range(geo["n"]):
+        row, col = divmod(index, geo["cols"])
+        rects.append(
+            (
+                geo["margin"] + col * (geo["card_width"] + geo["gap"]),
+                geo["margin"] + row * (geo["card_height"] + geo["gap"]),
+                geo["card_width"],
+                geo["card_height"],
+            )
+        )
+    return rects
+
+
+def hit_test(rects, x, y):
+    """Map a popup-local point to a card index, or None (gap/outside)."""
     try:
-        with open(out_path, "wb") as fh:
-            fh.write(data)
-    except Exception:
-        return False
-    return True
-
-
-def _thumb_cache_name(name):
-    return name.startswith("thumb_") and name.endswith(".png") and name[6:-4].isdigit()
-
-
-def _thumb_cache_tmp_name(name):
-    if not (name.startswith("thumb_") and name.endswith(".tmp")):
-        return False
-    middle = name[6:-4]
-    if ".png." not in middle:
-        return False
-    wid_part, pid_part = middle.split(".png.", 1)
-    return wid_part.isdigit() and pid_part.isdigit()
-
-
-def _thumb_cache_cleanup_disk():
-    """Delete the pre-T120 on-disk thumbnail cache once per process."""
-    if _THUMB_DISK_CLEANED[0]:
-        return 0
-    _THUMB_DISK_CLEANED[0] = True
-    base = TMP_BASE if os.path.isdir(TMP_BASE) else tempfile.gettempdir()
-    cache_dir = os.path.join(base, _THUMB_CACHE_NAME)
-    removed = 0
-    try:
-        if os.path.islink(cache_dir) or not os.path.isdir(cache_dir):
-            return 0
-        st = os.lstat(cache_dir)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
-            return 0
-        with os.scandir(cache_dir) as entries:
-            for entry in entries:
-                if not (
-                    _thumb_cache_name(entry.name)
-                    or _thumb_cache_tmp_name(entry.name)
-                ):
-                    continue
-                try:
-                    os.unlink(entry.path)
-                except Exception:
-                    continue
-                removed += 1
-        with os.scandir(cache_dir) as entries:
-            empty = next(entries, None) is None
-        if empty:
-            with contextlib.suppress(Exception):
-                os.rmdir(cache_dir)
-    except Exception:
-        return removed
-    return removed
-
-
-def _resolve_thumbnail(dpy, win, max_w, max_h, out_path, deadline=None):
-    """Present win's thumbnail synchronously, never leaving an empty box.
-
-    A fresh in-RAM thumbnail is written to out_path immediately; otherwise the
-    window is captured only while the optional monotonic ``deadline`` allows.
-    On capture failure or timeout the last-good (stale) thumbnail is shown; the
-    caller falls back to an icon/glyph when None is returned.
-    """
-    wid = _wid_of(win)
-    fresh = _thumb_cache_get(wid, max_age=_THUMB_CACHE_FRESH_SECONDS)
-    if fresh and _thumb_cache_materialize(fresh, out_path):
-        return out_path
-    if dpy is not None and (deadline is None or time.monotonic() < deadline):
-        if _capture_thumbnail(dpy, win, max_w, max_h, out_path):
-            try:
-                with open(out_path, "rb") as fh:
-                    captured = fh.read()
-            except Exception:
-                captured = None
-            if captured:
-                _thumb_cache_put(wid, captured)
-            return out_path
-    stale = _thumb_cache_get(wid)
-    if stale and _thumb_cache_materialize(stale, out_path):
-        return out_path
+        px, py = float(x), float(y)
+    except (TypeError, ValueError):
+        return None
+    for index, (rx, ry, rw, rh) in enumerate(rects or []):
+        if rx <= px < rx + rw and ry <= py < ry + rh:
+            return index
     return None
 
 
-def _mask_info(mask):
-    if not mask:
-        return 0, 1
-    shift = (mask & -mask).bit_length() - 1
-    return shift, mask >> shift
-
-
-def _save_ximage_png(imgp, max_w, max_h, out_path):
-    try:
-        img = ctypes.cast(imgp, ctypes.POINTER(_XImage)).contents
-        w, h = int(img.width), int(img.height)
-        if w <= 0 or h <= 0 or not img.data:
-            return False
-        stride = int(img.bytes_per_line)
-        bpp = int(img.bits_per_pixel)
-        if stride <= 0 or bpp <= 0:
-            return False
-        raw = ctypes.string_at(img.data, stride * h)
-        packed = bytearray(w * h * 4)
-        # XGetImage on an XComposite pixmap returns zero masks on some Xlib
-        # versions even though pixels are standard 32-bit BGRX.
-        r_mask = img.red_mask or 0xFF0000
-        g_mask = img.green_mask or 0xFF00
-        b_mask = img.blue_mask or 0xFF
-
-        if (
-            bpp == 32
-            and img.byte_order == 0
-            and r_mask == 0xFF0000
-            and g_mask == 0xFF00
-            and b_mask == 0xFF
-        ):
-            if stride == w * 4:
-                packed[:] = raw
-            else:
-                row = w * 4
-                for y in range(h):
-                    packed[y * row : (y + 1) * row] = raw[
-                        y * stride : y * stride + row
-                    ]
-            packed[3::4] = b"\xff" * (w * h)
-        else:
-            rshift, rmax = _mask_info(r_mask)
-            gshift, gmax = _mask_info(g_mask)
-            bshift, bmax = _mask_info(b_mask)
-            step = bpp // 8
-            order = "little" if img.byte_order == 0 else "big"
-            pos = 0
-            for y in range(h):
-                base = y * stride
-                for x in range(w):
-                    off = base + x * step
-                    val = int.from_bytes(raw[off : off + step], order)
-                    r = ((val & r_mask) >> rshift) * 255 // rmax
-                    g = ((val & g_mask) >> gshift) * 255 // gmax
-                    b = ((val & b_mask) >> bshift) * 255 // bmax
-                    packed[pos] = b
-                    packed[pos + 1] = g
-                    packed[pos + 2] = r
-                    packed[pos + 3] = 0xFF
-                    pos += 4
-
-        scale = min(max_w / w, max_h / h, 1.0)
-        dw = max(1, int(round(w * scale)))
-        dh = max(1, int(round(h * scale)))
-        src = cairocffi.ImageSurface.create_for_data(
-            packed, cairocffi.FORMAT_ARGB32, w, h, w * 4
-        )
-        dst = cairocffi.ImageSurface(cairocffi.FORMAT_ARGB32, dw, dh)
-        ctx = cairocffi.Context(dst)
-        ctx.scale(dw / w, dh / h)
-        ctx.set_source_surface(src, 0, 0)
-        ctx.paint()
-        dst.write_to_png(out_path)
-        with contextlib.suppress(Exception):
-            src.finish()
-            dst.finish()
-        return os.path.isfile(out_path) and os.path.getsize(out_path) > 0
-    except Exception:
-        logger.exception("Alt+Tab thumbnail conversion failed")
-        return False
+def card_parts(rect):
+    """Split one card rect into thumbnail, label, icon and title rects."""
+    x, y, w, h = rect
+    pad = CARD_PAD
+    thumb = (x + pad, y + pad, w - 2 * pad, h - 2 * pad - LABEL_HEIGHT)
+    label = (x + pad, y + h - pad - LABEL_HEIGHT, w - 2 * pad, LABEL_HEIGHT)
+    icon_w = min(ICON_SIZE, label[3])
+    icon = (label[0] + 2, label[1] + (label[3] - icon_w) // 2, icon_w, icon_w)
+    title_x = icon[0] + icon_w + 8
+    title = (title_x, label[1], max(1, label[0] + label[2] - title_x), label[3])
+    return {"thumb": thumb, "label": label, "icon": icon, "title": title}
 
 
 # ---------------------------------------------------------------------------
@@ -717,187 +300,6 @@ def _register_hook():
 
 
 _register_hook()
-
-
-def _pointer_root_xy():
-    """Return the X pointer's root coordinates via XQueryPointer, or None."""
-    if not _init_xlib() or _X11 is None:
-        return None
-    dpy = _xopen()
-    if not dpy:
-        return None
-    try:
-        root = _X11.XDefaultRootWindow(dpy)
-        root_ret = ctypes.c_ulong()
-        child_ret = ctypes.c_ulong()
-        root_x = ctypes.c_int()
-        root_y = ctypes.c_int()
-        win_x = ctypes.c_int()
-        win_y = ctypes.c_int()
-        mask = ctypes.c_uint()
-        ok = _X11.XQueryPointer(
-            dpy,
-            root,
-            ctypes.byref(root_ret),
-            ctypes.byref(child_ret),
-            ctypes.byref(root_x),
-            ctypes.byref(root_y),
-            ctypes.byref(win_x),
-            ctypes.byref(win_y),
-            ctypes.byref(mask),
-        )
-        if not ok:
-            return None
-        return int(root_x.value), int(root_y.value)
-    except Exception:
-        return None
-    finally:
-        _xclose(dpy)
-
-
-def _screen_at_xy(qtile, x, y):
-    """Return the screen containing root coordinates (x, y), or None."""
-    finder = getattr(qtile, "find_screen", None)
-    if callable(finder):
-        try:
-            screen = finder(x, y)
-            if screen is not None:
-                return screen
-        except Exception:
-            pass
-    try:
-        screens = list(getattr(qtile, "screens", None) or [])
-    except Exception:
-        screens = []
-    for screen in screens:
-        try:
-            sx = int(screen.x)
-            sy = int(screen.y)
-            sw = int(screen.width)
-            sh = int(screen.height)
-        except Exception:
-            continue
-        if sw > 0 and sh > 0 and sx <= x < sx + sw and sy <= y < sy + sh:
-            return screen
-    return None
-
-
-def _pointer_screen(qtile):
-    """Return the cursor's monitor screen, falling back to current_screen."""
-    try:
-        screens = list(getattr(qtile, "screens", None) or [])
-    except Exception:
-        screens = []
-    if screens:
-        xy = _pointer_root_xy()
-        if xy is not None:
-            try:
-                screen = _screen_at_xy(qtile, xy[0], xy[1])
-                if screen is not None:
-                    return screen
-            except Exception:
-                pass
-    return getattr(qtile, "current_screen", None)
-
-
-def _popup_anchor(qtile, screen, popup_w, popup_h):
-    """Return the x/y for ``popup.show(relative_to=1)`` centering on ``screen``.
-
-    qtile_extras offsets x/y by the *current* screen's origin, so the target
-    screen's origin is applied as a delta. This keeps the popup on the cursor
-    monitor even when the focused window lives on another monitor.
-    """
-    if screen is None:
-        return None
-    try:
-        sx = int(screen.x)
-        sy = int(screen.y)
-        sw = int(screen.width)
-        sh = int(screen.height)
-    except Exception:
-        return None
-    current = getattr(qtile, "current_screen", None)
-    try:
-        cx = int(getattr(current, "x", 0) or 0)
-        cy = int(getattr(current, "y", 0) or 0)
-    except Exception:
-        cx = cy = 0
-    return (
-        sx - cx + max(0, (sw - popup_w) // 2),
-        sy - cy + max(0, (sh - popup_h) // 2),
-    )
-
-
-def _active_group(qtile, current=None):
-    """Return the cursor screen's current group, with active-screen fallbacks."""
-    try:
-        screen = _pointer_screen(qtile)
-        if screen is None:
-            screen = getattr(qtile, "current_screen", None)
-        group = getattr(screen, "group", None) if screen is not None else None
-        if group is not None:
-            return group
-    except Exception:
-        pass
-    try:
-        group = getattr(qtile, "current_group", None)
-        if group is not None:
-            return group
-    except Exception:
-        pass
-    if current is None:
-        try:
-            current = getattr(qtile, "current_window", None)
-        except Exception:
-            current = None
-    try:
-        return getattr(current, "group", None) if current is not None else None
-    except Exception:
-        return None
-
-
-def _pair_group_members(qtile, active_group):
-    """Return the active group plus its persistent workspace pair partner."""
-    if active_group is None:
-        return []
-    members = [active_group]
-    name = getattr(active_group, "name", "") or ""
-    if not name:
-        return members
-    try:
-        known = getattr(qtile, "groups_map", None)
-        if not isinstance(known, dict):
-            known = {
-                getattr(g, "name", ""): g
-                for g in (getattr(qtile, "groups", None) or [])
-            }
-    except Exception:
-        known = {}
-    partners = []
-    if name.endswith("b") and len(name) > 1:
-        partners.append(name[:-1])
-    partners.append(name + "b")
-    for partner_name in partners:
-        partner = known.get(partner_name)
-        if partner is not None and partner not in members:
-            members.append(partner)
-    return members
-
-
-def _all_monitor_groups(qtile, active_group=None):
-    """Return the distinct current groups shown on every monitor screen."""
-    groups = []
-    try:
-        for screen in getattr(qtile, "screens", None) or []:
-            group = getattr(screen, "group", None)
-            if group is not None and group not in groups:
-                groups.append(group)
-    except Exception:
-        pass
-    if active_group is not None and active_group not in groups:
-        groups.append(active_group)
-    return groups
-
 
 def ordered_candidates(
     qtile, current=None, mru=None, include_pair=False, all_monitors=False
@@ -1033,7 +435,9 @@ def _window_label(win):
         label = f"{app} - {title}"
     else:
         label = app or title or "window"
-    return label[:TITLE_MAX_CHARS]
+    if len(label) > TITLE_MAX_CHARS:
+        label = label[: TITLE_MAX_CHARS - 1].rstrip() + "\u2026"
+    return label
 
 
 def _window_icon(win):
@@ -1090,19 +494,80 @@ def focus_window(qtile, win):
             win.unhide()
         # Cross-monitor group/screen restore is bookkeeping; the final
         # window focus is the user-visible change, so it warps.
+        # force: a click may arrive while Qtile's drag state is set (the
+        # mod1-drag binding sees the ButtonPress first), and the click is an
+        # explicit request to focus this window.
         try:
-            group.focus(win, warp=True)
+            group.focus(win, warp=True, force=True)
         except TypeError:
             try:
-                group.focus(win, True)
+                group.focus(win, warp=True)
             except TypeError:
-                group.focus(win)
-        if getattr(win, "floating", False):
-            win.bring_to_front()
+                try:
+                    group.focus(win, True)
+                except TypeError:
+                    group.focus(win)
+        raise_window = getattr(win, "bring_to_front", None)
+        if callable(raise_window):
+            raise_window()
         return True
     except Exception:
         logger.exception("Alt+Tab focus failed")
         return False
+
+
+# ---------------------------------------------------------------------------
+# Popup: card-rect placement plus mouse routing
+
+
+if PopupGridLayout is not None:
+
+    class SwitcherPopup(PopupGridLayout):
+        """Grid popup that places controls on card rects and routes the mouse.
+
+        The Switcher owns selection state; this class only translates popup
+        window events (button press/release, pointer motion) into calls on it.
+        """
+
+        def __init__(self, qtile, switcher=None, **config):
+            self._switcher = switcher
+            width = config.get("width")
+            height = config.get("height")
+            super().__init__(qtile, **config)
+            # PopupGridLayout rounds width/height to its uniform grid; the card
+            # layout positions every control itself, so keep exact pixels.
+            if width is not None:
+                self.width = width
+            if height is not None:
+                self.height = height
+
+        def _place_control(self, control):
+            rect = getattr(control, "_card_rect", None)
+            if rect is None or control.placed:
+                return
+            control.offsetx = int(rect[0])
+            control.offsety = int(rect[1])
+            control.width = int(rect[2])
+            control.height = int(rect[3])
+            control.placed = True
+
+        def process_button_click(self, x, y, button):
+            if self._switcher is not None and self._switcher.mouse_press(x, y, button):
+                return
+            super().process_button_click(x, y, button)
+
+        def process_button_release(self, x, y, button):
+            if self._switcher is not None and self._switcher.mouse_release(x, y, button):
+                return
+            super().process_button_release(x, y, button)
+
+        def process_pointer_motion(self, x, y):
+            if self._switcher is not None:
+                self._switcher.hover_at(x, y)
+            super().process_pointer_motion(x, y)
+
+else:  # pragma: no cover - offline environments without qtile_extras
+    SwitcherPopup = None
 
 
 # ---------------------------------------------------------------------------
@@ -1119,6 +584,8 @@ class Switcher:
         self.candidates = []
         self.index = 0
         self._items = []
+        self._geometry = None
+        self._pressed_index = None
         self._display = None
         self._tmpdir = None
         self._poll_timer = None
@@ -1250,6 +717,74 @@ class Switcher:
             if q is not None:
                 focus_window(q, win)
 
+    # -- mouse ---------------------------------------------------------------
+
+    def card_rects(self):
+        """Current card rectangles in popup-local coordinates."""
+        n = len(self.candidates)
+        return card_rects(n, self._geometry) if n else []
+
+    def hover_at(self, x, y):
+        """Move the selection to the card under the pointer; True if moved."""
+        if not self.is_open or not self.candidates:
+            return False
+        index = hit_test(self.card_rects(), x, y)
+        if index is None or index == self.index:
+            return False
+        self.index = index
+        self._apply_selection()
+        if self._fallback_active:
+            self._schedule_fallback()
+        return True
+
+    def mouse_press(self, x, y, button):
+        """Handle a popup button press; True when the switcher consumed it."""
+        if not self.is_open or not self.candidates:
+            return False
+        if button in (4, 5):
+            self._pressed_index = None
+            self._advance(-1 if button == 4 else 1)
+            return True
+        if button != 1:
+            return False
+        index = hit_test(self.card_rects(), x, y)
+        if index is None:
+            # A click on the panel padding or between cards is "outside".
+            self._pressed_index = None
+            self.cancel()
+            return True
+        self._pressed_index = index
+        self.index = index
+        self._apply_selection()
+        return True
+
+    def mouse_release(self, x, y, button):
+        """Commit a card only when press and release land on the same card."""
+        if not self.is_open:
+            return False
+        pressed = self._pressed_index
+        self._pressed_index = None
+        if button != 1:
+            return False
+        index = hit_test(self.card_rects(), x, y)
+        if pressed is None:
+            # Qtile's root mouse grabs can swallow the ButtonPress (for
+            # example the mod1-drag binding), leaving only the release; a
+            # release on a card is still the click the user made.
+            if index is None:
+                return False
+            self.index = index
+            self.commit()
+            # Let the core see the release so a drag started by the press
+            # ends instead of leaking its pointer grab.
+            return False
+        if index != pressed:
+            return True
+        # Commit the pressed card: hover motion may have moved the selection.
+        self.index = pressed
+        self.commit()
+        return True
+
     def _open_popup(self, qtile):
         dpy = _xopen()
         self._display = dpy
@@ -1257,11 +792,10 @@ class Switcher:
         tmp_base = TMP_BASE if os.path.isdir(TMP_BASE) else None
         self._tmpdir = tempfile.mkdtemp(prefix="qtile-switcher-", dir=tmp_base)
         n = len(self.candidates)
-        cols = max(1, min(COLS, n))
-        grid_rows = max(1, math.ceil(n / cols))
-        popup_w = MARGIN * 2 + cols * THUMB_WIDTH
-        popup_h = MARGIN * 2 + grid_rows * ITEM_HEIGHT
-        grid_rows_total = grid_rows * 4
+        screen = _pointer_screen(qtile)
+        geometry = layout_geometry(n, max_width=getattr(screen, "width", None))
+        self._geometry = geometry
+        rects = card_rects(n, geometry)
         controls = []
         items = []
         # Resolve every thumbnail before showing: selected item first, all
@@ -1281,44 +815,36 @@ class Switcher:
             )
 
         for i, win in enumerate(self.candidates):
-            row, col = divmod(i, cols)
-            thumb_path = thumb_paths.get(i)
-            icon_path = None if thumb_path else _window_icon(win)
-
-            def on_click(w=win):
-                self._commit_to(w)
-
-            callbacks = {"Button1": on_click}
-            image_kwargs = dict(
-                row=row * 4,
-                col=col,
-                row_span=3,
-                col_span=1,
+            parts = card_parts(rects[i])
+            surface = PopupText(
+                text="",
+                font=FONT,
+                fontsize=TITLE_FONTSIZE,
+                foreground=FG,
                 background=THUMB_BG,
                 highlight=ACCENT,
                 highlight_method="border",
                 highlight_border=2,
-                highlight_radius=6,
+                highlight_radius=CARD_RADIUS,
                 can_focus=False,
-                mouse_callbacks=callbacks,
             )
-            if thumb_path or icon_path:
+            surface._card_rect = rects[i]
+            thumb_path = thumb_paths.get(i)
+            icon_path = _window_icon(win)
+            thumb_kwargs = dict(
+                background=THUMB_BG,
+                highlight=ACCENT,
+                highlight_method="block",
+                highlight_radius=max(0, CARD_RADIUS - 4),
+                can_focus=False,
+            )
+            if thumb_path:
                 try:
-                    thumb = PopupImage(
-                        filename=thumb_path or icon_path, **image_kwargs
-                    )
+                    thumb = PopupImage(filename=thumb_path, **thumb_kwargs)
                 except Exception:
                     logger.exception("Alt+Tab image control failed")
-                    thumb = PopupText(
-                        text=ICON_GLYPH,
-                        font=FONT,
-                        fontsize=ICON_FONTSIZE,
-                        foreground=FG_DIM,
-                        h_align="center",
-                        v_align="middle",
-                        **image_kwargs,
-                    )
-            else:
+                    thumb_path = None
+            if not thumb_path:
                 thumb = PopupText(
                     text=ICON_GLYPH,
                     font=FONT,
@@ -1326,39 +852,60 @@ class Switcher:
                     foreground=FG_DIM,
                     h_align="center",
                     v_align="middle",
-                    **image_kwargs,
+                    **thumb_kwargs,
                 )
-            label = PopupText(
+            thumb._card_rect = parts["thumb"]
+            if icon_path:
+                try:
+                    icon = PopupImage(
+                        filename=icon_path,
+                        background=THUMB_BG,
+                        highlight_radius=max(0, CARD_RADIUS - 6),
+                        can_focus=False,
+                    )
+                except Exception:
+                    icon_path = None
+            if not icon_path:
+                icon = PopupText(
+                    text=ICON_GLYPH,
+                    font=FONT,
+                    fontsize=ICON_FONTSIZE,
+                    foreground=FG_DIM,
+                    h_align="left",
+                    v_align="middle",
+                    background=THUMB_BG,
+                    can_focus=False,
+                )
+            icon._card_rect = parts["icon"]
+            title = PopupText(
                 text=_window_label(win),
                 font=FONT,
                 fontsize=TITLE_FONTSIZE,
                 foreground=FG,
-                foreground_highlighted=BG,
-                h_align="center",
+                h_align="left",
                 v_align="middle",
+                wrap=False,
                 background=THUMB_BG,
-                highlight=ACCENT,
-                highlight_method="block",
-                highlight_radius=6,
                 can_focus=False,
-                mouse_callbacks=callbacks,
-                row=row * 4 + 3,
-                col=col,
-                row_span=1,
-                col_span=1,
             )
-            controls.extend([thumb, label])
-            items.append({"win": win, "controls": [thumb, label]})
+            title._card_rect = parts["title"]
+            controls.extend([surface, thumb, icon, title])
+            items.append(
+                {
+                    "win": win,
+                    "surface": surface,
+                    "title": title,
+                    "controls": [surface, thumb, icon, title],
+                }
+            )
 
         self._items = items
-        popup = PopupGridLayout(
-            qtile,
-            rows=grid_rows_total,
-            cols=cols,
+        popup_kwargs = dict(
+            rows=geometry["rows"],
+            cols=geometry["cols"],
             controls=controls,
-            width=popup_w,
-            height=popup_h,
-            margin=MARGIN,
+            width=geometry["width"],
+            height=geometry["height"],
             background=BG,
             border=BORDER,
             border_width=1,
@@ -1369,9 +916,13 @@ class Switcher:
             hide_on_mouse_leave=False,
             hide_on_timeout=0,
         )
+        if SwitcherPopup is not None:
+            popup = SwitcherPopup(qtile, switcher=self, **popup_kwargs)
+        else:  # pragma: no cover - qtile_extras unavailable
+            popup = PopupGridLayout(qtile, **popup_kwargs)
         self.popup = popup
         anchor = _popup_anchor(
-            qtile, _pointer_screen(qtile), popup_w, popup_h
+            qtile, screen, geometry["width"], geometry["height"]
         )
         if anchor is not None:
             popup.show(x=anchor[0], y=anchor[1], relative_to=1)
@@ -1385,22 +936,31 @@ class Switcher:
             return
         for i, item in enumerate(self._items):
             selected = i == self.index
+            background = CARD_BG_SELECTED if selected else THUMB_BG
+            surface = item.get("surface")
+            if surface is not None:
+                surface._highlight = selected
             for control in item["controls"]:
-                control._highlight = selected
+                control.background = background
+                if control is not surface:
+                    control._highlight = False
+            title = item.get("title")
+            if title is not None:
+                title.foreground = FG if selected else FG_DIM
         try:
             self.popup.draw()
         except Exception:
             logger.exception("Alt+Tab redraw failed")
 
     def _start_keymap_poll(self):
-        if self._display is not None and _X11 is not None:
+        if self._display is not None:
             try:
                 alt_codes = []
                 for sym in (0xFFE9, 0xFFEA):  # XK_Alt_L, XK_Alt_R
-                    code = _X11.XKeysymToKeycode(self._display, sym)
+                    code = _x_keysym_to_keycode(self._display, sym)
                     if code:
                         alt_codes.append(int(code))
-                esc_code = _X11.XKeysymToKeycode(self._display, 0xFF1B)  # XK_Escape
+                esc_code = _x_keysym_to_keycode(self._display, 0xFF1B)  # XK_Escape
                 self._keymap_alt = alt_codes
                 self._keymap_esc = [int(esc_code)] if esc_code else []
             except Exception:
@@ -1421,15 +981,8 @@ class Switcher:
         )
 
     def _query_keymap(self):
-        if _X11 is None or self._display is None:
-            return None
-        try:
-            keymap = (ctypes.c_ubyte * 32)()
-            ok = _X11.XQueryKeymap(self._display, keymap)
-            if not ok:
-                return None
-            bits = bytes(keymap)
-        except Exception:
+        bits = _x_query_keymap(self._display)
+        if bits is None:
             return None
 
         def down(code):
@@ -1513,6 +1066,8 @@ class Switcher:
         _xclose(dpy)
         self.candidates = []
         self._items = []
+        self._geometry = None
+        self._pressed_index = None
         self.index = 0
         self.qtile = None
         self._keymap_alt = []
@@ -1643,7 +1198,165 @@ def task_view_reset():
 # Offline self-check (no X required)
 
 
+# ---------------------------------------------------------------------------
+# Offscreen preview render (visual check; needs cairocffi, no X)
+
+
+def render_preview(path, n=7, selected=2, screen=(1920, 1080), labels=None):
+    """Draw the switcher card layout to a PNG with fake windows.
+
+    Returns a small report dict (panel bounds, sampled pixels) or None when
+    cairocffi is unavailable. It reuses the same constants and pure layout as
+    the popup; no qtile or X connection is involved.
+    """
+    try:
+        import cairocffi as cairo
+    except Exception:
+        logger.warning("preview render needs cairocffi")
+        return None
+    n = max(1, min(int(n), MAX_ITEMS))
+    selected = max(0, min(int(selected), n - 1))
+    width, height = int(screen[0]), int(screen[1])
+    geometry = layout_geometry(n, max_width=width)
+    rects = card_rects(n, geometry)
+    panel_x = (width - geometry["width"]) // 2
+    panel_y = (height - geometry["height"]) // 2
+
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
+    ctx = cairo.Context(surface)
+
+    def rgb(value):
+        value = value.lstrip("#")
+        return tuple(int(value[i : i + 2], 16) / 255 for i in (0, 2, 4))
+
+    def rounded(x, y, w, h, r):
+        r = min(r, w / 2, h / 2)
+        ctx.new_sub_path()
+        ctx.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+        ctx.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        ctx.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+        ctx.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+        ctx.close_path()
+
+    # Fake wallpaper so the panel bounds are measurable.
+    ctx.set_source_rgb(0.06, 0.10, 0.13)
+    ctx.paint()
+
+    ctx.set_source_rgb(*rgb(BG))
+    rounded(panel_x, panel_y, geometry["width"], geometry["height"], CARD_RADIUS)
+    ctx.fill_preserve()
+    ctx.set_source_rgb(*rgb(BORDER))
+    ctx.set_line_width(1)
+    ctx.stroke()
+
+    for i, (x, y, w, h) in enumerate(rects):
+        ax, ay = panel_x + x, panel_y + y
+        is_sel = i == selected
+        ctx.set_source_rgb(*rgb(CARD_BG_SELECTED if is_sel else THUMB_BG))
+        rounded(ax, ay, w, h, CARD_RADIUS)
+        ctx.fill()
+        if is_sel:
+            ctx.set_source_rgb(*rgb(ACCENT))
+            ctx.set_line_width(2)
+            rounded(ax + 1, ay + 1, w - 2, h - 2, max(0, CARD_RADIUS - 1))
+            ctx.stroke()
+
+        parts = card_parts((x, y, w, h))
+        tx, ty, tw, th = parts["thumb"]
+        hue = (i * 0.13) % 1.0
+        # Fake window capture: title bar with dots, then content lines.
+        ctx.set_source_rgb(0.12 + 0.25 * hue, 0.14 + 0.2 * hue, 0.2 + 0.1 * hue)
+        ctx.rectangle(panel_x + tx, panel_y + ty, tw, th)
+        ctx.fill()
+        ctx.set_source_rgb(0.08, 0.09, 0.11)
+        ctx.rectangle(panel_x + tx, panel_y + ty, tw, 18)
+        ctx.fill()
+        for dot in range(3):
+            ctx.set_source_rgb(0.8, 0.55 + 0.1 * dot, 0.35)
+            ctx.arc(panel_x + tx + 10 + dot * 10, panel_y + ty + 9, 3, 0, 2 * math.pi)
+            ctx.fill()
+        ctx.set_source_rgb(0.35, 0.37, 0.4)
+        for line in range(4):
+            ly = panel_y + ty + 34 + line * 14
+            ctx.rectangle(panel_x + tx + 10, ly, tw - 20 - (line % 2) * 60, 6)
+            ctx.fill()
+
+        ix, iy, iw, ih = parts["icon"]
+        ctx.set_source_rgb(0.25 + 0.2 * hue, 0.3, 0.35 + 0.2 * hue)
+        rounded(panel_x + ix, panel_y + iy, iw, ih, 4)
+        ctx.fill()
+        title = (labels or {}).get(i) or f"window-{i + 1}"
+        lx, ly, lw, lh = parts["title"]
+        ctx.save()
+        ctx.rectangle(panel_x + lx, panel_y + ly, lw, lh)
+        ctx.clip()
+        ctx.set_source_rgb(*rgb(FG if is_sel else FG_DIM))
+        ctx.set_font_size(TITLE_FONTSIZE)
+        ctx.select_font_face("monospace")
+        ctx.move_to(panel_x + lx, panel_y + ly + lh / 2 + TITLE_FONTSIZE / 3)
+        ctx.show_text(title[:TITLE_MAX_CHARS])
+        ctx.restore()
+
+    surface.flush()
+    stride = surface.get_stride()
+    data = bytes(surface.get_data())
+
+    def pixel(px, py):
+        off = py * stride + px * 4
+        b, g, r, _a = data[off : off + 4]
+        return (r, g, b)
+
+    paper = pixel(2, 2)
+    sx, sy = rects[selected][0], rects[selected][1]
+    accent = tuple(int(round(c * 255)) for c in rgb(ACCENT))
+
+    def row_extent(py):
+        xs = [px for px in range(width) if pixel(px, py) != paper]
+        return (min(xs), max(xs)) if xs else None
+
+    def col_extent(px):
+        ys = [py for py in range(height) if pixel(px, py) != paper]
+        return (min(ys), max(ys)) if ys else None
+
+    mid_row = row_extent(panel_y + geometry["height"] // 2)
+    mid_col = col_extent(panel_x + geometry["width"] // 2)
+    measured = None
+    if mid_row is not None and mid_col is not None:
+        measured = (
+            mid_row[0],
+            mid_col[0],
+            mid_row[1] - mid_row[0] + 1,
+            mid_col[1] - mid_col[0] + 1,
+        )
+    report = {
+        "path": str(path),
+        "panel": (panel_x, panel_y, geometry["width"], geometry["height"]),
+        "measured_panel": measured,
+        # The 1px border straddles the panel edge, so the measured span may
+        # include one border pixel on each side.
+        "panel_matches": measured
+        in (
+            (panel_x, panel_y, geometry["width"], geometry["height"]),
+            (panel_x - 1, panel_y - 1, geometry["width"] + 2, geometry["height"] + 2),
+        ),
+        "cols": geometry["cols"],
+        "rows": geometry["rows"],
+        "paper": pixel(2, 2),
+        "panel_pixel": pixel(panel_x + geometry["width"] // 2, panel_y + 4),
+        "selected_edge": pixel(
+            panel_x + sx + 1, panel_y + sy + rects[selected][3] // 2
+        ),
+        "selected_edge_is_accent": pixel(
+            panel_x + sx + 1, panel_y + sy + rects[selected][3] // 2
+        )
+        == accent,
+    }
+    surface.write_to_png(str(path))
+    return report
+
+
 def _self_test():
+    _thumbnails._self_test()
     class FakeGroup:
         def __init__(self, name):
             self.name = name
@@ -1773,171 +1486,10 @@ def _self_test():
     assert _DEFAULT._auto_commit_on_alt_release is True
     assert _TASK_VIEW._auto_commit_on_alt_release is False
 
-    # Thumbnail cache is memory-only: hit/miss, staleness, RAM cap, bounded
-    # capture, materialize and one-shot legacy disk cleanup.
-    orig_tmp_base = TMP_BASE
-    orig_disk_cleaned = _THUMB_DISK_CLEANED[0]
-    _THUMB_DISK_CLEANED[0] = True  # never touch the live cache from tests
-    with tempfile.TemporaryDirectory() as td:
-        globals()["TMP_BASE"] = td
-        _THUMB_CACHE.clear()
-        assert _thumb_cache_get(4242) is None
-        assert _thumb_cache_get(0) is None
-        assert _thumb_cache_get(-7) is None
-        assert _thumb_cache_get(None) is None
-        assert _thumb_cache_get("bad") is None
-
-        assert _thumb_cache_put(4242, b"png") == b"png"
-        assert _thumb_cache_get(4242) == b"png"
-        assert _thumb_cache_put(0, b"png") is None
-        assert _thumb_cache_put(-1, b"png") is None
-        assert _thumb_cache_put(None, b"png") is None
-        assert _thumb_cache_put(4243, b"") is None
-        assert not os.path.exists(os.path.join(td, _THUMB_CACHE_NAME))
-
-        out = os.path.join(td, "out.png")
-        assert _thumb_cache_materialize(b"png", out) is True
-        with open(out, "rb") as fh:
-            assert fh.read() == b"png"
-        assert _thumb_cache_materialize(None, out) is False
-        assert _thumb_cache_materialize(b"png", None) is False
-        assert (
-            _thumb_cache_materialize(b"png", os.path.join(td, "no", "dir.png"))
-            is False
-        )
-
-        # Age pruning and the RAM cap both work in memory.
-        _THUMB_CACHE[4244] = {
-            "data": b"old",
-            "stamp": time.time() - _THUMB_CACHE_MAX_AGE - 60,
-            "last": time.monotonic(),
-            "size": 3,
-        }
-        assert _thumb_cache_get(4244, max_age=_THUMB_CACHE_FRESH_SECONDS) is None
-        assert _thumb_cache_get(4244) == b"old"
-        assert _thumb_cache_prune() >= 1
-        assert 4244 not in _THUMB_CACHE
-        orig_max = _THUMB_CACHE_MAX_BYTES
-        try:
-            globals()["_THUMB_CACHE_MAX_BYTES"] = 10
-            _THUMB_CACHE.clear()
-            _thumb_cache_put(5001, b"aaaa")
-            _thumb_cache_put(5002, b"bbbb")
-            _thumb_cache_put(5003, b"cccc")
-            assert set(_THUMB_CACHE) == {5002, 5003}, sorted(_THUMB_CACHE)
-            assert _thumb_cache_total() <= 10
-            assert _thumb_cache_put(5004, b"x" * 11) is None
-        finally:
-            globals()["_THUMB_CACHE_MAX_BYTES"] = orig_max
-        _THUMB_CACHE.clear()
-
-        # Resolve presents synchronously: memory hits never capture, cold
-        # captures are cached, stale entries refresh, failures keep last-good
-        # and an expired deadline skips capture without leaving an empty box.
-        calls = []
-
-        def counting_capture(dpy, win, max_w, max_h, out_path):
-            calls.append(out_path)
-            with open(out_path, "wb") as fh:
-                fh.write(b"new")
-            return True
-
-        orig_capture = _capture_thumbnail
-        try:
-            globals()["_capture_thumbnail"] = counting_capture
-            a.wid = 4300
-            assert _thumb_cache_put(4300, b"cached") == b"cached"
-            first_out = os.path.join(td, "first.png")
-            assert (
-                _resolve_thumbnail(object(), a, THUMB_WIDTH, THUMB_HEIGHT, first_out)
-                == first_out
-            )
-            assert calls == []
-            with open(first_out, "rb") as fh:
-                assert fh.read() == b"cached"
-
-            _THUMB_CACHE.clear()
-            fresh_out = os.path.join(td, "fresh.png")
-            first = _resolve_thumbnail(
-                object(), a, THUMB_WIDTH, THUMB_HEIGHT, fresh_out
-            )
-            assert first == fresh_out and len(calls) == 1
-            assert _thumb_cache_get(4300) == b"new"
-            second_out = os.path.join(td, "second.png")
-            assert (
-                _resolve_thumbnail(object(), a, THUMB_WIDTH, THUMB_HEIGHT, second_out)
-                == second_out
-            )
-            assert len(calls) == 1
-
-            _THUMB_CACHE[4300]["stamp"] = (
-                time.time() - _THUMB_CACHE_FRESH_SECONDS - 1
-            )
-            assert (
-                _resolve_thumbnail(object(), a, THUMB_WIDTH, THUMB_HEIGHT, fresh_out)
-                == fresh_out
-            )
-            assert len(calls) == 2
-
-            _THUMB_CACHE[4300]["stamp"] = (
-                time.time() - _THUMB_CACHE_FRESH_SECONDS - 1
-            )
-            globals()["_capture_thumbnail"] = lambda *args, **kwargs: False
-            assert (
-                _resolve_thumbnail(object(), a, THUMB_WIDTH, THUMB_HEIGHT, fresh_out)
-                == fresh_out
-            )
-            with open(fresh_out, "rb") as fh:
-                assert fh.read() == b"new"
-
-            globals()["_capture_thumbnail"] = counting_capture
-            calls.clear()
-            _THUMB_CACHE[4300]["stamp"] = (
-                time.time() - _THUMB_CACHE_FRESH_SECONDS - 1
-            )
-            assert (
-                _resolve_thumbnail(
-                    object(),
-                    a,
-                    THUMB_WIDTH,
-                    THUMB_HEIGHT,
-                    fresh_out,
-                    deadline=time.monotonic() - 1,
-                )
-                == fresh_out
-            )
-            assert calls == []
-            a.wid = 0
-        finally:
-            globals()["_capture_thumbnail"] = orig_capture
-        _THUMB_CACHE.clear()
-
-        # The legacy disk cache is deleted once, without following symlinks.
-        legacy = os.path.join(td, _THUMB_CACHE_NAME)
-        os.makedirs(legacy, mode=0o700)
-        for name, payload in (
-            ("thumb_7.png", b"png"),
-            ("thumb_7.png.123.tmp", b"tmp"),
-        ):
-            with open(os.path.join(legacy, name), "wb") as fh:
-                fh.write(payload)
-        foreign = os.path.join(legacy, "notes.txt")
-        with open(foreign, "wb") as fh:
-            fh.write(b"keep")
-        _THUMB_DISK_CLEANED[0] = False
-        assert _thumb_cache_cleanup_disk() == 2
-        assert os.path.exists(foreign)
-        assert not os.path.exists(os.path.join(legacy, "thumb_7.png"))
-        assert not os.path.exists(os.path.join(legacy, "thumb_7.png.123.tmp"))
-        assert _thumb_cache_cleanup_disk() == 0
-        _THUMB_DISK_CLEANED[0] = True
-
-    globals()["TMP_BASE"] = orig_tmp_base
-    _THUMB_CACHE.clear()
-
     # Win+Tab task view: static all-window layout, cached preview + icon/glyph
     # fallback, index selection and commit, with Alt+Tab state untouched.
     orig_grid, orig_image, orig_text = PopupGridLayout, PopupImage, PopupText
+    orig_popup_cls = SwitcherPopup
     orig_xopen, orig_xclose = _xopen, _xclose
     orig_icon = _window_icon
     orig_focus = focus_window
@@ -1975,6 +1527,7 @@ def _self_test():
 
     try:
         globals()["PopupGridLayout"] = _Grid
+        globals()["SwitcherPopup"] = _Grid
         globals()["PopupImage"] = _Img
         globals()["PopupText"] = _Txt
         globals()["_xopen"] = lambda: None
@@ -2000,27 +1553,29 @@ def _self_test():
                 assert tv.is_open and tv.candidates == [cur, a, b, f]
                 popup = tv.popup
                 kw = popup.kwargs
-                assert kw["cols"] == 4 and kw["rows"] == 4, kw
-                assert kw["width"] == MARGIN * 2 + 4 * THUMB_WIDTH
-                assert kw["height"] == MARGIN * 2 + ITEM_HEIGHT
+                geo = layout_geometry(4)
+                assert kw["cols"] == 4 and kw["rows"] == 1, kw
+                assert kw["width"] == geo["width"]
+                assert kw["height"] == geo["height"]
                 assert popup.shown == {"centered": True}
                 items = tv._items
-                thumb_cur = items[0]["controls"][0]
-                thumb_a = items[1]["controls"][0]
-                thumb_b = items[2]["controls"][0]
+                thumb_cur = items[0]["controls"][1]
+                thumb_a = items[1]["controls"][1]
+                icon_b = items[2]["controls"][2]
                 assert isinstance(thumb_a, _Img)
                 with open(thumb_a.kwargs["filename"], "rb") as fh:
                     assert fh.read() == b"png"
-                assert isinstance(thumb_b, _Img)
-                assert thumb_b.kwargs["filename"] == icon
+                assert isinstance(icon_b, _Img)
+                assert icon_b.kwargs["filename"] == icon
                 assert isinstance(thumb_cur, _Txt)
                 assert thumb_cur.kwargs["text"] == ICON_GLYPH
 
                 assert task_view_select(2) is True
                 assert tv.index == 2
                 for i, item in enumerate(items):
+                    assert item["surface"]._highlight is (i == 2)
                     assert all(
-                        c._highlight is (i == 2) for c in item["controls"]
+                        c._highlight is False for c in item["controls"][1:]
                     )
                 assert task_view_select(-1) is False
                 assert task_view_select(4) is False
@@ -2105,9 +1660,9 @@ def _self_test():
                 "otherg": gother,
             }
             qps.windows_map = {id(wl): wl, id(wr): wr, id(wo): wo}
-            orig_pointer_root_xy = _pointer_root_xy
+            orig_pointer_root_xy = _workspaces._pointer_root_xy
             try:
-                globals()["_pointer_root_xy"] = lambda: (2500, 400)
+                _workspaces._pointer_root_xy = lambda: (2500, 400)
                 assert _pointer_screen(qps) is sright
                 assert _screen_at_xy(qps, 1919, 10) is sleft
                 assert _screen_at_xy(qps, 1920, 10) is sright
@@ -2122,7 +1677,7 @@ def _self_test():
                 assert union_got == [wl, wr], [x.name for x in union_got]
                 assert wo not in union_got
 
-                globals()["_pointer_root_xy"] = lambda: None
+                _workspaces._pointer_root_xy = lambda: None
                 assert _pointer_screen(qps) is sleft
                 assert ordered_candidates(
                     qps, current=wl, mru=[wl, wr, wo]
@@ -2148,7 +1703,7 @@ def _self_test():
                     anchor_right[1] + sright.y == (1080 - 200) // 2
                 ), anchor_right
                 assert _popup_anchor(qps, None, 400, 200) is None
-                globals()["_pointer_root_xy"] = lambda: (500, 500)
+                _workspaces._pointer_root_xy = lambda: (500, 500)
                 sw = Switcher()
                 try:
                     assert sw.show(qps, mru=[wl, wr, wo]) is True
@@ -2171,9 +1726,10 @@ def _self_test():
                 finally:
                     sw.cancel()
             finally:
-                globals()["_pointer_root_xy"] = orig_pointer_root_xy
+                _workspaces._pointer_root_xy = orig_pointer_root_xy
     finally:
         globals()["PopupGridLayout"] = orig_grid
+        globals()["SwitcherPopup"] = orig_popup_cls
         globals()["PopupImage"] = orig_image
         globals()["PopupText"] = orig_text
         globals()["_xopen"] = orig_xopen
@@ -2182,7 +1738,64 @@ def _self_test():
         globals()["focus_window"] = orig_focus
         _MRU[:] = mru_before
 
-    _THUMB_DISK_CLEANED[0] = orig_disk_cleaned
+    # Card layout: geometry, rects, hit test and wrap/hover selection.
+    geo = layout_geometry(5)
+    assert geo["cols"] == 4 and geo["rows"] == 2, geo
+    assert geo["width"] == MARGIN * 2 + 4 * CARD_WIDTH + 3 * CARD_GAP
+    assert geo["height"] == MARGIN * 2 + 2 * CARD_HEIGHT + CARD_GAP
+    rects = card_rects(5, geo)
+    assert len(rects) == 5
+    assert rects[0] == (MARGIN, MARGIN, CARD_WIDTH, CARD_HEIGHT), rects[0]
+    assert rects[4][0] == MARGIN
+    assert rects[4][1] == MARGIN + CARD_HEIGHT + CARD_GAP
+    assert layout_geometry(5, max_width=1000)["cols"] == 2
+    assert hit_test(rects, MARGIN + 1, MARGIN + 1) == 0
+    assert hit_test(rects, MARGIN + CARD_WIDTH + CARD_GAP // 2, MARGIN + 1) is None
+    assert hit_test(rects, -5, 0) is None
+    parts = card_parts(rects[0])
+    assert parts["thumb"][2] == THUMB_WIDTH and parts["thumb"][3] == THUMB_HEIGHT
+    assert parts["icon"][2] == ICON_SIZE
+    assert parts["title"][0] > parts["icon"][0]
+
+    committed = []
+
+    class _Pop:
+        finalized = False
+        _killed = False
+
+        def draw(self):
+            pass
+
+    class _Ctl2:
+        pass
+
+    probe = object.__new__(Switcher)
+    probe.candidates = [object(), object(), object()]
+    probe.index = 0
+    probe._geometry = layout_geometry(3)
+    probe._items = [
+        {"controls": [_Ctl2()], "surface": _Ctl2()} for _ in range(3)
+    ]
+    probe.popup = _Pop()
+    probe._pressed_index = None
+    probe._fallback_active = False
+    probe.commit = lambda qtile=None: committed.append(probe.index) or True
+    rects3 = card_rects(3)
+    assert probe.hover_at(rects3[1][0] + 2, rects3[1][1] + 2) is True
+    assert probe.index == 1
+    assert probe._items[1]["surface"]._highlight is True
+    assert probe._items[0]["surface"]._highlight is False
+    assert probe.hover_at(rects3[1][0] + 2, rects3[1][1] + 2) is False
+    assert probe.mouse_press(rects3[1][0] + 2, rects3[1][1] + 2, 1) is True
+    assert probe.mouse_release(rects3[1][0] + 2, rects3[1][1] + 2, 1) is True
+    assert committed == [1], committed
+    assert probe.mouse_press(0, 0, 5) is True and probe.index == 2
+    assert probe.mouse_press(0, 0, 4) is True and probe.index == 1
+    committed[:] = []
+    assert probe.mouse_press(rects3[0][0] + 2, rects3[0][1] + 2, 1) is True
+    assert probe.mouse_release(rects3[2][0] + 2, rects3[2][1] + 2, 1) is True
+    assert committed == [], committed
+
     print("switcher self-test: ok")
 
 

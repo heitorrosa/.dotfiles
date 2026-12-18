@@ -17,7 +17,7 @@ Documentation source-of-truth for the chosen lean X11 setup: **Qtile 0.37.1 X11 
 | Notifications | dunst 1.13.2-3 | official `extra` (single notification owner) |
 | Settings center | lxqt-config 2.5.1-1 + lxqt-qtplugin 2.5.0-2 | official `extra` |
 | Volume/brightness | pactl/pavucontrol, brightnessctl 0.5.1-3 | official `extra` |
-| Screen lock | None by default — no automatic idle/startup locker (T14 removed xss-lock/slock startup); optional manual verified locker only; optional lxqt-powermanagement 2.5.0-1 | optional official `extra` — see [OPERATIONS.md](docs/OPERATIONS.md) |
+| Screen lock | Manual only: `Super+L` spawns `light-locker-command -l` (no locker auto-started; T14 removed xss-lock/slock startup); optional lxqt-powermanagement 2.5.0-1 | optional official `extra` — see [OPERATIONS.md](docs/OPERATIONS.md) |
 | Session | LightDM 1.33.1-1, `~/.dmrc` Session=qtile | existing / verify |
 
 ## Docs index
@@ -36,13 +36,16 @@ Documentation source-of-truth for the chosen lean X11 setup: **Qtile 0.37.1 X11 
 
 ## Repo layout
 
-This tree is the source of truth; `scripts/deploy.sh` copies the 34 mapped config and helper-script files into place (dry-run by default, `--apply` copies with backups under `~/.config/qtile-backups/<timestamp>`). See [scripts/README.md](scripts/README.md).
+This tree is the source of truth; `scripts/deploy.sh` copies the 47 mapped config and helper-script files into place (`bash scripts/deploy.sh` dry-run prints `47 file(s) planned`) (dry-run by default, `--apply` copies with backups under `~/.config/qtile-backups/<timestamp>`). See [scripts/README.md](scripts/README.md).
 
 | Repo path | Target home path |
 |---|---|
 | [config.py](config.py) | `~/.config/qtile/config.py` |
 | [dock.py](dock.py) | `~/.config/qtile/dock.py` |
 | [switcher.py](switcher.py) | `~/.config/qtile/switcher.py` |
+| [workspaces.py](workspaces.py) | `~/.config/qtile/workspaces.py` |
+| [thumbnails.py](thumbnails.py) | `~/.config/qtile/thumbnails.py` |
+| [ui/](ui/) | `~/.config/qtile/ui/` (`flyout`, `geometry`, `menus`, `previews`, `tray`, `volume`, `battery`, `network`) |
 | [osd.py](osd.py) | `~/.config/qtile/osd.py` |
 | [mouse_spotlight.py](mouse_spotlight.py) | `~/.config/qtile/mouse_spotlight.py` |
 | [screen_ruler.py](screen_ruler.py) | `~/.config/qtile/screen_ruler.py` |
@@ -53,6 +56,7 @@ This tree is the source of truth; `scripts/deploy.sh` copies the 34 mapped confi
 | [configs/rofi/](configs/rofi/) | `~/.config/rofi/` (`config.rasi`, `scripts/`) |
 | [configs/gtk-3.0/](configs/gtk-3.0/) | `~/.config/gtk-3.0/` (`gtk.css`, `settings.ini`, `bookmarks`) |
 | [configs/lxqt/](configs/lxqt/) | `~/.config/lxqt/` |
+| [configs/fontconfig/](configs/fontconfig/) | `~/.config/fontconfig/` |
 | [configs/xsettingsd/](configs/xsettingsd/) | `~/.config/xsettingsd/` (`xsettingsd.conf`) |
 | [configs/xprofile](configs/xprofile) | `~/.xprofile` |
 | [configs/dmrc](configs/dmrc) | `~/.dmrc` (manual template; not copied by `deploy.sh`) |
@@ -69,7 +73,7 @@ Session selection (`~/.dmrc`), packages and LightDM stay manual — see [INSTALL
 - **Install first, remove XFCE last:** never remove XFCE packages until a real Qtile login and the acceptance checks pass. Once XFCE is gone, rescue is a TTY (`Ctrl+Alt+F2`), not the greeter — see [VERIFICATION.md](docs/VERIFICATION.md).
 - **Don't claim files installed:** the dotfiles tree is the source; copy layout from [OPERATIONS.md](docs/OPERATIONS.md).
 - **Layout and window switching (T52–T54, 2026-12-15):** default layout is alternating `Bsp` (`fair=False, ratio=1.0, lower_right=True, grow_amount=2, margin=6, border_width=0`); `Alt+v` toggles split direction and `Alt+u/p/i/o` resize the active split ratio ±2 clamped 5–95. `Alt+Tab` is filtered to the active screen's current workspace including the focused window; `Win+Tab` remains all-window. Each screen's `DockWidget` taskbar shows that screen's current workspace only (focused window included) — see [OPERATIONS.md](docs/OPERATIONS.md) and [REFERENCE.md](docs/REFERENCE.md).
-- **Lock/power (T14 2026-12-15):** no automatic locker or idle lock is configured; `startup_once` starts no xss-lock/slock (removed after an idle red-screen lock) and `Super+L` is unbound. A manual locker is optional only after verifying it unlocks on this host; the power menu's Lock calls `loginctl lock-session` and needs a running locker. `lxqt-powermanagement` is optional only for GUI lid/battery management (start `lxqt-powermanagement` + `lxqt-globalkeysd`; leave `enableIdlenessWatcher=false` unless it owns idle/lock) — see [OPERATIONS.md](docs/OPERATIONS.md).
+- **Lock/power (T14 2026-12-15):** no automatic locker or idle lock is configured; `startup_once` starts no xss-lock/slock (removed after an idle red-screen lock). `Super+L` is bound to `light-locker-command -l` (`config.py:3537`) and does nothing unless a locker is running; the power menu's Lock calls `loginctl lock-session` and likewise needs a running locker. `lxqt-powermanagement` is optional only for GUI lid/battery management (start `lxqt-powermanagement` + `lxqt-globalkeysd`; leave `enableIdlenessWatcher=false` unless it owns idle/lock) — see [OPERATIONS.md](docs/OPERATIONS.md).
 
 ## pcmanfm-qt profile path (resolved)
 

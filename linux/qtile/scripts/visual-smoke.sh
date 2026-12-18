@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# visual-smoke.sh — automated live Qtile visual captures (V5/V7/V9/V12 + task view/OSD/preview).
+# visual-smoke.sh — automated live Qtile visual captures (V5/V7/V9/V12 + task view/preview).
 # Usage: visual-smoke.sh OUTDIR [--dry-run]
 set -uo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
-OSD_PY="$SCRIPT_DIR/../osd.py"
 
 DRY_RUN=0
 OUTDIR=""
@@ -14,7 +13,6 @@ MANIFEST=""
 ROFI_PID=""
 KITTY_PID_1=""
 KITTY_PID_2=""
-OSD_PID=""
 NOTIFY_ID=""
 ORIG_PTR_X=""
 ORIG_PTR_Y=""
@@ -38,8 +36,6 @@ Capture live Qtile visuals into OUTDIR:
   v9-alt-tab.png     Alt+Tab switcher with two temporary kitty windows
   v12-dunst.png      dunst test notification ("Test" / "Hello")
   task-view.png      Win+Tab (Super+Tab) task view, when bound and input helper exists
-  osd-volume.png     osd.py volume OSD popup (needs osd.py, python3, DISPLAY)
-  osd-brightness.png osd.py brightness OSD popup (needs osd.py, python3, DISPLAY)
   manifest.txt       TSV status manifest
 
 Options:
@@ -47,7 +43,7 @@ Options:
   -h, --help     show this help
 
 Missing tools/states are reported as SKIP. Temporary windows, notifications,
-rofi, OSD popups, dock preview, pointer position, and held keys are cleaned up on exit.
+rofi, dock preview, pointer position, and held keys are cleaned up on exit.
 EOF
 }
 
@@ -337,8 +333,6 @@ cleanup() {
     POINTER_MOVED=0
   fi
   dismiss_notification
-  cleanup_pid "$OSD_PID"
-  OSD_PID=""
   cleanup_pid "$ROFI_PID"
   ROFI_PID=""
   cleanup_pid "$KITTY_PID_1"
@@ -800,77 +794,6 @@ capture_task_view() {
   fi
 }
 
-osd_probe() {
-  local kind="$1"
-  python3 - "$OSD_PY" "$kind" 2>/dev/null <<'PY'
-import importlib.util
-import sys
-
-path, kind = sys.argv[1], sys.argv[2]
-spec = importlib.util.spec_from_file_location("visual_smoke_osd", path)
-osd = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(osd)
-if kind == "volume":
-    state = osd.get_volume_state()
-    label = "Volume"
-else:
-    state = osd.get_brightness_state()
-    label = "Brightness"
-pct = state.percent
-if pct is None:
-    print(f"{label}\t")
-else:
-    print(f"{label} {int(pct)}%\t{int(pct)}")
-PY
-}
-
-capture_osd() {
-  local kind="$1" id="$2" out="$3"
-  case "$kind" in
-    volume|brightness) ;;
-    *) return 2 ;;
-  esac
-  if ! command -v python3 >/dev/null 2>&1; then
-    record "$id" SKIP "-" "python3 not found"
-    return
-  fi
-  if [ ! -f "$OSD_PY" ]; then
-    record "$id" SKIP "-" "osd.py not found"
-    return
-  fi
-  if [ -z "${DISPLAY:-}" ]; then
-    record "$id" SKIP "-" "no DISPLAY"
-    return
-  fi
-  local probe label pct
-  if ! probe=$(osd_probe "$kind"); then
-    record "$id" SKIP "-" "osd.py state probe failed"
-    return
-  fi
-  IFS=$'\t' read -r label pct <<<"$probe"
-  if [ -z "${label:-}" ]; then
-    label="$kind"
-  fi
-  pct="${pct:-}"
-  python3 "$OSD_PY" --x11-osd "$label" "$pct" 3 >/dev/null 2>&1 &
-  OSD_PID=$!
-  sleep 0.35
-  if ! pid_alive "$OSD_PID"; then
-    cleanup_pid "$OSD_PID"
-    OSD_PID=""
-    record "$id" SKIP "-" "osd.py popup unavailable (display or popup backend unavailable)"
-    return
-  fi
-  if capture_shot "$out"; then
-    record "$id" OK "$out" "osd.py --x11-osd $kind ($label)"
-  else
-    record "$id" FAIL "-" "screenshot failed"
-  fi
-  cleanup_pid "$OSD_PID"
-  OSD_PID=""
-  sleep 0.2
-}
-
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help)
@@ -919,8 +842,6 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "  v9-alt-tab: launch two temporary kitty windows, Alt+Tab, wait 450ms, screenshot, release Alt, close temp kitty"
   echo "  v12-dunst: notify-send -p Test Hello, wait 800ms, screenshot, dunstify -C <id>"
   echo "  task-view: probe Qtile display_kb for Super+Tab, send Super_L+Tab, wait 450ms, screenshot, Escape cancel"
-  echo "  osd-volume: probe osd.py volume state, show osd.py --x11-osd popup, wait 350ms, screenshot, close popup"
-  echo "  osd-brightness: probe osd.py brightness state, show osd.py --x11-osd popup, wait 350ms, screenshot, close popup"
   echo "  manifest.txt: TSV status record"
   if [ -z "$SHOT_TOOL" ]; then
     echo "note: no screenshot tool found (xfce4-screenshooter/scrot/maim/import); all captures would SKIP"
@@ -932,8 +853,6 @@ if [ "$DRY_RUN" -eq 1 ]; then
   command -v notify-send >/dev/null 2>&1 || echo "note: notify-send not found; v12-dunst would SKIP"
   command -v kitty >/dev/null 2>&1 || echo "note: kitty not found; v9-alt-tab would SKIP"
   command -v qtile >/dev/null 2>&1 || echo "note: qtile CLI not found; task-view would SKIP"
-  command -v python3 >/dev/null 2>&1 || echo "note: python3 not found; osd-volume and osd-brightness would SKIP"
-  [ -f "$OSD_PY" ] || echo "note: osd.py not found at $OSD_PY; osd-volume and osd-brightness would SKIP"
   [ -n "${DISPLAY:-}" ] || echo "note: DISPLAY not set; all live captures would SKIP"
   exit 0
 fi
@@ -969,7 +888,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if [ -z "${DISPLAY:-}" ]; then
-  for id in v5-dock-hover hover-preview v7-rofi v9-alt-tab v12-dunst task-view osd-volume osd-brightness; do
+  for id in v5-dock-hover hover-preview v7-rofi v9-alt-tab v12-dunst task-view; do
     record "$id" SKIP "-" "no DISPLAY (X11 required)"
   done
   echo "Manifest: $MANIFEST"
@@ -977,7 +896,7 @@ if [ -z "${DISPLAY:-}" ]; then
 fi
 
 if [ -z "$SHOT_TOOL" ]; then
-  for id in v5-dock-hover hover-preview v7-rofi v9-alt-tab v12-dunst task-view osd-volume osd-brightness; do
+  for id in v5-dock-hover hover-preview v7-rofi v9-alt-tab v12-dunst task-view; do
     record "$id" SKIP "-" "no screenshot tool (xfce4-screenshooter/scrot/maim/import)"
   done
   echo "Manifest: $MANIFEST"
@@ -990,8 +909,6 @@ capture_hover
 capture_hover_preview
 capture_alt_tab
 capture_task_view
-capture_osd volume osd-volume "$OUTDIR/osd-volume.png"
-capture_osd brightness osd-brightness "$OUTDIR/osd-brightness.png"
 
 echo "---"
 echo "Summary: ${SKIPPED} skipped, ${FAILED} failed. Manifest: $MANIFEST"

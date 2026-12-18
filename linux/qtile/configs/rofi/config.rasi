@@ -1,15 +1,18 @@
 configuration {
     /* T74/T89/T138 unified PowerToys Run-style launcher (Win+R -> rofi -show combi):
        one query merges powertoys-run (calc =, shell >, uuid/hash/base64 values, systemctl
-       services, VS Code workspaces, terminal profiles, Windows settings (lxqt/pavucontrol), time/unit/web/URL/file
-       fallback via quick-actions), drun apps, window titles and files.
+       services, web/URL/file fallback via quick-actions), drun apps, window titles and files.
        No mode title/header and no mode cycling (Ctrl+Tab, Shift+Left/Right are unbound);
        entry text editing uses rofi's built-in bindings (Ctrl+A/E/U/K/W, Alt+B/F, ...). */
-    modes: "combi,drun,run,files,quick-actions,window";
+    modes: "combi,drun,run,files,quick-actions,window,powertoys-run";
     combi-modes: "powertoys-run,drun,window,files";
     combi-display-format: "{text}";
     kb-mode-next: "";
     kb-mode-previous: "";
+    /* Entry editing is rofi's readline-style set (rofi-keys(5)): Ctrl+A is
+       kb-move-front = beginning of line; rofi has no select-all action.
+       Pinned here so a changed default cannot silently break Ctrl+A. */
+    kb-move-front: "Control+a";
     show-icons: true;
     icon-theme: "Adwaita";
     font: "JetBrainsMono Nerd Font 11";
@@ -25,19 +28,26 @@ window {
     padding: 12px;
 }
 inputbar {
-    background-color: #211d19;
+    /* No own background: the entry row blends into the window. */
+    background-color: transparent;
     border-radius: 10px;
-    padding: 10px 12px;
-    children: [ prompt, entry ];
+    padding: 10px 14px;
+    children: [ entry ];
 }
-prompt { text-color: #d2b48c; }
-entry { text-color: #f2eee8; placeholder-color: #8a8276; }
-case-indicator { text-color: #8a8276; }
+entry { text-color: #f2eee8; placeholder-color: #8a8276; placeholder: ""; }
 listview {
-    lines: 4;
+    /* Hidden until the query is typed, then at most 5 rows. dynamic shrinks
+       the list to the shown rows (rofi-theme(5): "True if the size should
+       change when filtering the list"), so an empty list does not keep the
+       5-row height; lines: 5 stays the cap. */
+    require-input: true;
+    fixed-height: false;
+    dynamic: true;
+    lines: 5;
     spacing: 4px;
     scrollbar: false;
     padding: 8px 0 0 0;
+    border: 0;
 }
 element {
     padding: 10px 12px;
@@ -45,12 +55,12 @@ element {
 }
 element normal.normal { background-color: #00000000; text-color: #f2eee8; }
 element alternate.normal { background-color: #00000000; text-color: #f2eee8; }
-element normal.active { background-color: #00000000; text-color: #d2b48c; }
-element alternate.active { background-color: #00000000; text-color: #d2b48c; }
+element normal.active { background-color: #00000000; text-color: #f2eee8; }
+element alternate.active { background-color: #00000000; text-color: #f2eee8; }
 element normal.urgent { background-color: #3a2624; text-color: #f2eee8; }
 element alternate.urgent { background-color: #3a2624; text-color: #f2eee8; }
 element selected.normal { background-color: #3a3028; text-color: #f2eee8; }
-element selected.active { background-color: #3a3028; text-color: #d2b48c; }
+element selected.active { background-color: #3a3028; text-color: #f2eee8; }
 element selected.urgent { background-color: #3a2624; text-color: #f2eee8; }
 element-icon { size: 20px; }
 element-text { vertical-align: 0.5; }

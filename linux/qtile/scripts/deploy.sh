@@ -17,9 +17,12 @@ Mapping (repo -> $HOME):
   config.py                    -> ~/.config/qtile/config.py
   dock.py                      -> ~/.config/qtile/dock.py
   switcher.py                  -> ~/.config/qtile/switcher.py
+  workspaces.py                -> ~/.config/qtile/workspaces.py
+  thumbnails.py                -> ~/.config/qtile/thumbnails.py
   osd.py                       -> ~/.config/qtile/osd.py
   mouse_spotlight.py           -> ~/.config/qtile/mouse_spotlight.py
   screen_ruler.py              -> ~/.config/qtile/screen_ruler.py
+  ui/                          -> ~/.config/qtile/ui/
   scripts/                     -> ~/.config/qtile/scripts/
   configs/pcmanfm-qt/          -> ~/.config/pcmanfm-qt/
   configs/picom/               -> ~/.config/picom/
@@ -64,9 +67,12 @@ SOURCES=(
   "config.py"
   "dock.py"
   "switcher.py"
+  "workspaces.py"
+  "thumbnails.py"
   "osd.py"
   "mouse_spotlight.py"
   "screen_ruler.py"
+  "ui"
   "scripts"
   "configs/pcmanfm-qt"
   "configs/picom"
@@ -83,9 +89,12 @@ TARGETS=(
   ".config/qtile/config.py"
   ".config/qtile/dock.py"
   ".config/qtile/switcher.py"
+  ".config/qtile/workspaces.py"
+  ".config/qtile/thumbnails.py"
   ".config/qtile/osd.py"
   ".config/qtile/mouse_spotlight.py"
   ".config/qtile/screen_ruler.py"
+  ".config/qtile/ui"
   ".config/qtile/scripts"
   ".config/pcmanfm-qt"
   ".config/picom"

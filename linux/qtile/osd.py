@@ -1,4 +1,4 @@
-"""Standalone volume/brightness OSD popup for Qtile (X11, no new packages).
+"""Volume/brightness OSD popup for Qtile (X11, no new packages).
 
 Public API::
 
@@ -9,17 +9,14 @@ Public API::
     Key(..., lazy.function(osd.show_volume, 5))
     Key(..., lazy.function(osd.show_brightness, -5))
     Key(..., lazy.function(osd.show_brightness, 5))
-    # Direct style also works and falls back to a transient X11 window:
-    osd.show_volume(5)
 
     osd.get_volume_state()       # VolumeState(percent, muted)
     osd.get_brightness_state()   # BrightnessState(percent, device)
 
-The OSD prefers ``qtile_extras.popup.toolkit.PopupRelativeLayout`` when a
-Qtile instance is available.  If qtile-extras is missing, no Qtile instance is
-passed, or popup creation fails, it launches a tiny dependency-free X11 window
-via ctypes/libX11.  Every popup auto-closes after ``OSD_TIMEOUT`` seconds and
-failures are logged without raising.
+The OSD draws through ``qtile_extras.popup.toolkit.PopupRelativeLayout`` inside
+the running Qtile instance.  Without a Qtile instance (or qtile-extras) nothing
+is drawn; failures are logged without raising.  Every popup auto-closes after
+``OSD_TIMEOUT`` seconds.
 
 Volume uses ``pactl`` when available (``set-sink-volume @DEFAULT_SINK@ +N%``,
 ``get-sink-volume``/``get-sink-mute``) and falls back to ``wpctl``.  Brightness
@@ -36,15 +33,12 @@ exercises them offline with fake strings and a temporary backlight tree.
 from __future__ import annotations
 
 import contextlib
-import ctypes
-import ctypes.util
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import NamedTuple, Optional
 
@@ -60,6 +54,13 @@ try:  # pragma: no cover - qtile-extras is optional
 except Exception:  # pragma: no cover
     PopupRelativeLayout = None
     PopupText = None
+
+from ui.volume import (
+    clamp_percent,
+    parse_pactl_mute as _parse_pactl_mute,
+    parse_pactl_volume,
+    parse_wpctl_volume,
+)
 
 
 __all__ = [
@@ -109,65 +110,20 @@ CMD_TIMEOUT = 2.0
 BACKLIGHT_ROOT = "/sys/class/backlight"
 _PREFERRED_BACKLIGHT = ("intel_backlight", "amdgpu_bl0", "amdgpu_bl1", "acpi_video0")
 
-_PACTL_VOLUME_RE = re.compile(r"(\d+)%")
-_PACTL_MUTE_RE = re.compile(r"Mute:\s*(yes|no)", re.IGNORECASE)
-_WPCTL_VOLUME_RE = re.compile(r"Volume:\s*([0-9]+(?:\.[0-9]+)?)")
-
 _active_popup = None
-_fallback_proc = None
 
 
 # ---------------------------------------------------------------------------
 # Pure parsing / arithmetic helpers (offline-testable, no floats required)
 
 
-def clamp_percent(value):
-    """Clamp an integer percentage to 0..100 (None stays None)."""
-    if value is None:
-        return None
-    return max(0, min(100, int(value)))
-
-
-def parse_pactl_volume(text):
-    """Return the first percentage in ``pactl get-sink-volume`` output."""
-    if not text:
-        return None
-    match = _PACTL_VOLUME_RE.search(text)
-    if not match:
-        return None
-    try:
-        return clamp_percent(int(match.group(1)))
-    except ValueError:
-        return None
-
-
 def parse_pactl_mute(text):
-    """Return True for ``Mute: yes``; malformed/empty output means False."""
-    if not text:
-        return False
-    match = _PACTL_MUTE_RE.search(text)
-    return bool(match and match.group(1).lower() == "yes")
+    """Return True for ``Mute: yes``; malformed/empty output means False.
 
-
-def parse_wpctl_volume(text):
-    """Parse ``wpctl get-volume`` output into ``(percent, muted)``.
-
-    Example inputs: ``Volume: 0.50`` and ``Volume: 0.42 [MUTED]``.
+    Wraps the shared parser in ui/volume.py, which reports unreadable output
+    as None; the OSD public API has always read that as not muted.
     """
-    if not text:
-        return None, False
-    muted = "[MUTED]" in text.upper() or bool(
-        re.search(r"\bMUTED\b", text.upper())
-    )
-    match = _WPCTL_VOLUME_RE.search(text)
-    if not match:
-        return None, muted
-    try:
-        value = Decimal(match.group(1)) * 100
-        percent = int(value.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-    except (InvalidOperation, ValueError):
-        return None, muted
-    return clamp_percent(percent), muted
+    return bool(_parse_pactl_mute(text))
 
 
 def parse_brightness_percent(raw, maximum):
@@ -475,7 +431,7 @@ def apply_brightness_delta(delta, root=None, device=None):
 
 
 # ---------------------------------------------------------------------------
-# Popup rendering: qtile-extras popup, then a transient X11 window fallback
+# Popup rendering: qtile-extras popup
 
 
 def _kill_active_popup():
@@ -573,262 +529,16 @@ def _show_qtile_popup(qtile, label, percent):
         raise
 
 
-# Minimal XSetWindowAttributes/XColor layouts for libX11 (64-bit Linux ABI).
-class _XColor(ctypes.Structure):
-    _fields_ = [
-        ("pixel", ctypes.c_ulong),
-        ("red", ctypes.c_ushort),
-        ("green", ctypes.c_ushort),
-        ("blue", ctypes.c_ushort),
-        ("flags", ctypes.c_ubyte),
-        ("pad", ctypes.c_ubyte),
-    ]
-
-
-class _XSetWindowAttributes(ctypes.Structure):
-    _fields_ = [
-        ("background_pixmap", ctypes.c_ulong),
-        ("background_pixel", ctypes.c_ulong),
-        ("border_pixmap", ctypes.c_ulong),
-        ("border_pixel", ctypes.c_ulong),
-        ("bit_gravity", ctypes.c_int),
-        ("win_gravity", ctypes.c_int),
-        ("backing_store", ctypes.c_int),
-        ("backing_planes", ctypes.c_ulong),
-        ("backing_pixel", ctypes.c_ulong),
-        ("save_under", ctypes.c_int),
-        ("event_mask", ctypes.c_long),
-        ("do_not_propagate_mask", ctypes.c_long),
-        ("override_redirect", ctypes.c_int),
-        ("colormap", ctypes.c_ulong),
-        ("cursor", ctypes.c_ulong),
-    ]
-
-
-def _x11_load():
-    try:
-        libname = ctypes.util.find_library("X11") or "libX11.so.6"
-        x11 = ctypes.CDLL(libname)
-    except OSError:
-        return None
-    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-    x11.XOpenDisplay.restype = ctypes.c_void_p
-    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-    x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
-    x11.XDefaultScreen.restype = ctypes.c_int
-    x11.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    x11.XRootWindow.restype = ctypes.c_ulong
-    x11.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    x11.XDisplayWidth.restype = ctypes.c_int
-    x11.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    x11.XDisplayHeight.restype = ctypes.c_int
-    x11.XDefaultColormap.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    x11.XDefaultColormap.restype = ctypes.c_ulong
-    x11.XAllocColor.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_ulong,
-        ctypes.POINTER(_XColor),
-    ]
-    x11.XAllocColor.restype = ctypes.c_int
-    x11.XCreateWindow.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_ulong,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_uint,
-        ctypes.c_uint,
-        ctypes.c_uint,
-        ctypes.c_int,
-        ctypes.c_uint,
-        ctypes.c_void_p,
-        ctypes.c_ulong,
-        ctypes.POINTER(_XSetWindowAttributes),
-    ]
-    x11.XCreateWindow.restype = ctypes.c_ulong
-    x11.XMapWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-    x11.XFlush.argtypes = [ctypes.c_void_p]
-    x11.XDestroyWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-    x11.XDefaultGC.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    x11.XDefaultGC.restype = ctypes.c_void_p
-    x11.XSetForeground.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
-    x11.XFillRectangle.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_ulong,
-        ctypes.c_void_p,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_uint,
-        ctypes.c_uint,
-    ]
-    x11.XDrawString.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_ulong,
-        ctypes.c_void_p,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_int,
-    ]
-    return x11
-
-
-def _x11_pixel(x11, dpy, cmap, color):
-    hex_color = color.lstrip("#")
-    if len(hex_color) != 6:
-        return 0
-    try:
-        red = int(hex_color[0:2], 16) * 257
-        green = int(hex_color[2:4], 16) * 257
-        blue = int(hex_color[4:6], 16) * 257
-    except ValueError:
-        return 0
-    col = _XColor()
-    col.red, col.green, col.blue = red, green, blue
-    if x11.XAllocColor(dpy, cmap, ctypes.byref(col)):
-        return int(col.pixel)
-    return 0
-
-
-def _x11_draw_osd(label, percent, timeout):
-    """Create a short-lived override-redirect X11 OSD window; True on success."""
-    if not os.environ.get("DISPLAY"):
-        return False
-    x11 = _x11_load()
-    if x11 is None:
-        return False
-    dpy = x11.XOpenDisplay(None)
-    if not dpy:
-        return False
-    win = 0
-    try:
-        screen = x11.XDefaultScreen(dpy)
-        root = x11.XRootWindow(dpy, screen)
-        cmap = x11.XDefaultColormap(dpy, screen)
-        screen_w = x11.XDisplayWidth(dpy, screen)
-        screen_h = x11.XDisplayHeight(dpy, screen)
-        width, height = OSD_WIDTH, OSD_HEIGHT
-        x = max(0, (screen_w - width) // 2)
-        y = max(0, screen_h - height - 64)
-
-        bg_pixel = _x11_pixel(x11, dpy, cmap, BG)
-        border_pixel = _x11_pixel(x11, dpy, cmap, BORDER)
-        fg_pixel = _x11_pixel(x11, dpy, cmap, FG)
-        track_pixel = _x11_pixel(x11, dpy, cmap, TRACK)
-        accent_pixel = _x11_pixel(x11, dpy, cmap, ACCENT)
-
-        attrs = _XSetWindowAttributes()
-        attrs.background_pixel = bg_pixel
-        attrs.border_pixel = border_pixel
-        attrs.override_redirect = 1
-        # CWBackPixel (2) | CWBorderPixel (8) | CWOverrideRedirect (512)
-        mask = 2 | 8 | 512
-        win = x11.XCreateWindow(
-            dpy,
-            root,
-            x,
-            y,
-            width,
-            height,
-            1,
-            0,
-            1,  # InputOutput
-            None,
-            mask,
-            ctypes.byref(attrs),
-        )
-        if not win:
-            return False
-        gc = x11.XDefaultGC(dpy, screen)
-        x11.XSetForeground(dpy, gc, bg_pixel)
-        x11.XFillRectangle(dpy, win, gc, 0, 0, width, height)
-
-        pct = clamp_percent(percent)
-        if pct is not None:
-            bar_x, bar_y = 20, int(height * 0.62)
-            bar_w, bar_h = width - 40, 12
-            x11.XSetForeground(dpy, gc, track_pixel)
-            x11.XFillRectangle(dpy, win, gc, bar_x, bar_y, bar_w, bar_h)
-            if pct > 0:
-                fill_w = max(1, int(bar_w * pct / 100))
-                x11.XSetForeground(dpy, gc, accent_pixel)
-                x11.XFillRectangle(dpy, win, gc, bar_x, bar_y, fill_w, bar_h)
-
-        text = label[:32].encode("utf-8", "replace")
-        x11.XSetForeground(dpy, gc, fg_pixel)
-        x11.XDrawString(dpy, win, gc, 20, int(height * 0.38), text, len(text))
-        x11.XMapWindow(dpy, win)
-        x11.XFlush(dpy)
-        time.sleep(max(0.05, float(timeout)))
-        return True
-    except Exception:  # pragma: no cover - X11 environment dependent
-        logger.debug("osd: X11 popup failed", exc_info=True)
-        return False
-    finally:
-        if win:
-            with contextlib.suppress(Exception):
-                x11.XDestroyWindow(dpy, win)
-        with contextlib.suppress(Exception):
-            x11.XCloseDisplay(dpy)
-
-
-def _stop_fallback_process():
-    global _fallback_proc
-    proc = _fallback_proc
-    _fallback_proc = None
-    if proc is None:
-        return
-    with contextlib.suppress(Exception):
-        if proc.poll() is None:
-            proc.terminate()
-
-
-def _spawn_x11_osd(label, percent):
-    """Launch the X11 fallback in a detached child so Qtile never blocks."""
-    global _fallback_proc
-    if not os.environ.get("DISPLAY"):
-        return False
-    script = globals().get("__file__")
-    if not script or not os.path.isfile(script):
-        return False
-    _stop_fallback_process()
-    pct = "" if percent is None else str(clamp_percent(percent))
-    argv = [
-        sys.executable,
-        os.path.abspath(script),
-        "--x11-osd",
-        str(label),
-        pct,
-        str(OSD_TIMEOUT),
-    ]
-    try:
-        _fallback_proc = subprocess.Popen(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        return True
-    except Exception:  # pragma: no cover - defensive
-        logger.debug("osd: could not spawn X11 fallback", exc_info=True)
-        _fallback_proc = None
-        return False
-
-
 def _show_osd(label, percent, qtile=None):
-    if qtile is not None and PopupRelativeLayout is not None and PopupText is not None:
-        try:
-            _show_qtile_popup(qtile, label, percent)
-            return True
-        except Exception:
-            logger.debug(
-                "osd: qtile_extras popup failed; using X11 fallback",
-                exc_info=True,
-            )
+    """Draw the OSD through the Qtile popup; False when it cannot be shown."""
+    if qtile is None or PopupRelativeLayout is None or PopupText is None:
+        logger.debug("osd: popup unavailable (no Qtile instance or qtile-extras)")
+        return False
     try:
-        return _spawn_x11_osd(label, percent)
-    except Exception:  # pragma: no cover - defensive
-        logger.debug("osd: popup unavailable", exc_info=True)
+        _show_qtile_popup(qtile, label, percent)
+        return True
+    except Exception:
+        logger.debug("osd: qtile_extras popup failed", exc_info=True)
         return False
 
 
@@ -1002,17 +712,6 @@ def main(argv=None):
         except AssertionError as exc:
             print(f"osd self-test failed: {exc}", file=sys.stderr)
             return 1
-    if cmd == "--x11-osd":
-        if len(args) < 3:
-            _usage()
-            return 2
-        label = args[1]
-        try:
-            percent = None if args[2] == "" else int(args[2])
-            timeout = float(args[3]) if len(args) > 3 else OSD_TIMEOUT
-        except ValueError:
-            return 2
-        return 0 if _x11_draw_osd(label, percent, timeout) else 1
     if cmd in ("volume", "brightness"):
         if len(args) < 2:
             _usage()

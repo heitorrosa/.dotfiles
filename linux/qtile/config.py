@@ -9,10 +9,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from types import SimpleNamespace
 
 import cairocffi
+
+try:  # XShape is only used to confine picom's blur to the pill
+    import xcffib
+    import xcffib.shape
+    import xcffib.xproto as xcffib_xproto
+except Exception:  # pragma: no cover - xcffib ships with the X11 backend
+    xcffib = None
+    xcffib_xproto = None
 
 from libqtile import bar, hook, layout, widget
 from libqtile.config import Click, Drag, Group, Key, KeyChord, Match, Screen
@@ -82,6 +89,116 @@ try:
 except Exception:
     screen_ruler = None
 
+import ui.battery as ui_battery
+import ui.flyout as ui_flyout
+import ui.network as ui_network
+import ui.tray as ui_tray
+from ui.flyout import Flyout
+from ui.flyout import popup_is_active as _popup_is_active
+from ui.geometry import menu_position
+from ui.volume import (
+    CHECK_ICON,
+    MUTE_ICON,
+    VOLUME_POLL_INTERVAL,
+    VOLUME_ROW_HEIGHT,
+    any_volume_slider_dragging,
+    apply_sink_volume,
+    apply_source_volume,
+    apply_stream_volume,
+    clamp_percent,
+    parse_pactl_default,
+    parse_pactl_mute,
+    parse_pactl_volume,
+    parse_short_devices,
+    parse_sink_inputs,
+    query_volume_flyout_state,
+    set_default_device,
+    toggle_volume_icon,
+    update_volume_flyout,
+    volume_flyout_signature,
+    volume_popup_label,
+    volume_popup_rows,
+    volume_stream_rows,
+)
+
+from ui.tray import (
+    TRAY_HIDE_PATTERNS,
+    TrayStatusNotifier,
+    TrayStatusNotifierBase,
+    _split_tray_items,
+    _tray_item_hidden,
+)
+from ui.battery import (
+    BATTERY_NAME,
+    BATTERY_PROGRESS_CELLS,
+    BATTERY_ROW_HEIGHT,
+    BatteryFlyout,
+    PALETTE,
+    POWER_SUPPLY_ROOT,
+    SysBattery,
+    _apply_power_mode,
+    _battery_device_line,
+    _battery_device_names,
+    _battery_device_state,
+    _battery_glyph,
+    _battery_percent,
+    _battery_popup_data,
+    _battery_popup_lines,
+    _battery_present,
+    _battery_progress_bar,
+    _battery_progress_cells,
+    _battery_seconds_left,
+    _battery_status,
+    _battery_status_line,
+    _battery_summary,
+    _detect_battery_name,
+    _format_battery_duration,
+    _format_battery_status,
+    _parse_platform_profile,
+    _parse_powerprofiles_list,
+    _power_mode_label,
+    _power_mode_state,
+    _read_text_file,
+    _set_power_mode,
+    _show_battery_popup,
+    _sysfs_int,
+    _sysfs_text,
+)
+from ui.network import (
+    NETWORK_EDITOR_PACKAGE,
+    NETWORK_MAX_DEVICE_ROWS,
+    NETWORK_PACKAGE,
+    NETWORK_POLL_INTERVAL,
+    NETWORK_POPUP_WIDTH,
+    NETWORK_ROW_HEIGHT,
+    NetworkFlyout,
+    PALETTE,
+    SysNetwork,
+    _apply_network_action,
+    _connection_editor_available,
+    _device_connected,
+    _network_address_line,
+    _network_device_line,
+    _network_flyout_signature,
+    _network_popup_lines,
+    _network_primary_device,
+    _network_state_label,
+    _nmcli_available,
+    _nmcli_split,
+    _open_connection_editor,
+    _parse_nmcli_addresses,
+    _parse_nmcli_device_status,
+    _parse_nmcli_wifi_list,
+    _query_network_flyout_state,
+    _rebuild_network_popup,
+    _run_nmcli,
+    _set_device_connected,
+    _set_wifi_radio,
+    _show_network_popup,
+    _update_network_flyout,
+    _wifi_action_label,
+)
+
 
 # Palette (VISUAL_SPEC 3.1); bar alpha is applied through bar opacity.
 BAR_BG = "#1a1714"
@@ -97,6 +214,31 @@ HOVER = "#2f2822"
 HAIR = "#3b332b"
 BORDER = "#4a4035"
 FONT = "JetBrainsMono Nerd Font"
+
+# Flyout popup styling; the shared row builder lives in ui/flyout.py.
+Flyout.STYLE = {
+    "font": FONT,
+    "foreground": FG,
+    "background": BAR_BG,
+    "border": HAIR,
+    "accent": ACCENT,
+    "marker": FG,
+    "above": SEL,
+}
+
+# Extracted ui modules carry rice-palette defaults; config is the source of truth.
+ui_tray.PALETTE.update(
+    FONT=FONT, FG=FG, ACCENT=ACCENT, BAR_BG=BAR_BG,
+    BORDER=BORDER, TRANSPARENT=TRANSPARENT,
+)
+ui_battery.PALETTE.update(
+    FONT=FONT, FG=FG, FG_DIM=FG_DIM, FG_MUTED=FG_MUTED,
+    ACCENT=ACCENT, TRANSPARENT=TRANSPARENT,
+)
+ui_network.PALETTE.update(
+    FONT=FONT, FG=FG, FG_DIM=FG_DIM, FG_MUTED=FG_MUTED,
+    ACCENT=ACCENT, TRANSPARENT=TRANSPARENT,
+)
 
 HOME = os.path.expanduser("~")
 BROWSER_HOME = "https://duckduckgo.com"
@@ -123,21 +265,6 @@ def _resolve_launch_icon():
 LAUNCH_ICON = _resolve_launch_icon()
 
 
-def _detect_battery_name():
-    root = "/sys/class/power_supply"
-    try:
-        names = sorted(
-            name for name in os.listdir(root)
-            if name.startswith("BAT") and os.path.isdir(os.path.join(root, name))
-        )
-    except OSError:
-        names = []
-    if "BAT0" in names:
-        return "BAT0"
-    return names[0] if names else "BAT0"
-
-
-BATTERY_NAME = _detect_battery_name()
 
 mod = "mod1"  # Alt
 _q = None
@@ -674,9 +801,8 @@ def _spawn(argv):
 
 @hook.subscribe.startup_once
 def _autostart():
-    _spawn(["pcmanfm-qt", "--desktop"])
-    _spawn(["picom", "--config", os.path.join(HOME, ".config/picom/picom.conf")])
-    _spawn(["dunst"])
+    # Heavy session daemons (picom, dunst, pcmanfm-qt) start from
+    # ~/.xprofile; keep only the fast WM-coupled spawns here.
     if os.path.exists("/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1"):
         _spawn(["/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1"])
     _spawn(["xsettingsd"])
@@ -762,29 +888,153 @@ def _resize_height(qtile, delta):
         current.group.layout_all()
 
 
-def _win_kill(qtile):
-    win = _real_window(qtile)
-    if win is not None:
-        win.kill()
-
-
 def _win_close(qtile):
     win = _real_window(qtile)
     if win is not None:
         win.kill()
 
 
+# Floating geometry memory (T41): remember the shape a window had while
+# floating so re-floating restores it instead of a centered guess.
+_FLOAT_RECTS = {}
+FLOAT_IDEAL_RATIO = 0.70
+FLOAT_MIN_WIDTH = 120
+FLOAT_MIN_HEIGHT = 80
+
+
+def _window_key(win):
+    """Stable per-window key for the floating memory: the X window id."""
+    for name in ("wid", "window", "id"):
+        try:
+            return int(getattr(win, name))
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return id(win)
+
+
+def _float_store(store, key, rect):
+    """Remember rect for key; a degenerate rect never overwrites a good one."""
+    try:
+        x, y, width, height = (int(value) for value in rect)
+    except (TypeError, ValueError):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    store[key] = (x, y, width, height)
+    return store[key]
+
+
+def _float_forget(store, key):
+    store.pop(key, None)
+
+
+def _float_idealize(screen_rect, ratio=FLOAT_IDEAL_RATIO):
+    """70% of the screen, centered: the default shape for a first float."""
+    sx, sy, screen_w, screen_h = (int(value) for value in screen_rect)
+    width = max(1, int(round(screen_w * ratio)))
+    height = max(1, int(round(screen_h * ratio)))
+    return (sx + (screen_w - width) // 2, sy + (screen_h - height) // 2, width, height)
+
+
+def _float_clamp(
+    rect, screen_rect, min_width=FLOAT_MIN_WIDTH, min_height=FLOAT_MIN_HEIGHT
+):
+    """Keep rect inside screen_rect and never smaller than a grabbable size."""
+    x, y, width, height = (int(value) for value in rect)
+    sx, sy, screen_w, screen_h = (int(value) for value in screen_rect)
+    width = min(max(width, min_width), max(1, screen_w))
+    height = min(max(height, min_height), max(1, screen_h))
+    x = max(sx, min(x, sx + screen_w - width))
+    y = max(sy, min(y, sy + screen_h - height))
+    return (x, y, width, height)
+
+
+def _float_restore(store, key, screen_rect):
+    """The remembered shape clamped to the screen, or the idealized default."""
+    rect = store.get(key)
+    if rect is None:
+        return _float_idealize(screen_rect)
+    return _float_clamp(rect, screen_rect)
+
+
+def _window_screen_rect(qtile, win):
+    """The screen rect the window currently lives on (largest overlap)."""
+    screens = list(getattr(qtile, "screens", []) or [])
+    try:
+        x, y, width, height = _geom(win)
+    except Exception:
+        x = y = 0
+        width = height = 1
+    best = None
+    best_area = -1
+    for screen in screens:
+        try:
+            rect = (
+                int(screen.x),
+                int(screen.y),
+                int(screen.width),
+                int(screen.height),
+            )
+        except Exception:
+            continue
+        if rect[2] <= 0 or rect[3] <= 0:
+            continue
+        overlap_x = max(0, min(x + width, rect[0] + rect[2]) - max(x, rect[0]))
+        overlap_y = max(0, min(y + height, rect[1] + rect[3]) - max(y, rect[1]))
+        area = overlap_x * overlap_y
+        if area > best_area:
+            best, best_area = rect, area
+    if best is None:
+        return (0, 0, 1920, 1080)
+    return best
+
+
 def _win_toggle_float(qtile):
     win = _real_window(qtile)
     if win is None:
         return
-    was_floating = bool(win.floating)
-    win.toggle_floating()
-    if not was_floating:
+    key = _window_key(win)
+    busy = bool(
+        getattr(win, "fullscreen", False) or getattr(win, "maximized", False)
+    )
+    if getattr(win, "floating", False):
+        if not busy:
+            _float_store(_FLOAT_RECTS, key, _geom(win))
+        win.toggle_floating()
+        # Qtile re-adds the window to the tiling tree; re-run the layout so a
+        # floating size can never survive in the tiled slot.
         try:
-            win.center()
+            win.group.layout_all()
         except Exception:
-            logger.exception("centering floating window failed")
+            logger.exception("re-tiling after floating failed")
+        return
+    win.toggle_floating()
+    if busy:
+        return
+    x, y, width, height = _float_restore(
+        _FLOAT_RECTS, key, _window_screen_rect(qtile, win)
+    )
+    try:
+        win.place(
+            x,
+            y,
+            width,
+            height,
+            int(getattr(win, "borderwidth", 0) or 0),
+            getattr(win, "bordercolor", None),
+        )
+    except Exception:
+        logger.exception("restoring floating geometry failed")
+        try:
+            win.set_position_floating(x, y)
+            win.set_size_floating(width, height)
+        except Exception:
+            logger.exception("fallback floating placement failed")
+
+
+@hook.subscribe.client_killed
+def _forget_floating_rect(win):
+    _float_forget(_FLOAT_RECTS, _window_key(win))
 
 
 def _win_fullscreen(qtile):
@@ -1348,7 +1598,9 @@ def _show_power_menu(qtile):
         items = [
             PopupMenuItem(
                 text="Lock",
-                mouse_callbacks={"Button1": lazy.spawn("loginctl lock-session")},
+                mouse_callbacks={
+                    "Button1": lazy.spawn("light-locker-command -l")
+                },
                 **item_style,
             ),
             PopupMenuItem(
@@ -1722,7 +1974,6 @@ _install_taskbar_restack_hooks()
 # override-redirect, so Win+D never sees them. The entries below are the real
 # identifiers this tree sets on windows that can be managed.
 SHOW_DESKTOP_IGNORE_CLASSES = (
-    "gsimplecal",  # Clock calendar popup, see _is_gsimplecal_window
 )
 SHOW_DESKTOP_IGNORE_TITLES = (
     "qtile-mouse-spotlight",  # mouse_spotlight.WINDOW_NAME
@@ -1895,77 +2146,46 @@ def _toggle_show_desktop(qtile, screen=None):
     _show_desktop[key] = (group, saved)
 
 
-class PillSpacer(widget.Spacer):
-    """Transparent stretch spacer that still repaints its slice of the pill."""
-
-    def draw(self):
-        try:
-            self.drawer.clear(TRANSPARENT)
-        except Exception:
-            pass
-        try:
-            self.draw_at_default_position()
-        except Exception:
-            pass
-
-
 SHOW_DESKTOP_STRIP_WIDTH = 12
 
 
-class ShowDesktopStrip(widget_base._Widget):
+def _rounded_rect_shape_rows(x, y, width, height, radius):
+    """Approximate a rounded rect as 1px-high (x, y, w, 1) XShape rectangles.
+
+    XShape regions only take rectangles, so every corner row gets its own
+    inset. Rows are generous by at most one pixel so the drawn pill border
+    is never clipped.
+    """
+    x, y, width, height = int(x), int(y), int(width), int(height)
+    if width <= 0 or height <= 0:
+        return []
+    radius = max(0, min(int(radius), width // 2, height // 2))
+    rows = []
+    for row in range(height):
+        dy = min(row, height - 1 - row)
+        if dy < radius:
+            # The row spans [dy, dy+1] from the edge, so its widest drawn point
+            # is the chord at dy+1; round the inset down to cover it fully.
+            far = radius - min(dy + 1, radius)
+            chord = math.sqrt(max(0.0, float(radius * radius - far * far)))
+            inset = radius - int(math.ceil(chord))
+        else:
+            inset = 0
+        inset = max(0, min(inset, width // 2))
+        rows.append((x + inset, y + row, max(1, width - 2 * inset), 1))
+    return rows
+
+
+def _show_desktop_strip():
     """12px screen-edge click strip that toggles show desktop on its screen."""
-
-    def __init__(self, **config):
-        config.setdefault("name", "show_desktop_strip")
-        super().__init__(SHOW_DESKTOP_STRIP_WIDTH, **config)
-        self._hovering = False
-
-    def mouse_enter(self, x, y):
-        self._hovering = True
-        self._request_draw()
-
-    def mouse_leave(self, x, y):
-        self._hovering = False
-        self._request_draw()
-
-    def _request_draw(self):
-        bar_like = getattr(self, "bar", None)
-        draw = getattr(bar_like, "draw", None)
-        if callable(draw):
-            try:
-                draw()
-            except Exception:
-                pass
-
-    def button_press(self, x, y, button):
-        if button != 1:
-            return
-        qtile = getattr(self, "qtile", None)
-        bar_like = getattr(self, "bar", None)
-        screen = getattr(bar_like, "screen", None)
-        _toggle_show_desktop(qtile, screen=screen)
-
-    def draw(self):
-        try:
-            self.drawer.clear(TRANSPARENT)
-        except Exception:
-            pass
-        try:
-            ctx = self.drawer.ctx
-        except Exception:
-            return
-        try:
-            width = max(1, int(self.width))
-            height = max(1, int(self.height))
-            if self._hovering:
-                self.drawer.set_source_rgb(HOVER)
-                ctx.rectangle(0, 0, width, height)
-                ctx.fill()
-            self.drawer.set_source_rgb(ACCENT if self._hovering else HAIR)
-            ctx.rectangle(0, 4, 1, max(1, height - 8))
-            ctx.fill()
-        except Exception:
-            pass
+    strip = widget.TextBox("", width=SHOW_DESKTOP_STRIP_WIDTH)
+    strip.mouse_callbacks = {
+        "Button1": lambda: _toggle_show_desktop(
+            getattr(strip, "qtile", None),
+            screen=getattr(getattr(strip, "bar", None), "screen", None),
+        )
+    }
+    return strip
 
 
 class FloatingPillBar(bar.Bar):
@@ -1973,8 +2193,9 @@ class FloatingPillBar(bar.Bar):
 
     Widgets tile the full bar width so the bar keeps correct full-screen
     geometry for layout/tests, but only pixels inside the content-sized pill
-    are visible. Auto-hide hides the bar window when the pointer leaves and
-    reveals it from the bottom-edge hot zone; bar.fullsize/reserve stay intact.
+    are visible. Auto-hide is event-driven: leaving the bar schedules a hide
+    that keeps the window mapped with only the bottom hot zone on screen;
+    entering that strip reveals it again. bar.fullsize/reserve stay intact.
     """
 
     EXTRA_DEFAULTS = [
@@ -1987,31 +2208,27 @@ class FloatingPillBar(bar.Bar):
         ("pill_padding_x", 14, "Horizontal padding inside the pill ends."),
         ("pill_gap", 22, "Minimum gap between left, centre and right clusters."),
         ("pill_min_ratio", 0.72, "Minimum pill width as a fraction of the bar length."),
-        ("auto_hide", True, "Hide the bar window when the pointer leaves."),
+        ("auto_hide", True, "Hide the bar when the pointer leaves."),
         ("hide_delay", 0.55, "Seconds after pointer leaves before hiding."),
         ("hot_zone", 8, "Bottom edge reveal zone in pixels."),
-        ("poll_interval", 0.08, "Pointer polling interval while auto-hiding."),
-        ("idle_poll_interval", 0.25, "Pointer polling interval while hidden away from the hot zone."),
-        ("approach_zone", 120, "Pixels above the hot zone that restore fast pointer polling."),
     ]
 
     def __init__(self, widgets, size, **config):
         super().__init__(widgets, size, **config)
         self.add_defaults(self.EXTRA_DEFAULTS)
         self._pill_rect = (0, 0, 0, 0)
-        self._poll_handle = None
-        self._poll_started = False
         self._hidden = False
-        self._hide_deadline = None
-        self._poll_fast = True
+        self._hide_handle = None
         self._finalized = False
 
     def _configure(self, qtile, screen, reconfigure=False):
         super()._configure(qtile, screen, reconfigure)
         _restack_taskbars(qtile)
-        if self.auto_hide and not self._poll_started:
-            self._poll_started = True
-            self._schedule_poll(0.12)
+        if self._hidden:
+            try:
+                self._place_window(hidden=True)
+            except Exception:
+                logger.debug("FloatingPillBar: re-place hidden bar failed", exc_info=True)
 
     def set_layer(self):
         super().set_layer()
@@ -2019,12 +2236,7 @@ class FloatingPillBar(bar.Bar):
 
     def finalize(self):
         self._finalized = True
-        if self._poll_handle is not None:
-            try:
-                self._poll_handle.cancel()
-            except Exception:
-                pass
-            self._poll_handle = None
+        self._cancel_hide()
         super().finalize()
 
     # -------------------------------------------------------------- pill drawing
@@ -2055,8 +2267,26 @@ class FloatingPillBar(bar.Bar):
         orig_draw = drawer.draw
 
         def wrapped(*args, **kwargs):
+            if getattr(self, "_hidden", False):
+                # While hidden only the bottom hot strip is on screen. A widget
+                # redraw (the Clock polls every 60s) must not repaint the pill
+                # underlay nor copy pixels into that strip, or the pill leaks
+                # back after _clear_reveal_strip. Muting the drawer keeps
+                # draw()'s recording-surface reset but skips the X copy.
+                try:
+                    drawer.disable()
+                except Exception:
+                    logger.debug("FloatingPillBar: drawer mute failed", exc_info=True)
+                    return None
+                try:
+                    return orig_draw(*args, **kwargs)
+                finally:
+                    try:
+                        drawer.enable()
+                    except Exception:
+                        logger.debug("FloatingPillBar: drawer unmute failed", exc_info=True)
             try:
-                self._paint_pill_underlay(widget, drawer, args, kwargs)
+                self._paint_pill_underlay(widget, drawer)
             except Exception:
                 logger.debug("FloatingPillBar: pill underlay failed", exc_info=True)
             return orig_draw(*args, **kwargs)
@@ -2067,23 +2297,14 @@ class FloatingPillBar(bar.Bar):
         except Exception:
             logger.debug("FloatingPillBar: could not wrap widget drawer", exc_info=True)
 
-    def _paint_pill_underlay(self, widget, drawer, args, kwargs):
-        px, py, pw, ph = self._pill_rect
-        if pw <= 0 or ph <= 0:
-            return
+    def _paint_pill_underlay(self, widget, drawer):
+        px, py, pw, ph = getattr(self, "_pill_rect", (0, 0, 0, 0))
         ctx = getattr(drawer, "ctx", None)
-        if ctx is None:
+        width = getattr(widget, "width", 0)
+        height = getattr(widget, "height", 0)
+        if ctx is None or pw <= 0 or ph <= 0 or width <= 0 or height <= 0:
             return
-        offx = kwargs.get("offsetx", args[0] if len(args) > 0 else getattr(widget, "offsetx", 0))
-        width = kwargs.get("width", args[2] if len(args) > 2 else None)
-        if width is None:
-            width = getattr(widget, "width", 0)
-        height = kwargs.get("height", args[3] if len(args) > 3 else None)
-        if height is None:
-            height = getattr(widget, "height", self.height)
-        if width <= 0 or height <= 0:
-            return
-        local_x = float(px) - float(offx)
+        local_x = float(px) - float(getattr(widget, "offsetx", 0))
         ctx.save()
         try:
             ctx.new_path()
@@ -2117,188 +2338,222 @@ class FloatingPillBar(bar.Bar):
     def _resize(self, length, widgets):
         if not self.horizontal or not widgets:
             return super()._resize(length, widgets)
-        by_role = {}
-        for w in widgets:
-            role = getattr(w, "_pill_role", None)
-            if role:
-                by_role.setdefault(role, []).append(w)
-        if not all(r in by_role for r in ("lead", "gap1", "gap2", "trail")):
+        roles = {getattr(w, "_pill_role", None): w for w in widgets}
+        if not all(r in roles for r in ("lead", "gap1", "gap2", "trail")):
             return super()._resize(length, widgets)
-        try:
-            lead = by_role["lead"][0]
-            gap1 = by_role["gap1"][0]
-            gap2 = by_role["gap2"][0]
-            trail = by_role["trail"][0]
-            i_lead = widgets.index(lead)
-            i_gap1 = widgets.index(gap1)
-            i_gap2 = widgets.index(gap2)
-            i_trail = widgets.index(trail)
-            left_group = widgets[i_lead + 1:i_gap1]
-            center_group = widgets[i_gap1 + 1:i_gap2]
-            right_group = widgets[i_gap2 + 1:i_trail]
-        except Exception:
-            return super()._resize(length, widgets)
-
-        left_w = sum(self._widget_width(w) for w in left_group)
-        center_w = sum(self._widget_width(w) for w in center_group)
-        right_w = sum(self._widget_width(w) for w in right_group)
+        lead, gap1, gap2, trail = (roles[r] for r in ("lead", "gap1", "gap2", "trail"))
+        i_lead, i_gap1, i_gap2, i_trail = (widgets.index(w) for w in (lead, gap1, gap2, trail))
+        left_group = widgets[i_lead + 1:i_gap1]
+        center_group = widgets[i_gap1 + 1:i_gap2]
+        right_group = widgets[i_gap2 + 1:i_trail]
+        edge_widgets = widgets[i_trail + 1:]
+        widths = [self._widget_width(w) for w in widgets]
+        left_w = sum(widths[i_lead + 1:i_gap1])
+        center_w = sum(widths[i_gap1 + 1:i_gap2])
+        right_w = sum(widths[i_gap2 + 1:i_trail])
         content_w = left_w + center_w + right_w
         length = int(length)
         pad = max(0, int(round(float(self.pill_padding_x))))
-        gap_min = max(0, int(round(float(self.pill_gap))))
+        gap = max(0, int(round(float(self.pill_gap))))
         inset_x = max(0, int(round(float(self.pill_inset_x))))
         inset_y = max(0, int(round(float(self.pill_inset_y))))
         max_w = max(1, length - 2 * inset_x)
-        imbalance = abs(right_w - left_w)
-        desired = max(1, content_w + 2 * pad + 2 * gap_min + imbalance)
-        try:
-            min_ratio = float(self.pill_min_ratio)
-        except Exception:
-            min_ratio = 0.0
-        min_ratio = max(0.0, min(1.0, min_ratio))
-        min_width = int(round(float(length) * min_ratio))
-        if min_width > desired:
-            desired = min_width
-        pill_w = min(max_w, desired)
+        min_ratio = max(0.0, min(1.0, float(self.pill_min_ratio)))
+        pill_w = min(max_w, max(int(round(length * min_ratio)), content_w + 2 * pad + 2 * gap))
         if content_w + 2 * pad > pill_w:
             pad = max(0, (pill_w - content_w) // 2)
-        gap = max(0, (pill_w - 2 * pad - content_w) // 2)
-        x0 = int(round((float(length) - float(pill_w)) / 2.0))
-        x0 = max(inset_x, min(x0, max(0, length - inset_x - pill_w)))
-        pill_y = inset_y
-        pill_h = max(1, int(self.height) - 2 * inset_y)
-        self._pill_rect = (x0, pill_y, pill_w, pill_h)
+        x0 = max(inset_x, min(int(round((length - pill_w) / 2.0)), length - inset_x - pill_w))
+        self._pill_rect = (x0, inset_y, pill_w, max(1, int(self.height) - 2 * inset_y))
+        left_x = x0 + pad
+        right_x = x0 + pill_w - pad - right_w
+        center_x = max(left_x + left_w + 2, min((length - center_w) // 2, right_x - center_w - 2))
+
+        def v_offset(w):
+            # Widgets usually fill the bar, but centre any shorter one.
+            h = max(0, int(getattr(w, "height", self.height) or 0))
+            return int(self.border_width[0]) + max(0, (int(self.height) - h) // 2)
 
         def place(group, start):
             cur = int(start)
             for w in group:
-                w.offsetx = cur
-                w.offsety = int(self.border_width[0])
+                w.offsetx, w.offsety = cur, v_offset(w)
                 cur += self._widget_width(w)
             return cur
-
-        left_x = x0 + pad
-        left_end = left_x + left_w
-        center_x = (length - center_w) // 2
-        right_x = x0 + pill_w - pad - right_w
-        if center_x < left_end + 2 or right_x < center_x + center_w + 2:
-            center_x = left_end + gap
-            right_x = max(center_x + center_w + gap, x0 + pill_w - pad - right_w)
-        center_end = center_x + center_w
-        right_end = right_x + right_w
-        if right_end > length:
-            right_x = max(center_end, length - right_w)
-            right_end = right_x + right_w
 
         left_end = place(left_group, left_x)
         center_end = place(center_group, center_x)
         right_end = place(right_group, right_x)
-
-        lead.offsetx = 0
-        lead.offsety = int(self.border_width[0])
-        lead.length = max(0, left_x)
-        gap1.offsetx = left_end
-        gap1.offsety = int(self.border_width[0])
-        gap1.length = max(0, center_x - left_end)
-        gap2.offsetx = center_end
-        gap2.offsety = int(self.border_width[0])
-        gap2.length = max(0, right_x - center_end)
-        trail.offsetx = right_end
-        trail.offsety = int(self.border_width[0])
-        trail.length = max(0, length - right_end)
-        edge_widgets = widgets[i_trail + 1:]
-        edge_w = sum(self._widget_width(w) for w in edge_widgets)
-        edge_x = max(right_end, int(length) - edge_w)
-        trail.length = max(0, edge_x - right_end)
+        edge_x = max(right_end, length - sum(widths[i_trail + 1:]))
+        for spacer, start, end in (
+            (lead, 0, left_x),
+            (gap1, left_end, center_x),
+            (gap2, center_end, right_x),
+            (trail, right_end, edge_x),
+        ):
+            spacer.offsetx, spacer.offsety = start, v_offset(spacer)
+            spacer.length = max(0, end - start)
         cur = edge_x
-        for w in edge_widgets:
-            w.offsetx = cur
-            w.offsety = int(self.border_width[0])
-            cur += self._widget_width(w)
+        for w, width in zip(edge_widgets, widths[i_trail + 1:]):
+            w.offsetx, w.offsety = cur, v_offset(w)
+            cur += width
+        self._edge_shape_rects = [
+            (int(w.offsetx), 0, self._widget_width(w), int(self.height))
+            for w in edge_widgets
+        ]
+        self._apply_pill_shape()
 
     # -------------------------------------------------------------- auto-hide
-    def _schedule_poll(self, delay):
-        if self._finalized or not self.auto_hide:
+    def _cancel_hide(self):
+        if self._hide_handle is not None:
+            try:
+                self._hide_handle.cancel()
+            except Exception:
+                pass
+            self._hide_handle = None
+
+    def _place_window(self, hidden):
+        """Place the window on screen, or shifted so only the hot strip shows."""
+        height = int(self.height)
+        hot = max(1, min(height - 1, int(self.hot_zone)))
+        y = int(self.y) + (height - hot if hidden else 0)
+        self.window.place(int(self.x), y, int(self.width), height, 0, None)
+        self._apply_pill_shape(hidden)
+        return hot
+
+    # -------------------------------------------------------------- pill shape
+    def _pill_shape_rects(self, hidden=None):
+        """XShape bounding rects: only the pill rows, so nothing outside blurs.
+
+        picom blurs the bounding region, so it must hold nothing but the
+        rounded pill (with the generous chord inset from T31). Clickable areas
+        outside the pill belong to the input region instead.
+        """
+        px, py, pw, ph = getattr(self, "_pill_rect", (0, 0, 0, 0))
+        width = int(getattr(self, "width", 0) or 0)
+        height = int(getattr(self, "height", 0) or 0)
+        if pw <= 0 or ph <= 0 or width <= 0 or height <= 0:
+            return None
+        return _rounded_rect_shape_rows(px, py, pw, ph, int(self.pill_radius))
+
+    def _pill_input_rects(self, hidden=None):
+        """XShape input rects: the pill rows plus the clickable areas outside.
+
+        The show-desktop strip must keep its clicks and, while the bar is
+        hidden, the full-width hot zone must stay reachable. One extra bottom
+        row keeps a reveal under the pointer from flickering.
+        """
+        rects = self._pill_shape_rects(hidden)
+        if not rects:
+            return None
+        px, py, pw, ph = getattr(self, "_pill_rect", (0, 0, 0, 0))
+        width = int(getattr(self, "width", 0) or 0)
+        height = int(getattr(self, "height", 0) or 0)
+        bottom = min(height, int(py) + int(ph) + 1)
+        if bottom > int(py) + int(ph):
+            rects.extend(_rounded_rect_shape_rows(px, bottom - 1, pw, 1, int(self.pill_radius)))
+        for x, _y, w, _h in getattr(self, "_edge_shape_rects", ()) or ():
+            if w > 0:
+                rects.append((max(0, int(x)), 0, max(1, min(int(w), width - int(x))), height))
+        if hidden is None:
+            hidden = getattr(self, "_hidden", False)
+        if hidden:
+            hot = max(1, min(height - 1, int(self.hot_zone)))
+            rects.append((0, 0, width, hot))
+        return rects
+
+    def _shape_connection(self):
+        core = getattr(getattr(self, "qtile", None), "core", None)
+        conn = getattr(core, "conn", None)
+        return getattr(conn, "conn", None)
+
+    def _apply_pill_shape(self, hidden=None):
+        """Set the bar window's bounding (pill only) and input (pill + strips)."""
+        if xcffib is None:
+            return False
+        try:
+            bounding = self._pill_shape_rects(hidden)
+            conn = self._shape_connection()
+            window = getattr(self, "window", None)
+            wid = getattr(window, "wid", None)
+            if not bounding or conn is None or wid is None:
+                return False
+            ext = conn(xcffib.shape.key)
+
+            def set_region(kind, rects):
+                ext.Rectangles(
+                    xcffib.shape.SO.Set,
+                    kind,
+                    xcffib_xproto.ClipOrdering.Unsorted,
+                    wid, 0, 0, len(rects),
+                    [xcffib_xproto.RECTANGLE.synthetic(x, y, w, h) for x, y, w, h in rects],
+                )
+
+            set_region(xcffib.shape.SK.Bounding, bounding)
+            try:
+                input_rects = self._pill_input_rects(hidden)
+                if input_rects:
+                    set_region(xcffib.shape.SK.Input, input_rects)
+            except Exception:
+                # Bounding alone still confines the blur; only outside clicks lose out.
+                logger.debug("FloatingPillBar: pill input shape failed", exc_info=True)
+            conn.flush()
+            return True
+        except Exception:
+            logger.debug("FloatingPillBar: pill shape failed", exc_info=True)
+            return False
+    def _clear_reveal_strip(self, hot):
+        """Erase the on-screen reveal strip left by a hidden bar.
+
+        The strip is the only visible part of the window while hidden, so it
+        must show no dock pixels. ``clear_rect`` only clears the drawer's
+        backing pixmap; the cleared area must then be copied to the window or
+        the pill edge stays on screen until the next full draw.
+        """
+        drawer = getattr(self, "drawer", None)
+        if drawer is None:
+            return
+        width, height = int(self.width), max(0, int(hot))
+        drawer.clear_rect(0, 0, width, height)
+        drawer.draw(0, 0, width, height)
+
+    def process_pointer_enter(self, x, y):
+        super().process_pointer_enter(x, y)
+        self._cancel_hide()
+        if self._hidden:
+            self._reveal_bar()
+
+    def process_pointer_leave(self, x, y):
+        super().process_pointer_leave(x, y)
+        self._schedule_hide()
+
+    def _schedule_hide(self):
+        if self._finalized or self._hidden or not self.auto_hide:
             return
         qtile = getattr(self, "qtile", None)
-        if qtile is None:
+        if qtile is None or self.window is None:
             return
+        self._cancel_hide()
         try:
-            if self._poll_handle is not None:
-                self._poll_handle.cancel()
-            self._poll_handle = qtile.call_later(max(0.02, float(delay)), self._poll_tick)
+            self._hide_handle = qtile.call_later(
+                max(0.0, float(self.hide_delay)), self._hide_bar
+            )
         except Exception:
-            logger.debug("FloatingPillBar: poll schedule failed", exc_info=True)
-
-    def _poll_delay(self):
-        fast = max(0.02, float(self.poll_interval))
-        if self._poll_fast:
-            return fast
-        return max(fast, float(self.idle_poll_interval))
-
-    def _poll_tick(self):
-        self._poll_handle = None
-        if self._finalized:
-            return
-        try:
-            self._update_auto_hide()
-        except Exception:
-            logger.debug("FloatingPillBar: auto-hide tick failed", exc_info=True)
-        self._schedule_poll(self._poll_delay())
-
-    def _update_auto_hide(self):
-        if not self.auto_hide or self.qtile is None or self.screen is None:
-            return
-        try:
-            x, y = self.qtile.core.get_mouse_position()
-        except Exception:
-            return
-        x = float(x)
-        y = float(y)
-        screen = self.screen
-        try:
-            gx, gy, gw, gh = self.geometry()
-            bx, by, bw, bh = float(gx), float(gy), float(gw), float(gh)
-        except Exception:
-            bx = float(screen.x)
-            by = float(screen.y + screen.height - self.height)
-            bw = float(screen.width)
-            bh = float(self.height)
-        bottom = float(screen.y + screen.height)
-        hot = max(1.0, float(self.hot_zone))
-        approach = max(hot, float(self.approach_zone))
-        in_bar = bx <= x <= bx + bw and by <= y <= by + bh
-        in_hot = float(screen.x) <= x <= float(screen.x + screen.width) and y >= bottom - hot
-        in_approach = (
-            float(screen.x) <= x <= float(screen.x + screen.width)
-            and y >= bottom - approach
-        )
-        now = time.monotonic()
-        if in_bar or in_hot:
-            self._poll_fast = True
-            self._hide_deadline = None
-            if self._hidden:
-                self._reveal_bar()
-            return
-        if self._hidden:
-            self._poll_fast = in_approach
-            return
-        self._poll_fast = True
-        if self._hide_deadline is None:
-            self._hide_deadline = now + max(0.0, float(self.hide_delay))
-            return
-        if now >= self._hide_deadline:
-            self._hide_bar()
-            self._poll_fast = in_approach
+            logger.debug("FloatingPillBar: hide schedule failed", exc_info=True)
 
     def _hide_bar(self):
-        self._hide_deadline = None
+        self._hide_handle = None
+        if self._hidden or self._finalized or not self.auto_hide or self.window is None:
+            return
         try:
-            if not self._hidden and self.window is not None:
-                self.window.hide()
-            self._hidden = True
+            hot = self._place_window(hidden=True)
         except Exception:
             logger.debug("FloatingPillBar: hide failed", exc_info=True)
+            return
+        self._hidden = True
+        try:
+            self._clear_reveal_strip(hot)
+        except Exception:
+            logger.debug("FloatingPillBar: reveal strip clear failed", exc_info=True)
 
     def _refresh_poll_widgets(self):
         for child in getattr(self, "widgets", ()) or ():
@@ -2310,13 +2565,13 @@ class FloatingPillBar(bar.Bar):
                 logger.debug("FloatingPillBar: widget refresh failed", exc_info=True)
 
     def _reveal_bar(self):
+        self._cancel_hide()
+        if not self._hidden:
+            return
         self._hidden = False
-        self._hide_deadline = None
-        self._poll_fast = True
         try:
-            if self.window is not None:
-                self.window.unhide()
-                self.set_layer()
+            self._place_window(hidden=False)
+            self.set_layer()
         except Exception:
             logger.debug("FloatingPillBar: reveal failed", exc_info=True)
         self._refresh_poll_widgets()
@@ -2324,6 +2579,17 @@ class FloatingPillBar(bar.Bar):
             self.draw()
         except Exception:
             logger.debug("FloatingPillBar: redraw after reveal failed", exc_info=True)
+
+    def draw(self):
+        if self._hidden:
+            return
+        super().draw()
+
+    def _actual_draw(self):
+        if self._hidden:
+            self._draw_queued = False
+            return
+        super()._actual_draw()
 
 
 def _bar_has_dock(bar):
@@ -2644,231 +2910,6 @@ def _groupbox():
     return CompactGroupBox(**GROUPBOX_CORE)
 
 
-TRAY_HIDE_PATTERNS = ("mic", "microphone", "audio-input", "audioinput")
-TRAY_OVERFLOW_WIDTH = 18
-
-
-def _tray_item_hidden(item, patterns=TRAY_HIDE_PATTERNS):
-    """Per-SNI hide filter: match Windhawk-style microphone tray icons."""
-    if not patterns or item is None:
-        return False
-    needles = [str(pattern).lower() for pattern in patterns if pattern]
-    if not needles:
-        return False
-    for attr in ("title", "id", "last_icon_name", "icon", "service", "path"):
-        value = getattr(item, attr, None)
-        if isinstance(value, str):
-            lowered = value.lower()
-            if any(needle in lowered for needle in needles):
-                return True
-    return False
-
-
-def _split_tray_items(items, patterns=TRAY_HIDE_PATTERNS):
-    visible = []
-    hidden = []
-    for item in items or ():
-        if _tray_item_hidden(item, patterns):
-            hidden.append(item)
-        else:
-            visible.append(item)
-    return visible, hidden
-
-
-def _tray_item_label(item):
-    for attr in ("title", "id"):
-        value = getattr(item, attr, None)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    icon_name = getattr(item, "last_icon_name", None)
-    if isinstance(icon_name, str) and icon_name.strip():
-        return icon_name.strip().replace("-", " ").replace("_", " ").title()
-    service = getattr(item, "service", None)
-    if isinstance(service, str) and service.strip():
-        return service.strip()
-    return "Tray item"
-
-
-TrayStatusNotifierBase = extra.StatusNotifier if extra is not None else object
-
-
-class TrayStatusNotifier(TrayStatusNotifierBase):
-    """SNI tray hiding microphone icons with an overflow menu for hidden items."""
-
-    overflow_width = TRAY_OVERFLOW_WIDTH
-
-    def _tray_items(self):
-        try:
-            return list(super().available_icons)
-        except Exception:
-            return []
-
-    @property
-    def available_icons(self):
-        visible, _hidden = _split_tray_items(self._tray_items())
-        return visible
-
-    @property
-    def hidden_icons(self):
-        _visible, hidden = _split_tray_items(self._tray_items())
-        return hidden
-
-    def calculate_length(self):
-        items = self._tray_items()
-        if not items:
-            return 0
-        visible, hidden = _split_tray_items(items)
-        length = len(visible) * (self.icon_size + self.padding) + self.padding
-        if hidden:
-            length += self.overflow_width
-        return length
-
-    def _overflow_at_pos(self, x, y):
-        if not self.hidden_icons:
-            return False
-        offset = self.padding + len(self.available_icons) * (self.icon_size + self.padding)
-        horizontal = getattr(getattr(self, "bar", None), "horizontal", True)
-        val = x if horizontal else y
-        return offset <= val < offset + self.overflow_width
-
-    def button_press(self, x, y, button):
-        if self._overflow_at_pos(x, y):
-            self.selected_item = None
-            self._show_overflow_menu()
-            return
-        super().button_press(x, y, button)
-
-    def _draw_overflow(self, xoffset, yoffset):
-        try:
-            ctx = self.drawer.ctx
-            ctx.save()
-            try:
-                self.drawer.set_source_rgb(ACCENT)
-                ctx.set_line_width(1.5)
-                cx = xoffset + self.overflow_width / 2.0
-                cy = yoffset + self.icon_size / 2.0
-                ctx.move_to(cx - 4, cy + 2)
-                ctx.line_to(cx, cy - 2)
-                ctx.line_to(cx + 4, cy + 2)
-                ctx.stroke()
-            finally:
-                ctx.restore()
-        except Exception:
-            logger.exception("tray overflow draw failed")
-
-    def draw(self):
-        self.drawer.clear(self.background or self.bar.background)
-        xoffset = self.padding
-        yoffset = (self.bar.size - self.icon_size) // 2
-        scaled_icon_size = int(self.icon_size * self.drawer.output_scale)
-        visible, hidden = _split_tray_items(self._tray_items())
-        for item in visible:
-            icon = item.get_icon(scaled_icon_size)
-            icon.resize(height=self.icon_size)
-            if self.bar.horizontal:
-                self._draw_icon(icon, xoffset, yoffset)
-            else:
-                self._draw_icon(icon, yoffset, xoffset)
-            xoffset += self.icon_size + self.padding
-        if hidden:
-            self._draw_overflow(xoffset, yoffset)
-        self.draw_at_default_position()
-
-    def _show_overflow_menu(self):
-        if PopupMenu is None or PopupMenuItem is None:
-            return
-        qtile = getattr(self, "qtile", None)
-        bar = getattr(self, "bar", None)
-        if qtile is None or bar is None:
-            return
-        hidden = self.hidden_icons
-        if not hidden:
-            return
-        try:
-            old = getattr(self, "_overflow_popup", None)
-            self._overflow_popup = None
-            if old is not None:
-                fn = getattr(old, "kill", None) or getattr(old, "hide", None)
-                if callable(fn):
-                    try:
-                        fn()
-                    except Exception:
-                        pass
-            item_style = dict(
-                font=FONT,
-                fontsize=11,
-                foreground=FG,
-                foreground_highlighted=BAR_BG,
-                highlight=ACCENT,
-                highlight_method="block",
-            )
-            items = []
-            for item in hidden:
-                label = _tray_item_label(item)
-
-                def _activate(target=item):
-                    try:
-                        target.activate()
-                    except Exception:
-                        logger.exception("tray overflow activate failed")
-
-                try:
-                    items.append(PopupMenuItem(
-                        text=label,
-                        mouse_callbacks={"Button1": _activate},
-                        **item_style,
-                    ))
-                except Exception:
-                    try:
-                        items.append(PopupMenuItem(
-                            text=label,
-                            mouse_callbacks={"Button1": _activate},
-                        ))
-                    except Exception:
-                        logger.exception("could not create tray overflow item %r", label)
-            if not items:
-                return
-            menu = PopupMenu.generate(
-                qtile,
-                menuitems=items,
-                font=FONT,
-                fontsize=11,
-                menu_width=240,
-                background=BAR_BG,
-                border=BORDER,
-                border_width=1,
-                margin=6,
-                hide_on_mouse_leave=True,
-            )
-            menu_h = int(round(float(getattr(menu, "height", 0) or 0)))
-            if menu_h <= 0:
-                rows = sum(int(getattr(it, "row_span", 2) or 2) for it in items)
-                menu_h = rows * 11
-            menu_w = int(round(float(getattr(menu, "width", 0) or 0))) or 240
-            offsetx = float(getattr(self, "offsetx", 0) or 0)
-            anchor_x = (
-                float(getattr(bar, "x", 0) or 0)
-                + offsetx
-                + self.padding
-                + len(self.available_icons) * (self.icon_size + self.padding)
-                + self.overflow_width / 2.0
-            )
-            menu_x, menu_y = _task_menu_position(
-                bar, qtile, anchor_x, menu_w, menu_h
-            )
-            self._overflow_popup = menu
-            try:
-                menu.show(x=menu_x, y=menu_y, relative_to=1)
-            except TypeError:
-                try:
-                    menu.show()
-                except Exception:
-                    logger.debug("tray overflow menu show failed", exc_info=True)
-        except Exception:
-            logger.exception("failed to show tray overflow menu")
-            self._overflow_popup = None
-
-
 def _status_notifier():
     if extra is not None:
         try:
@@ -2925,924 +2966,34 @@ def _dock_widget():
         return widget.Spacer(length=0)
 
 
-_active_flyout = None
-
-
-def _parse_pactl_volume(text):
-    if not text:
-        return None
-    match = re.search(r"(\d+)%", str(text))
-    if not match:
-        return None
-    return max(0, min(100, int(match.group(1))))
-
-
-def _parse_pactl_mute(text):
-    if text is None:
-        return None
-    lowered = str(text).strip().lower()
-    if not lowered:
-        return None
-    if "yes" in lowered:
-        return True
-    if "no" in lowered:
-        return False
-    if lowered.endswith(("1", "true")):
-        return True
-    if lowered.endswith(("0", "false")):
-        return False
-    return None
-
-
-def _clamp_percent(value):
-    try:
-        number = int(round(float(value)))
-    except (TypeError, ValueError):
-        return None
-    return max(0, min(100, number))
-
-
-def _run_pactl(*args):
-    try:
-        result = subprocess.run(
-            ["pactl", *args],
-            capture_output=True,
-            text=True,
-            timeout=1.5,
-            check=False,
-        )
-    except Exception:
-        logger.debug("pactl %s failed", " ".join(args), exc_info=True)
-        return None
-    if result.returncode != 0:
-        logger.debug("pactl %s exited %s", " ".join(args), result.returncode)
-        return None
-    return result.stdout or ""
-
-
-def _query_volume_state(widget=None):
-    volume = _parse_pactl_volume(
-        _run_pactl("get-sink-volume", "@DEFAULT_SINK@")
-    )
-    muted = _parse_pactl_mute(
-        _run_pactl("get-sink-mute", "@DEFAULT_SINK@")
-    )
-    if volume is None and widget is not None:
-        volume = _clamp_percent(getattr(widget, "_volume", None))
-    if muted is None and widget is not None:
-        muted = bool(getattr(widget, "_muted", False))
-    return volume if volume is not None else 0, bool(muted)
-
-
-def _set_default_sink_volume(value):
-    percent = _clamp_percent(value)
-    if percent is None:
-        return None
-    if _run_pactl("set-sink-volume", "@DEFAULT_SINK@", f"{percent}%") is None:
-        return None
-    return percent
-
-
-def _volume_popup_label(volume, muted):
-    percent = _clamp_percent(volume)
-    text = f"Volume {percent if percent is not None else 0}%"
-    if muted:
-        text += " (muted)"
-    return text
-
-
-def _popup_is_active(popup):
-    return popup is not None and not (
-        getattr(popup, "_killed", False) or getattr(popup, "finalized", False)
-    )
-
-
-def _close_qtile_popup(popup):
-    if popup is None:
-        return
-    try:
-        if _popup_is_active(popup):
-            popup.kill()
-    except Exception:
-        logger.debug("popup close failed", exc_info=True)
-
-
-def _sync_dock_volume(widget, volume=None, muted=None):
-    if widget is None:
-        return
-    try:
-        if volume is not None:
-            widget._volume = int(volume)
-        if muted is not None:
-            widget._muted = bool(muted)
-    except Exception:
-        return
-    try:
-        refresh = getattr(widget, "refresh", None)
-        if callable(refresh):
-            refresh()
-            return
-        redraw = getattr(widget, "_redraw", None)
-        if callable(redraw):
-            redraw()
-    except Exception:
-        logger.debug("volume widget refresh failed", exc_info=True)
-
-
-VOLUME_ICON = "\uf028"
-MUTE_ICON = "\uf026"
-CHECK_ICON = "\uf00c"
-APPS_OPEN_ICON = "\uf0d7"
-APPS_CLOSED_ICON = "\uf0da"
-VOLUME_ROW_HEIGHT = 26
-VOLUME_MAX_DEVICE_ROWS = 5
-VOLUME_MAX_STREAM_ROWS = 6
-VOLUME_POLL_INTERVAL = 1.0
-BATTERY_ROW_HEIGHT = 26
-BATTERY_PROGRESS_CELLS = 12
-NETWORK_POPUP_WIDTH = 300
-NETWORK_ROW_HEIGHT = 26
-NETWORK_POLL_INTERVAL = 2.0
-NETWORK_MAX_DEVICE_ROWS = 3
-NETWORK_PACKAGE = "networkmanager"
-NETWORK_EDITOR_PACKAGE = "network-manager-applet"
-POWER_SUPPLY_ROOT = "/sys/class/power_supply"
 
 
 def _close_active_flyout():
-    """Close the one open flyout.
-
-    ``_active_flyout`` is the single registry (T156): every flyout that wants
-    to open calls this instead of closing its siblings by hand.
-    """
-    global _active_flyout
-    flyout = _active_flyout
-    _active_flyout = None
-    if flyout is not None:
-        flyout.close()
-    return flyout is not None
-
-
-class Flyout:
-    """Shared base for bar flyouts (T156 design).
-
-    Exactly one flyout is open at a time: ``_active_flyout`` is the registry and
-    ``_close_active_flyout`` the only mutual-close path. Subclasses describe
-    their state and rows; the base owns the popup lifecycle, the optional poll
-    timer and the anchor.
-    """
-
-    KIND = "flyout"
-    COLS = 1
-    WIDTH = 280
-    ROW_HEIGHT = 26
-    POLL_INTERVAL = None
-
-    def __init__(self, widget, slot=None):
-        self.widget = widget
-        self.slot = slot
-        self.qtile = getattr(widget, "qtile", None)
-        self.bar = getattr(widget, "bar", None)
-        self.holder = {
-            "widget": widget,
-            "slot": slot,
-            "popup": None,
-            "controls": {},
-            "state": {},
-            "signature": None,
-            "expanded": False,
-            "mute_memory": None,
-        }
-        self._poll_pending = False
-        self._poll_generation = 0
-
-    # -- subclass hooks ---------------------------------------------------
-    def ready(self):
-        """Whether the popup toolkit needed by this flyout is available."""
-        return True
-
-    def query_state(self):
-        """Current flyout state as a dict."""
-        return {}
-
-    def signature(self, state):
-        """Structure fingerprint; a change means the rows must be rebuilt."""
-        return None
-
-    def lines(self, state):
-        """Rows as dicts: name/text/row/col/span/colour/size/action/kind."""
-        return []
-
-    def dragging(self):
-        """Whether a control is being dragged and updates must not overwrite it."""
-        return False
-
-    def apply_update(self, state):
-        """Push polled values into the open popup without rebuilding."""
-        return False
-
-    def on_action(self, action):
-        """Handle a named row action."""
-        return False
-
-    # -- control factories ------------------------------------------------
-    def text(self, name, text, row, col, span=1, colour=FG, size=10, action=None):
-        kwargs = {
-            "name": name,
-            "text": text,
-            "row": row,
-            "col": col,
-            "row_span": 1,
-            "col_span": span,
-            "font": FONT,
-            "fontsize": size,
-            "foreground": colour,
-            "h_align": "left",
-            "v_align": "middle",
-            "can_focus": False,
-        }
-        if action is not None:
-            kwargs["mouse_callbacks"] = {"Button1": action}
-        return PopupText(**kwargs)
-
-    def slider(self, name, value, row, col, span, callback):
-        return PopupSlider(
-            name=name,
-            value=_clamp_percent(value) or 0,
-            min_value=0,
-            max_value=100,
-            row=row,
-            col=col,
-            row_span=1,
-            col_span=span,
-            horizontal=True,
-            colour_below=ACCENT,
-            colour_above=SEL,
-            bar_size=4,
-            marker_size=10,
-            marker_colour=FG,
-            end_margin=6,
-            drag_callback=callback,
-            can_focus=False,
-        )
-
-    # -- lifecycle --------------------------------------------------------
-    def is_open(self):
-        return _popup_is_active(self.holder.get("popup"))
-
-    def anchor_x(self, bar):
-        """Popup anchor: the dock slot when known, else the widget centre."""
-        slot_cx = self.slot.get("cx") if isinstance(self.slot, dict) else None
-        offset = float(getattr(self.widget, "offsetx", 0) or 0)
-        bar_x = float(getattr(bar, "x", 0) or 0)
-        if slot_cx is not None:
-            return bar_x + offset + float(slot_cx)
-        return bar_x + offset + float(getattr(self.widget, "width", 0) or 0) / 2.0
-
-    def build(self, qtile):
-        return None
-
-    def open(self):
-        global _active_flyout
-        if not self.ready() or self.qtile is None or self.bar is None:
-            return False
-        _close_active_flyout()
-        self.holder["state"] = self.query_state()
-        self.holder["signature"] = self.signature(self.holder["state"])
-        try:
-            popup = self.build(self.qtile)
-            if popup is None:
-                return False
-            width = float(getattr(popup, "width", self.WIDTH) or self.WIDTH)
-            height = float(getattr(popup, "height", 100) or 100)
-            popup_x, popup_y = _task_menu_position(
-                self.bar, self.qtile, self.anchor_x(self.bar), width, height
-            )
-            try:
-                popup.show(x=popup_x, y=popup_y, relative_to=1)
-            except TypeError:
-                popup.show()
-            _active_flyout = self
-            self.schedule_poll(self.qtile)
-            return True
-        except Exception:
-            logger.debug("%s flyout failed", self.KIND, exc_info=True)
-            _close_qtile_popup(self.holder.get("popup"))
-            self.holder["popup"] = None
-            return False
-
-    def close(self):
-        global _active_flyout
-        was_open = self.is_open()
-        self._cancel_poll()
-        popup = self.holder.get("popup")
-        self.holder["popup"] = None
-        if _active_flyout is self:
-            _active_flyout = None
-        _close_qtile_popup(popup)
-        return was_open
-
-    def rebuild(self):
-        expanded = bool(self.holder.get("expanded"))
-        mute_memory = self.holder.get("mute_memory")
-        self.close()
-        self.holder["expanded"] = expanded
-        self.holder["mute_memory"] = mute_memory
-        return self.open()
-
-    def update(self, state):
-        if not self.is_open() or not isinstance(state, dict):
-            return False
-        return self.apply_update(state)
-
-    def poll_tick(self):
-        if not self.is_open():
-            return False
-        state = self.query_state()
-        if (
-            self.signature(state) != self.holder.get("signature")
-            and not self.dragging()
-        ):
-            return self.rebuild()
-        self.update(state)
-        return True
-
-    def _cancel_poll(self):
-        self._poll_generation += 1
-        self._poll_pending = False
-
-    def schedule_poll(self, qtile):
-        """Schedule the next poll; a pending timer is never doubled."""
-        if self.POLL_INTERVAL is None or self._poll_pending:
-            return False
-        call_later = getattr(qtile, "call_later", None)
-        if not callable(call_later):
-            return False
-        self._poll_pending = True
-        generation = self._poll_generation
-        try:
-            call_later(self.POLL_INTERVAL, lambda: self._poll_fired(generation))
-            return True
-        except Exception:
-            self._poll_pending = False
-            logger.debug("%s poll scheduling failed", self.KIND, exc_info=True)
-            return False
-
-    def _poll_fired(self, generation):
-        if generation != self._poll_generation:
-            return False
-        self._poll_pending = False
-        if not self.is_open():
-            return False
-        self.poll_tick()
-        self.schedule_poll(self.qtile)
-        return True
-
-
-def _parse_short_devices(text):
-    """Parse ``pactl list short sinks|sources`` into ``{index, name}`` dicts."""
-    devices = []
-    for line in str(text or "").splitlines():
-        parts = line.split()
-        if len(parts) < 2:
-            continue
-        try:
-            index = int(parts[0])
-        except ValueError:
-            continue
-        name = parts[1]
-        if name.endswith(".monitor"):
-            continue
-        devices.append({"index": index, "name": name})
-    return devices
-
-
-def _parse_pactl_default(text):
-    """Parse ``pactl info`` into ``{sink: name, source: name}``."""
-    defaults = {}
-    for line in str(text or "").splitlines():
-        key, sep, value = line.partition(":")
-        if not sep:
-            continue
-        key = key.strip().lower()
-        if key == "default sink":
-            defaults["sink"] = value.strip()
-        elif key == "default source":
-            defaults["source"] = value.strip()
-    return defaults
-
-
-def _parse_sink_inputs(text):
-    """Parse ``pactl list sink-inputs`` into playback stream dicts."""
-    streams = []
-    current = None
-    for line in str(text or "").splitlines():
-        stripped = line.strip()
-        match = re.match(r"Sink Input #(\d+)", stripped)
-        if match:
-            current = {
-                "index": int(match.group(1)),
-                "app": None,
-                "media": None,
-                "volume": None,
-                "muted": None,
-            }
-            streams.append(current)
-            continue
-        if current is None:
-            continue
-        if stripped.startswith("Volume:"):
-            current["volume"] = _parse_pactl_volume(stripped)
-        elif stripped.startswith("Mute:"):
-            current["muted"] = _parse_pactl_mute(stripped)
-        elif stripped.startswith("application.name") or stripped.startswith("media.name"):
-            key, _, value = stripped.partition("=")
-            value = value.strip().strip('"')
-            if not value:
-                continue
-            if key.strip() == "application.name":
-                current["app"] = value
-            elif current["media"] is None:
-                current["media"] = value
-    result = []
-    for stream in streams:
-        result.append(
-            {
-                "index": stream["index"],
-                "app": stream["app"] or stream["media"] or f"Stream {stream['index']}",
-                "volume": stream["volume"] if stream["volume"] is not None else 0,
-                "muted": bool(stream["muted"]),
-            }
-        )
-    return result
-
-
-def _query_volume_flyout_state(widget=None):
-    """Collect sinks, sources, streams and volumes for the volume flyout."""
-    defaults = _parse_pactl_default(_run_pactl("info"))
-    sinks = _parse_short_devices(_run_pactl("list", "short", "sinks"))
-    sources = _parse_short_devices(_run_pactl("list", "short", "sources"))
-    streams = _parse_sink_inputs(_run_pactl("list", "sink-inputs"))
-    volume, muted = _query_volume_state(widget)
-    source_volume = _parse_pactl_volume(
-        _run_pactl("get-source-volume", "@DEFAULT_SOURCE@")
-    )
-    default_source = defaults.get("source")
-    if (not default_source or default_source.startswith("@")) and len(sources) == 1:
-        default_source = sources[0]["name"]
-    return {
-        "sink_volume": volume,
-        "sink_muted": muted,
-        "source_volume": source_volume if source_volume is not None else 0,
-        "default_sink": defaults.get("sink"),
-        "default_source": default_source,
-        "sinks": sinks,
-        "sources": sources,
-        "streams": streams,
-    }
-
-
-def _volume_flyout_signature(state):
-    """Structure fingerprint; a change means the popup rows must be rebuilt."""
-    if not isinstance(state, dict):
-        return None
-    return (
-        state.get("default_sink"),
-        state.get("default_source"),
-        tuple(d.get("name") for d in state.get("sinks") or ()),
-        tuple(d.get("name") for d in state.get("sources") or ()),
-        tuple((s.get("index"), s.get("app")) for s in state.get("streams") or ()),
-    )
-
-
-def _volume_stream_rows(streams):
-    """Map parsed streams to app-mixer rows (label + slider value)."""
-    rows = []
-    for stream in streams or ():
-        rows.append(
-            {
-                "index": stream.get("index"),
-                "label": str(stream.get("app") or "Application"),
-                "value": _clamp_percent(stream.get("volume")) or 0,
-                "muted": bool(stream.get("muted")),
-            }
-        )
-    return rows
-
-
-def _short_device_name(name):
-    text = str(name or "")
-    for prefix in ("alsa_output.", "alsa_input."):
-        if text.startswith(prefix):
-            text = text[len(prefix):]
-            break
-    if len(text) > 30:
-        text = text[:29] + "..."
-    return text or "Device"
-
-
-def _short_app_name(name):
-    text = str(name or "").strip() or "Application"
-    if len(text) > 16:
-        text = text[:15] + "..."
-    return text
-
-
-def _set_sink_mute(muted):
-    if _run_pactl("set-sink-mute", "@DEFAULT_SINK@", "1" if muted else "0") is None:
-        return None
-    return bool(muted)
-
-
-def _set_source_volume(value):
-    percent = _clamp_percent(value)
-    if percent is None:
-        return None
-    if _run_pactl("set-source-volume", "@DEFAULT_SOURCE@", f"{percent}%") is None:
-        return None
-    return percent
-
-
-def _set_sink_input_volume(index, value):
-    percent = _clamp_percent(value)
-    if index is None or percent is None:
-        return None
-    if _run_pactl("set-sink-input-volume", str(index), f"{percent}%") is None:
-        return None
-    return percent
-
-
-def _set_default_device(kind, name):
-    if not name:
-        return False
-    if kind == "sink":
-        command = "set-default-sink"
-    elif kind == "source":
-        command = "set-default-source"
-    else:
-        return False
-    return _run_pactl(command, str(name)) is not None
-
-
-def _toggle_volume_icon(holder, widget=None):
-    """Windows-style mute: mute zeroes the slider and remembers the level."""
-    holder = holder if isinstance(holder, dict) else {}
-    volume, muted = _query_volume_state(widget)
-    if muted:
-        restore = holder.get("mute_memory")
-        _set_sink_mute(False)
-        if restore:
-            _set_default_sink_volume(restore)
-        holder["mute_memory"] = None
-    else:
-        holder["mute_memory"] = volume
-        _set_sink_mute(True)
-        _set_default_sink_volume(0)
-    new_volume, new_muted = _query_volume_state(widget)
-    _sync_dock_volume(widget, new_volume, new_muted)
-    return new_volume, new_muted
-
-
-def _volume_control_dragging(holder, name):
-    control = (holder.get("controls") or {}).get(name) if isinstance(holder, dict) else None
-    return bool(getattr(control, "_drag", False))
-
-
-def _any_volume_slider_dragging(holder):
-    if PopupSlider is None or not isinstance(holder, dict):
-        return False
-    for control in (holder.get("controls") or {}).values():
-        if isinstance(control, PopupSlider) and getattr(control, "_drag", False):
-            return True
-    return False
-
-
-def _update_volume_flyout(holder, state):
-    """Push polled values into an open flyout without rebuilding its rows."""
-    popup = holder.get("popup") if isinstance(holder, dict) else None
-    if not _popup_is_active(popup) or not isinstance(state, dict):
-        return False
-    previous = holder.get("state") or {}
-    volume = _clamp_percent(state.get("sink_volume")) or 0
-    muted = bool(state.get("sink_muted"))
-    updates = {
-        "volume_label": _volume_popup_label(volume, muted),
-        "volume_icon": MUTE_ICON if muted else VOLUME_ICON,
-    }
-    if not _volume_control_dragging(holder, "volume_slider"):
-        updates["volume_slider"] = volume
-    source_volume = _clamp_percent(state.get("source_volume"))
-    if source_volume is not None and not _volume_control_dragging(holder, "source_slider"):
-        updates["source_slider"] = source_volume
-    streams = (state.get("streams") or ())[:VOLUME_MAX_STREAM_ROWS]
-    for index, stream in enumerate(streams):
-        slider_name = f"app_slider_{index}"
-        if not _volume_control_dragging(holder, slider_name):
-            updates[slider_name] = _clamp_percent(stream.get("volume")) or 0
-        updates[f"app_name_{index}"] = _short_app_name(stream.get("app"))
-    try:
-        popup.update_controls(**updates)
-    except Exception:
-        logger.debug("volume flyout update failed", exc_info=True)
-        return False
-    if (
-        volume != (_clamp_percent(previous.get("sink_volume")) or 0)
-        or muted != bool(previous.get("sink_muted"))
-    ):
-        _sync_dock_volume(holder.get("widget"), volume, muted)
-    holder["state"] = state
-    return True
-
-
-def _schedule_volume_poll(qtile):
-    """Schedule the next 1 s refresh; only runs while the flyout is open."""
-    flyout = _active_flyout
-    if not isinstance(flyout, VolumeFlyout) or not flyout.is_open():
-        return False
-    return flyout.schedule_poll(qtile)
-
-
-def _volume_poll_tick():
-    """One 1 s refresh: rebuild on structural change, update otherwise."""
-    flyout = _active_flyout
-    if not isinstance(flyout, VolumeFlyout) or not flyout.is_open():
-        return False
-    flyout.poll_tick()
-    return _schedule_volume_poll(flyout.qtile)
+    """Close the one open flyout (the registry lives in ui/flyout.py)."""
+    return ui_flyout.close_active_flyout()
 
 
 def _rebuild_volume_popup():
     """Reopen the flyout with the same anchor and expansion state."""
-    flyout = _active_flyout
+    flyout = ui_flyout.active_flyout()
     if not isinstance(flyout, VolumeFlyout):
         return False
     return flyout.rebuild()
 
 
 def _select_default_device(kind, name):
-    if not _set_default_device(kind, name):
+    if not set_default_device(kind, name):
         return False
     _rebuild_volume_popup()
     return True
 
 
-def _apply_sink_volume(holder, widget, value):
-    percent = _set_default_sink_volume(value)
-    if percent is None:
-        return None
-    holder["mute_memory"] = None
-    _unused, muted = _query_volume_state(widget)
-    if muted:
-        _set_sink_mute(False)
-        muted = False
-    _sync_dock_volume(widget, percent, muted)
-    _update_volume_flyout(holder, _query_volume_flyout_state(widget))
-    return percent
-
-
-def _apply_source_volume(holder, widget, value):
-    percent = _set_source_volume(value)
-    if percent is None:
-        return None
-    _update_volume_flyout(holder, _query_volume_flyout_state(widget))
-    return percent
-
-
-def _apply_stream_volume(holder, index, value):
-    percent = _set_sink_input_volume(index, value)
-    if percent is None:
-        return None
-    _update_volume_flyout(holder, _query_volume_flyout_state(holder.get("widget")))
-    return percent
-
-
-def _build_volume_popup(qtile, widget, state, holder=None):
-    """Volume flyout: mute icon, main slider, device selectors, app mixer."""
-    state = state if isinstance(state, dict) else {}
-    holder = holder if holder is not None else {}
-    holder.setdefault("expanded", False)
-    holder.setdefault("mute_memory", None)
-    flyout = VolumeFlyout(widget)
-    controls = []
-
-    def _text(name, text, row, col, span=1, color=FG, size=10, callback=None):
-        return flyout.text(name, text, row, col, span, color, size, callback)
-
-    def _slider(name, value, row, col, span, callback):
-        return flyout.slider(name, value, row, col, span, callback)
-
-    volume = _clamp_percent(state.get("sink_volume")) or 0
-    muted = bool(state.get("sink_muted"))
-    row = 0
-
-    def _on_icon():
-        _toggle_volume_icon(holder, widget)
-        _update_volume_flyout(holder, _query_volume_flyout_state(widget))
-
-    controls.append(
-        _text(
-            "volume_icon",
-            MUTE_ICON if muted else VOLUME_ICON,
-            row,
-            0,
-            color=ACCENT,
-            size=13,
-            callback=_on_icon,
-        )
-    )
-    controls.append(
-        _text("volume_label", _volume_popup_label(volume, muted), row, 1, span=2)
-    )
-    row += 1
-    controls.append(
-        _slider(
-            "volume_slider",
-            volume,
-            row,
-            0,
-            3,
-            lambda value: _apply_sink_volume(holder, widget, value),
-        )
-    )
-    row += 1
-
-    def _device_section(title, kind, devices, default):
-        nonlocal row
-        controls.append(
-            _text(f"{kind}_header", title, row, 0, span=3, color=FG_DIM, size=9)
-        )
-        row += 1
-        shown = list(devices or ())[:VOLUME_MAX_DEVICE_ROWS]
-        if not shown:
-            controls.append(
-                _text(
-                    f"{kind}_empty",
-                    f"No {kind} devices",
-                    row,
-                    0,
-                    span=3,
-                    color=FG_MUTED,
-                    size=9,
-                )
-            )
-            row += 1
-        for index, device in enumerate(shown):
-            name = device.get("name") or ""
-
-            def _on_device(name=name, kind=kind):
-                _select_default_device(kind, name)
-
-            controls.append(
-                _text(
-                    f"{kind}_mark_{index}",
-                    CHECK_ICON if name == default else "",
-                    row,
-                    0,
-                    color=ACCENT,
-                    callback=_on_device,
-                )
-            )
-            controls.append(
-                _text(
-                    f"{kind}_name_{index}",
-                    _short_device_name(name),
-                    row,
-                    1,
-                    span=2,
-                    callback=_on_device,
-                )
-            )
-            row += 1
-        overflow = len(devices or ()) - len(shown)
-        if overflow > 0:
-            controls.append(
-                _text(
-                    f"{kind}_overflow",
-                    f"+{overflow} more",
-                    row,
-                    1,
-                    span=2,
-                    color=FG_MUTED,
-                    size=9,
-                )
-            )
-            row += 1
-
-    _device_section("Output", "sink", state.get("sinks"), state.get("default_sink"))
-    _device_section("Input", "source", state.get("sources"), state.get("default_source"))
-    if state.get("sources"):
-        controls.append(_text("source_volume_label", "Mic", row, 0))
-        controls.append(
-            _slider(
-                "source_slider",
-                state.get("source_volume"),
-                row,
-                1,
-                2,
-                lambda value: _apply_source_volume(holder, widget, value),
-            )
-        )
-        row += 1
-
-    expanded = bool(holder.get("expanded"))
-
-    def _on_apps_toggle():
-        holder["expanded"] = not bool(holder.get("expanded"))
-        _rebuild_volume_popup()
-
-    controls.append(
-        _text(
-            "apps_toggle",
-            f"{APPS_OPEN_ICON if expanded else APPS_CLOSED_ICON} Applications",
-            row,
-            0,
-            span=3,
-            color=FG if expanded else FG_DIM,
-            callback=_on_apps_toggle,
-        )
-    )
-    row += 1
-    if expanded:
-        streams = _volume_stream_rows(state.get("streams"))
-        shown = streams[:VOLUME_MAX_STREAM_ROWS]
-        if not shown:
-            controls.append(
-                _text(
-                    "apps_empty",
-                    "No applications playing",
-                    row,
-                    0,
-                    span=3,
-                    color=FG_MUTED,
-                    size=9,
-                )
-            )
-            row += 1
-        for index, stream in enumerate(shown):
-            stream_index = stream.get("index")
-            controls.append(
-                _text(
-                    f"app_name_{index}",
-                    _short_app_name(stream.get("label")),
-                    row,
-                    0,
-                )
-            )
-            controls.append(
-                _slider(
-                    f"app_slider_{index}",
-                    stream.get("value"),
-                    row,
-                    1,
-                    2,
-                    lambda value, stream_index=stream_index: _apply_stream_volume(
-                        holder, stream_index, value
-                    ),
-                )
-            )
-            row += 1
-        overflow = len(streams) - len(shown)
-        if overflow > 0:
-            controls.append(
-                _text(
-                    "apps_overflow",
-                    f"+{overflow} more",
-                    row,
-                    0,
-                    span=3,
-                    color=FG_MUTED,
-                    size=9,
-                )
-            )
-            row += 1
-
-    rows = max(1, row)
-    popup = PopupGridLayout(
-        qtile,
-        rows=rows,
-        cols=3,
-        controls=controls,
-        width=280,
-        height=12 + rows * VOLUME_ROW_HEIGHT,
-        margin=6,
-        background=BAR_BG,
-        border=HAIR,
-        border_width=1,
-        opacity=1,
-        close_on_click=False,
-        keyboard_navigation=False,
-        initial_focus=None,
-        hide_on_mouse_leave=True,
-        hide_interval=0.35,
-        hide_on_timeout=0,
-    )
-    holder["popup"] = popup
-    holder["controls"] = {
-        getattr(control, "name", None): control
-        for control in controls
-        if getattr(control, "name", None) is not None
-    }
-    return popup
+_VOLUME_PALETTE = {
+    "fg": FG,
+    "fg_dim": FG_DIM,
+    "fg_muted": FG_MUTED,
+    "accent": ACCENT,
+}
 
 
 class VolumeFlyout(Flyout):
@@ -3862,49 +3013,45 @@ class VolumeFlyout(Flyout):
         )
 
     def query_state(self):
-        return _query_volume_flyout_state(self.widget)
+        return query_volume_flyout_state(self.widget)
 
     def signature(self, state):
-        return _volume_flyout_signature(state)
+        return volume_flyout_signature(state)
 
     def lines(self, state):
-        """Rendered rows as dicts (name/text/row/col/span/colour/size)."""
+        """Rendered rows as dicts (name/text/row/col/span/colour/size/action)."""
         if not self.ready():
             return []
-        scratch = {"expanded": bool(self.holder.get("expanded"))}
-        popup = _build_volume_popup(self.qtile, self.widget, state, scratch)
-        return [
-            {
-                "name": getattr(control, "name", None),
-                "text": getattr(control, "text", ""),
-                "row": getattr(control, "row", 0),
-                "col": getattr(control, "col", 0),
-                "span": getattr(control, "col_span", 1),
-                "colour": getattr(control, "foreground", FG),
-                "size": getattr(control, "fontsize", 10),
-            }
-            for control in popup.controls
-        ]
-
-    def dragging(self):
-        return _any_volume_slider_dragging(self.holder)
-
-    def apply_update(self, state):
-        return _update_volume_flyout(self.holder, state)
-
-    def build(self, qtile):
-        return _build_volume_popup(
-            qtile, self.widget, self.holder.get("state") or {}, self.holder
+        return volume_popup_rows(
+            state,
+            bool(self.holder.get("expanded")),
+            palette=_VOLUME_PALETTE,
         )
 
-    def on_action(self, action):
-        if action == "mute":
-            _toggle_volume_icon(self.holder, self.widget)
+    def dragging(self):
+        return any_volume_slider_dragging(self.holder)
+
+    def apply_update(self, state):
+        return update_volume_flyout(self.holder, state)
+
+    def on_action(self, action, value=None):
+        kind = action[0] if isinstance(action, tuple) else action
+        if kind == "mute":
+            toggle_volume_icon(self.holder, self.widget)
+            update_volume_flyout(self.holder, query_volume_flyout_state(self.widget))
             return True
-        if action == "apps":
+        if kind == "sink_volume":
+            return apply_sink_volume(self.holder, self.widget, value) is not None
+        if kind == "source_volume":
+            return apply_source_volume(self.holder, self.widget, value) is not None
+        if kind == "stream":
+            return apply_stream_volume(self.holder, action[1], value) is not None
+        if kind == "device":
+            return _select_default_device(action[1], action[2])
+        if kind == "apps":
             self.holder["expanded"] = not bool(self.holder.get("expanded"))
             return self.rebuild()
-        if action == "rebuild":
+        if kind == "rebuild":
             return self.rebuild()
         return False
 
@@ -3912,13 +3059,14 @@ class VolumeFlyout(Flyout):
 def _show_volume_popup(widget, slot, expanded=None):
     """Open or close the volume flyout (thin wrapper over VolumeFlyout).
 
-    Cross-close goes through ``_active_flyout`` only: the legacy
-    ``_battery_popup`` and ``_network_popup`` holders are gone (T158).
+    Cross-close goes through the single ``ui_flyout`` registry (T158): the
+    legacy ``_battery_popup`` and ``_network_popup`` holders are gone.
     """
-    if isinstance(_active_flyout, VolumeFlyout) and _active_flyout.is_open():
-        _active_flyout.close()
+    active = ui_flyout.active_flyout()
+    if isinstance(active, VolumeFlyout) and active.is_open():
+        active.close()
         return True
-    if _active_flyout is not None:
+    if active is not None:
         _close_active_flyout()
     flyout = VolumeFlyout(widget, slot)
     flyout.holder["expanded"] = bool(expanded) if expanded is not None else False
@@ -3929,29 +3077,7 @@ DockWidgetBase = DockWidget if DockWidget is not None else object
 
 
 class VolumeDockWidget(DockWidgetBase):
-    """DockWidget whose left click on the volume item opens a slider popup."""
-
-    def button_press(self, x, y, button):
-        if (
-            button == 1
-            and PopupGridLayout is not None
-            and PopupSlider is not None
-            and PopupText is not None
-            and getattr(self, "volume_enabled", False)
-        ):
-            try:
-                self._ensure_items()
-                self._slots = self._compute_slots()
-                slot = self._slot_at(x, y)
-                item = slot.get("item") if slot is not None else None
-                if getattr(item, "kind", None) == "volume":
-                    if _show_volume_popup(self, slot):
-                        return
-            except Exception:
-                logger.debug("Volume popup click failed", exc_info=True)
-        parent = getattr(super(), "button_press", None)
-        if callable(parent):
-            return parent(x, y, button)
+    """DockWidget volume item; left click falls through to the dock default."""
 
 
 def _volume_widget():
@@ -3994,660 +3120,6 @@ def _volume_widget():
         logger.exception("Volume widget setup failed; continuing without volume")
         return widget.Spacer(length=0)
 
-class SysBattery(widget_base.InLoopPollText):
-    """Single sysfs battery readout; avoids UPower DBus errors and duplicate devices."""
-
-    SYSFS = "/sys/class/power_supply"
-
-    def __init__(self, battery_name=None, sysfs_root=None, **config):
-        config.setdefault("font", FONT)
-        config.setdefault("fontsize", 10)
-        config.setdefault("background", TRANSPARENT)
-        config.setdefault("foreground", FG)
-        config.setdefault("padding", 4)
-        config.setdefault("update_interval", 60)
-        self.battery_name = battery_name or BATTERY_NAME
-        self.sysfs_root = sysfs_root or self.SYSFS
-        super().__init__("BAT --", **config)
-
-    def _read(self, device, name):
-        return _sysfs_text(self.sysfs_root, device, name)
-
-    def _devices(self):
-        return _battery_device_names(self.sysfs_root)
-
-    def _battery_device(self):
-        names = self._devices()
-        if self.battery_name in names:
-            return self.battery_name
-        return names[0] if names else None
-
-    def _device_states(self):
-        return [
-            _battery_device_state(self.sysfs_root, name)
-            for name in self._devices()
-        ]
-
-    def _present(self):
-        return _battery_present(self.sysfs_root)
-
-    def _summary(self):
-        return _battery_summary(self._device_states(), self._ac_online())
-
-    def _ac_online(self):
-        try:
-            names = sorted(
-                name for name in os.listdir(self.sysfs_root)
-                if name.startswith(("AC", "ADP"))
-            )
-        except OSError:
-            names = []
-        for name in names:
-            if self._read(name, "online") == "1":
-                return True
-        return False
-
-    def poll(self):
-        if not self._present():
-            return ""
-        summary = self._summary()
-        percent = summary.get("percent")
-        if percent is None:
-            return "BAT --"
-        suffix = ""
-        status = summary.get("status") or ""
-        if status == "charging":
-            suffix = " CHG"
-        elif summary.get("ac_online") and status in ("full", "not charging"):
-            suffix = " AC"
-        return f"BAT {percent}%{suffix}"
-
-    def calculate_length(self):
-        if not self._present():
-            return 0
-        return int(self.padding * 2 + 28)
-
-    def draw(self):
-        try:
-            self.drawer.clear(self.background or TRANSPARENT)
-        except Exception:
-            pass
-        if not self._present():
-            return
-        text = getattr(self, "text", "") or ""
-        match = re.search(r"(\d+)%", text)
-        capacity = None
-        if match:
-            try:
-                capacity = max(0, min(100, int(match.group(1))))
-            except Exception:
-                capacity = None
-        charging = "CHG" in text
-        glyph = _battery_glyph(capacity)
-        colour = ACCENT if charging else self.foreground
-        layout = None
-        try:
-            size = 16
-            layout = self.drawer.textlayout(glyph, colour, self.font, size, None, wrap=False)
-            cx = float(self.width) / 2.0
-            cy = float(self.height) / 2.0
-            layout.draw(cx - layout.width / 2.0, cy - layout.height / 2.0)
-            if charging:
-                bolt = self.drawer.textlayout("\uf0e7", ACCENT, self.font, 9, None, wrap=False)
-                try:
-                    bolt.draw(cx + 4.0, cy - 10.0)
-                finally:
-                    bolt.finalize()
-        except Exception:
-            logger.debug("SysBattery: icon draw failed", exc_info=True)
-        finally:
-            if layout is not None:
-                try:
-                    layout.finalize()
-                except Exception:
-                    pass
-        try:
-            self.draw_at_default_position()
-        except Exception:
-            pass
-
-    def button_press(self, x, y, button):
-        if button == 1:
-            try:
-                if _show_battery_popup(self):
-                    return
-            except Exception:
-                logger.debug("SysBattery popup failed", exc_info=True)
-        parent = getattr(super(), "button_press", None)
-        if callable(parent):
-            return parent(x, y, button)
-
-
-def _sysfs_text(root, device, name):
-    try:
-        with open(os.path.join(root, device, name), "r", encoding="utf-8") as fh:
-            return fh.read().strip()
-    except (OSError, TypeError):
-        return None
-
-
-def _sysfs_int(root, device, name):
-    try:
-        return int(_sysfs_text(root, device, name))
-    except (TypeError, ValueError):
-        return None
-
-
-def _battery_device_names(sysfs_root=None):
-    """System battery names; peripheral batteries (hidpp mouse) are excluded."""
-    root = sysfs_root or POWER_SUPPLY_ROOT
-    try:
-        entries = sorted(os.listdir(root))
-    except OSError:
-        return []
-    names = []
-    for name in entries:
-        if not os.path.isdir(os.path.join(root, name)):
-            continue
-        present = _sysfs_text(root, name, "present")
-        if present is not None and present != "1":
-            continue
-        kind = (_sysfs_text(root, name, "type") or "").lower()
-        scope = (_sysfs_text(root, name, "scope") or "system").lower()
-        if name.startswith("BAT") or (kind == "battery" and scope != "device"):
-            names.append(name)
-    return names
-
-
-def _battery_present(sysfs_root=None):
-    return bool(_battery_device_names(sysfs_root))
-
-
-def _battery_device_state(root, name):
-    return {
-        "name": name,
-        "capacity": _clamp_percent(_sysfs_text(root, name, "capacity")),
-        "status": (_sysfs_text(root, name, "status") or "").strip().lower(),
-        "energy_now": _sysfs_int(root, name, "energy_now"),
-        "energy_full": _sysfs_int(root, name, "energy_full"),
-        "charge_now": _sysfs_int(root, name, "charge_now"),
-        "charge_full": _sysfs_int(root, name, "charge_full"),
-        "power_now": _sysfs_int(root, name, "power_now"),
-        "current_now": _sysfs_int(root, name, "current_now"),
-        "voltage_now": _sysfs_int(root, name, "voltage_now"),
-    }
-
-
-def _battery_percent(devices):
-    """Charge-weighted percentage across batteries (energy, then charge, then capacity)."""
-    devices = [d for d in devices or () if isinstance(d, dict)]
-    if not devices:
-        return None
-    for now_key, full_key in (("energy_now", "energy_full"), ("charge_now", "charge_full")):
-        if all(
-            d.get(now_key) is not None and (d.get(full_key) or 0) > 0
-            for d in devices
-        ):
-            now = sum(d[now_key] for d in devices)
-            full = sum(d[full_key] for d in devices)
-            return max(0, min(100, (100 * now + full // 2) // full))
-    caps = [d["capacity"] for d in devices if d.get("capacity") is not None]
-    if not caps:
-        return None
-    return (sum(caps) + len(caps) // 2) // len(caps)
-
-
-def _battery_status(devices, ac_online=False):
-    statuses = [
-        d.get("status") or "" for d in devices or () if isinstance(d, dict)
-    ]
-    if any(s == "charging" for s in statuses):
-        return "charging"
-    if any(s == "discharging" for s in statuses):
-        return "discharging"
-    if any(s in ("full", "fully-charged") for s in statuses):
-        return "full" if ac_online else "discharging"
-    if any(s == "not charging" for s in statuses):
-        return "not charging"
-    if any(s == "empty" for s in statuses):
-        return "empty"
-    for status in statuses:
-        if status:
-            return status
-    return "unknown"
-
-
-def _battery_seconds_left(devices, status):
-    """Estimated seconds remaining (discharging) or to full (charging), when reported."""
-    devices = [d for d in devices or () if isinstance(d, dict)]
-    charging = status == "charging"
-    if not devices or not (charging or status == "discharging"):
-        return None
-    for now_key, full_key, rate_key in (
-        ("energy_now", "energy_full", "power_now"),
-        ("charge_now", "charge_full", "current_now"),
-    ):
-        if not all(
-            d.get(now_key) is not None and d.get(rate_key) is not None
-            for d in devices
-        ):
-            continue
-        rate = sum(max(0, d[rate_key]) for d in devices)
-        if rate <= 0:
-            continue
-        if charging:
-            remaining = sum(
-                max(0, (d.get(full_key) or d[now_key]) - d[now_key])
-                for d in devices
-            )
-        else:
-            remaining = sum(d[now_key] for d in devices)
-        return remaining * 3600 // rate
-    return None
-
-
-def _battery_summary(devices, ac_online=False):
-    devices = [d for d in devices or () if isinstance(d, dict)]
-    status = _battery_status(devices, ac_online)
-    return {
-        "devices": devices,
-        "percent": _battery_percent(devices),
-        "status": status,
-        "ac_online": bool(ac_online),
-        "seconds_left": _battery_seconds_left(devices, status),
-    }
-
-
-def _format_battery_status(status):
-    if not status:
-        return "Unknown"
-    normalized = str(status).strip().lower()
-    if normalized in ("full", "fully-charged"):
-        return "Full"
-    return normalized.capitalize() or "Unknown"
-
-
-def _battery_glyph(percent):
-    capacity = _clamp_percent(percent)
-    if capacity is None:
-        return "\uf244"
-    if capacity >= 90:
-        return "\uf240"
-    if capacity >= 70:
-        return "\uf241"
-    if capacity >= 45:
-        return "\uf242"
-    if capacity >= 20:
-        return "\uf243"
-    return "\uf244"
-
-
-def _battery_progress_cells(percent, cells=BATTERY_PROGRESS_CELLS):
-    capacity = _clamp_percent(percent)
-    if capacity is None or cells <= 0:
-        return 0
-    return max(0, min(cells, (capacity * cells + 50) // 100))
-
-
-def _battery_progress_bar(percent, cells=BATTERY_PROGRESS_CELLS):
-    filled = _battery_progress_cells(percent, cells)
-    return "\u2588" * filled + "\u2591" * (cells - filled)
-
-
-def _format_battery_duration(seconds):
-    if seconds is None:
-        return None
-    minutes = max(0, int(seconds)) // 60
-    hours, minutes = divmod(minutes, 60)
-    if hours >= 24:
-        return f"{hours // 24}d {hours % 24}h"
-    if hours:
-        return f"{hours}h {minutes:02d}m"
-    return f"{minutes}m"
-
-
-def _battery_status_line(summary):
-    summary = summary if isinstance(summary, dict) else {}
-    status = str(summary.get("status") or "").lower()
-    duration = _format_battery_duration(summary.get("seconds_left"))
-    if status == "charging" and duration:
-        return f"Charging \u00b7 {duration} to full"
-    if status == "discharging" and duration:
-        return f"Discharging \u00b7 {duration} left"
-    if status == "full" or (summary.get("ac_online") and status == "not charging"):
-        return f"{_format_battery_status(status)} \u00b7 plugged in"
-    return _format_battery_status(status)
-
-
-def _battery_device_line(device):
-    name = device.get("name") or "BAT"
-    capacity = _clamp_percent(device.get("capacity"))
-    cap_text = f"{capacity}%" if capacity is not None else "--"
-    return f"{name}  {cap_text}  {_format_battery_status(device.get('status'))}"
-
-
-def _read_text_file(path):
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            return fh.read().strip()
-    except (OSError, TypeError):
-        return None
-
-
-def _parse_powerprofiles_list(text):
-    modes = []
-    for line in str(text or "").splitlines():
-        match = re.match(r"^\s*\*?\s*([a-z][a-z0-9-]+):\s*$", line)
-        if match and match.group(1) not in modes:
-            modes.append(match.group(1))
-    return modes
-
-
-def _parse_platform_profile(choices, current):
-    modes = [mode for mode in str(choices or "").split() if mode]
-    current = str(current or "").strip()
-    if current and current not in modes:
-        modes.append(current)
-    return modes
-
-
-def _power_mode_label(name):
-    return str(name or "").replace("_", " ").replace("-", " ").title()
-
-
-def _power_mode_state(sysfs_root=None, which=None, run=None):
-    """Detect an available power daemon; never invents modes that do not exist."""
-    root = sysfs_root or "/sys"
-    which = which or shutil.which
-    run = run or subprocess.run
-    exe = which("powerprofilesctl")
-    if exe:
-        current = ""
-        modes = []
-        try:
-            got = run(
-                [exe, "get"],
-                capture_output=True, text=True, timeout=1.5, check=False,
-            )
-            current = (getattr(got, "stdout", "") or "").strip()
-            listed = run(
-                [exe, "list"],
-                capture_output=True, text=True, timeout=1.5, check=False,
-            )
-            modes = _parse_powerprofiles_list(getattr(listed, "stdout", ""))
-        except Exception:
-            logger.debug("powerprofilesctl query failed", exc_info=True)
-        if current and modes:
-            return {
-                "available": True,
-                "source": "powerprofilesctl",
-                "current": current,
-                "modes": modes,
-                "target": exe,
-            }
-    profile_path = os.path.join(root, "firmware", "acpi", "platform_profile")
-    choices_path = os.path.join(root, "firmware", "acpi", "platform_profile_choices")
-    current = _read_text_file(profile_path) or ""
-    choices = _read_text_file(choices_path) or ""
-    modes = _parse_platform_profile(choices, current)
-    if current and modes:
-        return {
-            "available": True,
-            "source": "platform_profile",
-            "current": current,
-            "modes": modes,
-            "target": profile_path,
-        }
-    return {
-        "available": False,
-        "source": None,
-        "current": None,
-        "modes": [],
-        "reason": "No power daemon (powerprofilesctl or platform_profile)",
-    }
-
-
-def _set_power_mode(mode, power_mode=None):
-    mode = str(mode or "").strip()
-    power_mode = power_mode if isinstance(power_mode, dict) else _power_mode_state()
-    if not power_mode.get("available") or mode not in (power_mode.get("modes") or ()):
-        return False
-    source = power_mode.get("source")
-    try:
-        if source == "powerprofilesctl":
-            result = subprocess.run(
-                [power_mode.get("target") or "powerprofilesctl", "set", mode],
-                capture_output=True, text=True, timeout=3, check=False,
-            )
-            if result.returncode != 0:
-                return False
-        elif source == "platform_profile":
-            with open(power_mode.get("target"), "w", encoding="utf-8") as fh:
-                fh.write(mode)
-        else:
-            return False
-    except Exception:
-        logger.debug("power mode set failed", exc_info=True)
-        return False
-    power_mode["current"] = mode
-    return True
-
-
-def _apply_power_mode(power_mode, holder, mode):
-    applied = _set_power_mode(mode, power_mode)
-    popup = holder.get("popup") if isinstance(holder, dict) else None
-    updates = {}
-    if applied:
-        for index, name in enumerate(power_mode.get("modes") or ()):
-            updates[f"power_mode_mark_{index}"] = CHECK_ICON if name == mode else ""
-        updates["power_mode_note"] = f"Mode: {_power_mode_label(mode)}"
-    else:
-        updates["power_mode_note"] = f"Could not set {_power_mode_label(mode)}"
-    if popup is not None:
-        try:
-            popup.update_controls(**updates)
-        except Exception:
-            logger.debug("battery flyout update failed", exc_info=True)
-    return applied
-
-
-def _battery_popup_lines(summary, power_mode=None):
-    """Flyout rows as dicts: name/text/row/col/span/colour/size."""
-    summary = summary if isinstance(summary, dict) else {}
-    power_mode = (
-        power_mode if isinstance(power_mode, dict) else _power_mode_state()
-    )
-    percent = _clamp_percent(summary.get("percent"))
-    percent_text = f"{percent}%" if percent is not None else "--"
-    status = str(summary.get("status") or "").lower()
-    accent = ACCENT if status == "charging" or summary.get("ac_online") else FG
-    rows = []
-
-    def add(name, text, row, col=0, span=4, colour=FG, size=10, row_span=1, mode=None):
-        rows.append({
-            "name": name,
-            "text": text,
-            "row": row,
-            "col": col,
-            "span": span,
-            "row_span": row_span,
-            "colour": colour,
-            "size": size,
-            "mode": mode,
-        })
-
-    add("battery_big_icon", _battery_glyph(percent), 0, 0, 1, accent, 30, 2)
-    add("battery_big_percent", percent_text, 0, 1, 3, FG, 22, 2)
-    add("battery_progress", _battery_progress_bar(percent), 2, 0, 4, accent, 12)
-    add("battery_status", _battery_status_line(summary), 3)
-    add(
-        "battery_ac",
-        "AC online" if summary.get("ac_online") else "On battery",
-        4, 0, 4, FG_DIM, 9,
-    )
-    row = 5
-    devices = [d for d in (summary.get("devices") or ()) if isinstance(d, dict)]
-    if len(devices) > 1:
-        for index, device in enumerate(devices):
-            add(
-                f"battery_device_{index}",
-                _battery_device_line(device),
-                row, 0, 4, FG_DIM, 9,
-            )
-            row += 1
-    add("power_mode_header", "Power mode", row, 0, 4, FG_DIM, 9)
-    row += 1
-    if power_mode.get("available"):
-        current = power_mode.get("current")
-        for index, mode in enumerate(power_mode.get("modes") or ()):
-            is_current = mode == current
-            add(
-                f"power_mode_mark_{index}",
-                CHECK_ICON if is_current else "",
-                row, 0, 1, ACCENT, 10,
-            )
-            add(
-                f"power_mode_label_{index}",
-                _power_mode_label(mode),
-                row, 1, 3, ACCENT if is_current else FG, 10,
-                mode=mode,
-            )
-            row += 1
-        add(
-            "power_mode_note",
-            f"via {power_mode.get('source')}",
-            row, 0, 4, FG_MUTED, 8,
-        )
-        row += 1
-    else:
-        add(
-            "power_mode_hint",
-            power_mode.get("reason") or "Power modes unavailable",
-            row, 0, 4, FG_MUTED, 9,
-        )
-        row += 1
-    return rows
-
-
-def _battery_popup_data(widget):
-    devices = []
-    ac_online = False
-    if widget is not None:
-        try:
-            devices = widget._device_states()
-        except Exception:
-            devices = []
-        try:
-            ac_online = bool(widget._ac_online())
-        except Exception:
-            ac_online = False
-    return _battery_summary(devices, ac_online)
-
-
-def _build_battery_popup(qtile, summary, power_mode=None, holder=None):
-    holder = holder if isinstance(holder, dict) else {}
-    power_mode = (
-        power_mode if isinstance(power_mode, dict) else _power_mode_state()
-    )
-    rows = _battery_popup_lines(summary, power_mode)
-    controls = []
-    for row in rows:
-        kwargs = {
-            "name": row["name"],
-            "text": row["text"],
-            "row": row["row"],
-            "col": row["col"],
-            "row_span": row["row_span"],
-            "col_span": row["span"],
-            "font": FONT,
-            "fontsize": row["size"],
-            "foreground": row["colour"],
-            "h_align": "left",
-            "v_align": "middle",
-            "can_focus": False,
-        }
-        if row.get("mode") is not None:
-            kwargs["mouse_callbacks"] = {
-                "Button1": (
-                    lambda mode=row["mode"]: _apply_power_mode(power_mode, holder, mode)
-                )
-            }
-        controls.append(PopupText(**kwargs))
-    row_count = max((row["row"] + row["row_span"] for row in rows), default=1)
-    popup = PopupGridLayout(
-        qtile,
-        rows=row_count,
-        cols=4,
-        controls=controls,
-        width=300,
-        height=12 + row_count * BATTERY_ROW_HEIGHT,
-        margin=6,
-        background=BAR_BG,
-        border=HAIR,
-        border_width=1,
-        opacity=1,
-        close_on_click=False,
-        keyboard_navigation=False,
-        initial_focus=None,
-        hide_on_mouse_leave=True,
-        hide_interval=0.35,
-        hide_on_timeout=0,
-    )
-    holder["popup"] = popup
-    holder["controls"] = {
-        getattr(control, "name", None): control
-        for control in controls
-        if getattr(control, "name", None) is not None
-    }
-    return popup
-
-
-class BatteryFlyout(Flyout):
-    """Battery flyout: charge progression, device rows and power modes (T156)."""
-
-    KIND = "battery"
-    COLS = 4
-    WIDTH = 300
-    ROW_HEIGHT = BATTERY_ROW_HEIGHT
-    POLL_INTERVAL = None
-
-    def ready(self):
-        return PopupGridLayout is not None and PopupText is not None
-
-    def query_state(self):
-        self.holder["power_mode"] = _power_mode_state()
-        return {
-            "summary": _battery_popup_data(self.widget),
-            "power_mode": self.holder["power_mode"],
-        }
-
-    def lines(self, state):
-        """Rows as dicts: name/text/row/col/span/colour/size (T156 interface)."""
-        state = state if isinstance(state, dict) else {}
-        return _battery_popup_lines(state.get("summary"), state.get("power_mode"))
-
-    def build(self, qtile):
-        state = self.holder.get("state") or {}
-        return _build_battery_popup(
-            qtile, state.get("summary"), state.get("power_mode"), self.holder
-        )
-
-
-def _show_battery_popup(widget):
-    """Open or close the battery flyout (thin wrapper over BatteryFlyout).
-
-    Cross-close goes through ``_active_flyout`` only: the legacy
-    ``_network_popup`` holder is gone (T158).
-    """
-    if isinstance(_active_flyout, BatteryFlyout) and _active_flyout.is_open():
-        _active_flyout.close()
-        return True
-    if _active_flyout is not None:
-        _close_active_flyout()
-    if not widget._present():
-        return False
-    return BatteryFlyout(widget).open()
-
 
 def _battery():
     return SysBattery(
@@ -4660,704 +3132,6 @@ def _battery():
         padding=4,
         update_interval=60,
     )
-
-
-def _run_nmcli(*args):
-    """Run one nmcli query or action with a short timeout; None on failure."""
-    try:
-        result = subprocess.run(
-            ["nmcli", *args],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            check=False,
-        )
-    except Exception:
-        logger.debug("nmcli %s failed", " ".join(args), exc_info=True)
-        return None
-    if result.returncode != 0:
-        logger.debug("nmcli %s exited %s", " ".join(args), result.returncode)
-        return None
-    return result.stdout or ""
-
-
-def _nmcli_split(line):
-    """Split one ``nmcli -t`` line on unescaped ':' and unescape '\\:' / '\\\\'."""
-    fields = []
-    current = []
-    escaped = False
-    for char in str(line):
-        if escaped:
-            current.append(char)
-            escaped = False
-        elif char == "\\":
-            escaped = True
-        elif char == ":":
-            fields.append("".join(current))
-            current = []
-        else:
-            current.append(char)
-    fields.append("".join(current))
-    return fields
-
-
-def _parse_nmcli_device_status(text):
-    """Parse ``nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status``."""
-    devices = []
-    for line in str(text or "").splitlines():
-        parts = _nmcli_split(line)
-        if len(parts) < 4:
-            continue
-        device, kind, state, connection = parts[:4]
-        if not device or kind in ("loopback", "wifi-p2p"):
-            continue
-        devices.append(
-            {
-                "device": device,
-                "type": kind,
-                "state": state,
-                "connection": connection,
-            }
-        )
-    return devices
-
-
-def _device_connected(device):
-    if not isinstance(device, dict):
-        return False
-    return str(device.get("state") or "").lower().startswith("connected")
-
-
-def _parse_nmcli_addresses(text):
-    """Parse ``nmcli -t -f IP4.ADDRESS,IP6.ADDRESS device show`` key:value lines."""
-    addresses = {"ipv4": [], "ipv6": []}
-    for line in str(text or "").splitlines():
-        key, sep, value = line.partition(":")
-        if not sep or not value:
-            continue
-        if key.startswith("IP4.ADDRESS"):
-            addresses["ipv4"].append(value)
-        elif key.startswith("IP6.ADDRESS"):
-            addresses["ipv6"].append(value)
-    return addresses
-
-
-def _parse_nmcli_wifi_list(text):
-    """Parse ``nmcli -t -f IN-USE,SSID,SIGNAL device wifi list``."""
-    networks = []
-    for line in str(text or "").splitlines():
-        parts = _nmcli_split(line)
-        if len(parts) < 3:
-            continue
-        try:
-            signal = int(parts[2])
-        except ValueError:
-            signal = None
-        networks.append(
-            {
-                "in_use": parts[0].strip() in ("*", "yes"),
-                "ssid": parts[1],
-                "signal": signal,
-            }
-        )
-    return networks
-
-
-def _network_primary_device(devices):
-    """Prefer a connected wifi/ethernet device; fall back to the first device."""
-    devices = [d for d in devices or () if isinstance(d, dict)]
-    connected = [d for d in devices if _device_connected(d)]
-    for kind in ("wifi", "ethernet"):
-        for device in connected:
-            if device.get("type") == kind:
-                return device
-    if connected:
-        return connected[0]
-    return devices[0] if devices else None
-
-
-def _nmcli_available(which=None):
-    return bool((which or shutil.which)("nmcli"))
-
-
-def _connection_editor_available(which=None):
-    return bool((which or shutil.which)("nm-connection-editor"))
-
-
-def _query_network_flyout_state(run=None, which=None):
-    """Collect devices, addresses, wifi info and tool availability for the flyout."""
-    run = run or _run_nmcli
-    which = which or shutil.which
-    state = {
-        "available": _nmcli_available(which),
-        "editor": _connection_editor_available(which),
-        "devices": [],
-        "primary": None,
-        "ipv4": [],
-        "ipv6": [],
-        "wifi_radio": None,
-        "wifi_ssid": None,
-        "wifi_signal": None,
-    }
-    if not state["available"]:
-        return state
-    devices = _parse_nmcli_device_status(
-        run("-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status")
-    )
-    state["devices"] = devices
-    primary = _network_primary_device(devices)
-    state["primary"] = primary
-    if primary is not None and primary.get("device"):
-        addresses = _parse_nmcli_addresses(
-            run(
-                "-t",
-                "-f",
-                "IP4.ADDRESS,IP6.ADDRESS",
-                "device",
-                "show",
-                primary["device"],
-            )
-        )
-        state["ipv4"] = addresses["ipv4"]
-        state["ipv6"] = [
-            address
-            for address in addresses["ipv6"]
-            if not address.lower().startswith("fe80")
-        ]
-    radio = run("radio", "wifi")
-    if radio is not None:
-        state["wifi_radio"] = radio.strip().lower() == "enabled"
-    if any(
-        d.get("type") == "wifi" and _device_connected(d) for d in devices
-    ):
-        networks = _parse_nmcli_wifi_list(
-            run(
-                "-t",
-                "-f",
-                "IN-USE,SSID,SIGNAL",
-                "device",
-                "wifi",
-                "list",
-                "--rescan",
-                "no",
-            )
-        )
-        active = [network for network in networks if network.get("in_use")]
-        if active:
-            state["wifi_ssid"] = active[0].get("ssid") or None
-            state["wifi_signal"] = active[0].get("signal")
-    return state
-
-
-def _network_flyout_signature(state):
-    """Structure fingerprint; a change means the popup rows must be rebuilt."""
-    if not isinstance(state, dict):
-        return None
-    primary = state.get("primary") or {}
-    return (
-        state.get("available"),
-        state.get("editor"),
-        state.get("wifi_radio"),
-        primary.get("device"),
-        primary.get("state"),
-        tuple(
-            (d.get("device"), d.get("type"), d.get("state"))
-            for d in state.get("devices") or ()
-        ),
-        state.get("wifi_ssid"),
-        len(state.get("ipv4") or ()),
-        len(state.get("ipv6") or ()),
-    )
-
-
-def _network_state_label(device):
-    if not isinstance(device, dict) or not device.get("device"):
-        return "No network device"
-    return f"{device['device']}  {device.get('state') or 'unknown'}"
-
-
-def _network_device_line(device):
-    device = device if isinstance(device, dict) else {}
-    parts = [str(device.get("device") or "net"), str(device.get("state") or "unknown")]
-    if device.get("connection"):
-        parts.append(str(device["connection"]))
-    return "  ".join(parts)
-
-
-def _network_address_line(label, addresses):
-    values = [str(address) for address in addresses or () if address]
-    if not values:
-        return f"{label}: none"
-    text = f"{label}: {values[0]}"
-    if len(values) > 1:
-        text += f"  +{len(values) - 1}"
-    return text
-
-
-def _wifi_action_label(radio):
-    if radio is True:
-        return "Disable Wi-Fi"
-    if radio is False:
-        return "Enable Wi-Fi"
-    return "Toggle Wi-Fi"
-
-
-def _network_popup_lines(state):
-    """Flyout rows as dicts: name/text/row/col/span/colour/size/action."""
-    state = state if isinstance(state, dict) else {}
-    rows = []
-
-    def add(name, text, row, col=0, span=4, colour=FG, size=10, action=None):
-        rows.append(
-            {
-                "name": name,
-                "text": text,
-                "row": row,
-                "col": col,
-                "span": span,
-                "colour": colour,
-                "size": size,
-                "action": action,
-            }
-        )
-
-    if not state.get("available"):
-        add("network_header", "NetworkManager not found", 0, 0, 4, FG, 12)
-        add(
-            "network_hint",
-            f"Install {NETWORK_PACKAGE} (nmcli) to manage networking",
-            1,
-            0,
-            4,
-            FG_MUTED,
-            9,
-        )
-        return rows
-
-    primary = state.get("primary") or {}
-    devices = [d for d in state.get("devices") or () if isinstance(d, dict)]
-    add(
-        "network_header",
-        _network_state_label(primary),
-        0,
-        0,
-        4,
-        ACCENT if _device_connected(primary) else FG_MUTED,
-        12,
-    )
-    row = 1
-    for index, device in enumerate(devices[:NETWORK_MAX_DEVICE_ROWS]):
-        add(f"network_device_{index}", _network_device_line(device), row, 0, 4, FG_DIM, 9)
-        row += 1
-    if not devices:
-        add("network_empty", "No network devices", row, 0, 4, FG_MUTED, 9)
-        row += 1
-    add("network_ipv4", _network_address_line("IPv4", state.get("ipv4")), row, 0, 4, FG, 9)
-    row += 1
-    add("network_ipv6", _network_address_line("IPv6", state.get("ipv6")), row, 0, 4, FG, 9)
-    row += 1
-    radio = state.get("wifi_radio")
-    if state.get("wifi_ssid"):
-        signal = state.get("wifi_signal")
-        wifi_text = f"Wi-Fi: {state['wifi_ssid']}"
-        if signal is not None:
-            wifi_text += f"  {signal}%"
-    else:
-        wifi_text = (
-            "Wi-Fi: " + ("on" if radio else ("off" if radio is False else "unknown"))
-        )
-    add(
-        "network_wifi",
-        wifi_text,
-        row,
-        0,
-        4,
-        ACCENT if state.get("wifi_ssid") else FG_DIM,
-        9,
-    )
-    row += 1
-    add("network_action_wifi", _wifi_action_label(radio), row, 0, 4, FG, 10, action="wifi")
-    row += 1
-    wired = next((d for d in devices if d.get("type") == "ethernet"), None)
-    if wired is not None:
-        verb = "Disconnect" if _device_connected(wired) else "Connect"
-        add(
-            "network_action_wired",
-            f"{verb} {wired.get('device')}",
-            row,
-            0,
-            4,
-            FG,
-            10,
-            action="wired",
-        )
-        row += 1
-    if state.get("editor"):
-        add(
-            "network_action_editor",
-            "Open connection editor",
-            row,
-            0,
-            4,
-            FG,
-            10,
-            action="editor",
-        )
-        row += 1
-    else:
-        add(
-            "network_hint_editor",
-            f"nm-connection-editor not found (install {NETWORK_EDITOR_PACKAGE})",
-            row,
-            0,
-            4,
-            FG_MUTED,
-            9,
-        )
-        row += 1
-    return rows
-
-
-def _set_wifi_radio(enabled, run=None):
-    run = run or _run_nmcli
-    return run("radio", "wifi", "on" if enabled else "off") is not None
-
-
-def _set_device_connected(device, connect, run=None):
-    if not device:
-        return False
-    run = run or _run_nmcli
-    return run("device", "connect" if connect else "disconnect", str(device)) is not None
-
-
-def _open_connection_editor(which=None, popen=None):
-    which = which or shutil.which
-    popen = popen or subprocess.Popen
-    exe = which("nm-connection-editor")
-    if not exe:
-        return False
-    try:
-        popen([exe], start_new_session=True)
-        return True
-    except Exception:
-        logger.debug("nm-connection-editor launch failed", exc_info=True)
-        return False
-
-
-def _apply_network_action(holder, action):
-    holder = holder if isinstance(holder, dict) else {}
-    state = holder.get("state") or {}
-    if action == "wifi":
-        applied = _set_wifi_radio(not bool(state.get("wifi_radio")))
-    elif action == "wired":
-        wired = next(
-            (d for d in state.get("devices") or () if d.get("type") == "ethernet"),
-            None,
-        )
-        applied = wired is not None and _set_device_connected(
-            wired.get("device"), not _device_connected(wired)
-        )
-    elif action == "editor":
-        return _open_connection_editor()
-    else:
-        applied = False
-    if applied:
-        _rebuild_network_popup()
-    return applied
-
-
-def _update_network_flyout(holder, state):
-    """Push polled values into an open flyout without rebuilding its rows."""
-    popup = holder.get("popup") if isinstance(holder, dict) else None
-    if not _popup_is_active(popup) or not isinstance(state, dict):
-        return False
-    names = set((holder.get("controls") or {}).keys())
-    updates = {
-        row["name"]: row["text"]
-        for row in _network_popup_lines(state)
-        if row["name"] in names
-    }
-    try:
-        popup.update_controls(**updates)
-    except Exception:
-        logger.debug("network flyout update failed", exc_info=True)
-        return False
-    holder["state"] = state
-    return True
-
-
-def _build_network_popup(qtile, state, holder=None):
-    """Network flyout: device states, addresses, wifi info and action rows."""
-    holder = holder if isinstance(holder, dict) else {}
-    rows = _network_popup_lines(state)
-    controls = []
-    for row in rows:
-        kwargs = {
-            "name": row["name"],
-            "text": row["text"],
-            "row": row["row"],
-            "col": row["col"],
-            "row_span": 1,
-            "col_span": row["span"],
-            "font": FONT,
-            "fontsize": row["size"],
-            "foreground": row["colour"],
-            "h_align": "left",
-            "v_align": "middle",
-            "can_focus": False,
-        }
-        if row.get("action"):
-            kwargs["mouse_callbacks"] = {
-                "Button1": (
-                    lambda action=row["action"]: _apply_network_action(holder, action)
-                )
-            }
-        controls.append(PopupText(**kwargs))
-    row_count = max((row["row"] + 1 for row in rows), default=1)
-    popup = PopupGridLayout(
-        qtile,
-        rows=row_count,
-        cols=4,
-        controls=controls,
-        width=NETWORK_POPUP_WIDTH,
-        height=12 + row_count * NETWORK_ROW_HEIGHT,
-        margin=6,
-        background=BAR_BG,
-        border=HAIR,
-        border_width=1,
-        opacity=1,
-        close_on_click=False,
-        keyboard_navigation=False,
-        initial_focus=None,
-        hide_on_mouse_leave=True,
-        hide_interval=0.35,
-        hide_on_timeout=0,
-    )
-    holder["popup"] = popup
-    holder["controls"] = {
-        getattr(control, "name", None): control
-        for control in controls
-        if getattr(control, "name", None) is not None
-    }
-    return popup
-
-
-class NetworkFlyout(Flyout):
-    """Network flyout: device states, addresses, wifi info and action rows."""
-
-    KIND = "network"
-    COLS = 4
-    WIDTH = NETWORK_POPUP_WIDTH
-    ROW_HEIGHT = NETWORK_ROW_HEIGHT
-    POLL_INTERVAL = NETWORK_POLL_INTERVAL
-
-    def ready(self):
-        return PopupGridLayout is not None and PopupText is not None
-
-    def query_state(self):
-        return _query_network_flyout_state()
-
-    def signature(self, state):
-        return _network_flyout_signature(state)
-
-    def lines(self, state):
-        """Rows as dicts: name/text/row/col/span/colour/size/action."""
-        return _network_popup_lines(state)
-
-    def apply_update(self, state):
-        return _update_network_flyout(self.holder, state)
-
-    def build(self, qtile):
-        return _build_network_popup(
-            qtile, self.holder.get("state") or {}, self.holder
-        )
-
-    def on_action(self, action):
-        return _apply_network_action(self.holder, action)
-
-
-def _schedule_network_poll(qtile):
-    """Schedule the next 2 s refresh; only runs while the flyout is open."""
-    flyout = _active_flyout
-    if not isinstance(flyout, NetworkFlyout) or not flyout.is_open():
-        return False
-    return flyout.schedule_poll(qtile)
-
-
-def _network_poll_tick():
-    """One 2 s refresh: rebuild on structural change, update otherwise."""
-    flyout = _active_flyout
-    if not isinstance(flyout, NetworkFlyout) or not flyout.is_open():
-        return False
-    flyout.poll_tick()
-    return _schedule_network_poll(flyout.qtile)
-
-
-def _rebuild_network_popup():
-    """Reopen the flyout with the same anchor after a structural change."""
-    flyout = _active_flyout
-    if not isinstance(flyout, NetworkFlyout):
-        return False
-    return flyout.rebuild()
-
-
-def _show_network_popup(widget):
-    """Open or close the network flyout (thin wrapper over NetworkFlyout).
-
-    Cross-close goes through the single ``_active_flyout`` registry (T158).
-    """
-    if isinstance(_active_flyout, NetworkFlyout) and _active_flyout.is_open():
-        _active_flyout.close()
-        return True
-    if _active_flyout is not None:
-        _close_active_flyout()
-    return NetworkFlyout(widget).open()
-
-
-class SysNetwork(widget_base.InLoopPollText):
-    """Single sysfs network readout: Wi-Fi/Ethernet/VPN glyph with status fallback."""
-
-    SYSFS = "/sys/class/net"
-    VPN_PREFIXES = ("tun", "tap", "wg", "vpn", "ppp", "tailscale", "zt")
-    VIRTUAL_PREFIXES = ("docker", "br-", "veth", "virbr", "vmnet", "bond", "dummy")
-    GLYPHS = {
-        "wifi": "\uf1eb",
-        "ethernet": "\U000f0200",
-        "vpn": "\uf023",
-        "offline": "\uf127",
-    }
-
-    def __init__(self, interface=None, **config):
-        config.setdefault("font", FONT)
-        config.setdefault("fontsize", 10)
-        config.setdefault("background", TRANSPARENT)
-        config.setdefault("foreground", FG)
-        config.setdefault("padding", 4)
-        config.setdefault("update_interval", 30)
-        self.interface = interface
-        super().__init__("NET --", **config)
-
-    def _read(self, device, name):
-        try:
-            with open(os.path.join(self.SYSFS, device, name), "r", encoding="utf-8") as fh:
-                return fh.read().strip()
-        except (OSError, TypeError):
-            return None
-
-    def _interfaces(self):
-        try:
-            names = sorted(
-                name for name in os.listdir(self.SYSFS)
-                if os.path.isdir(os.path.join(self.SYSFS, name))
-            )
-        except OSError:
-            return []
-        if self.interface:
-            return [name for name in names if name == self.interface]
-        return names
-
-    def _source_kind(self, name, device_type):
-        if name == "lo" or device_type == "772":
-            return None
-        if name.startswith(self.VPN_PREFIXES):
-            return "vpn"
-        if (
-            os.path.isdir(os.path.join(self.SYSFS, name, "wireless"))
-            or name.startswith(("wl", "wifi", "wlan"))
-        ):
-            return "wifi"
-        if name.startswith(self.VIRTUAL_PREFIXES):
-            return None
-        if device_type == "1" or name.startswith(("eth", "en")):
-            return "ethernet"
-        return None
-
-    def _interface_up(self, name, kind):
-        state = (self._read(name, "operstate") or "").lower()
-        if state == "up":
-            return True
-        if state in ("down", "dormant", "lowerlayerdown", "notpresent", "testing"):
-            return False
-        if self._read(name, "carrier") == "1":
-            return True
-        if state == "unknown" and kind == "vpn":
-            raw = self._read(name, "flags") or ""
-            try:
-                return bool(int(raw, 16) & 0x1)
-            except ValueError:
-                return False
-        return False
-
-    def _probe(self):
-        present = {}
-        active = {}
-        for name in self._interfaces():
-            kind = self._source_kind(name, self._read(name, "type") or "")
-            if kind is None:
-                continue
-            present[kind] = True
-            if self._interface_up(name, kind):
-                active[kind] = True
-        for kind in ("vpn", "wifi", "ethernet"):
-            if active.get(kind):
-                return kind, True
-        for kind in ("vpn", "wifi", "ethernet"):
-            if present.get(kind):
-                return kind, False
-        return None, False
-
-    def poll(self):
-        kind, up = self._probe()
-        if kind is None:
-            return "NET --"
-        return f"NET {kind} {'up' if up else 'down'}"
-
-    def calculate_length(self):
-        return int(self.padding * 2 + 24)
-
-    def draw(self):
-        try:
-            self.drawer.clear(self.background or TRANSPARENT)
-        except Exception:
-            pass
-        text = getattr(self, "text", "") or ""
-        kind = "offline"
-        for candidate in ("wifi", "ethernet", "vpn"):
-            if candidate in text:
-                kind = candidate
-                break
-        up = " up" in text
-        glyph = self.GLYPHS.get(kind, self.GLYPHS["offline"])
-        colour = self.foreground if up else FG_MUTED
-        layout = None
-        try:
-            layout = self.drawer.textlayout(glyph, colour, self.font, 16, None, wrap=False)
-            cx = float(self.width) / 2.0
-            cy = float(self.height) / 2.0
-            layout.draw(cx - layout.width / 2.0, cy - layout.height / 2.0)
-        except Exception:
-            logger.debug("SysNetwork: icon draw failed", exc_info=True)
-        finally:
-            if layout is not None:
-                try:
-                    layout.finalize()
-                except Exception:
-                    pass
-        try:
-            self.draw_at_default_position()
-        except Exception:
-            pass
-
-    def button_press(self, x, y, button):
-        if button == 1:
-            try:
-                if _show_network_popup(self):
-                    return
-            except Exception:
-                logger.debug("SysNetwork popup failed", exc_info=True)
-        parent = getattr(super(), "button_press", None)
-        if callable(parent):
-            return parent(x, y, button)
 
 
 def _network():
@@ -5416,224 +3190,14 @@ def _detect_monitor_count():
 MONITOR_COUNT = _detect_monitor_count()
 
 
-def _show_desktop_strip():
-    return ShowDesktopStrip()
-
-
-_GSIMPLE_CAL_NAME = "gsimplecal"
-_GSIMPLE_CAL_CLASS_RE = re.compile(r"^gsimplecal$", re.IGNORECASE)
-_gsimplecal_anchor = None
-
-
-def _is_gsimplecal_window(win):
-    if win is None:
-        return False
-    try:
-        wm_class = win.get_wm_class() or ()
-    except Exception:
-        wm_class = ()
-    if isinstance(wm_class, str):
-        wm_class = (wm_class,)
-    try:
-        if any(isinstance(value, str)
-               and _GSIMPLE_CAL_CLASS_RE.match(value.strip())
-               for value in wm_class):
-            return True
-    except TypeError:
-        pass
-    name = getattr(win, "name", None)
-    return isinstance(name, str) and name.strip().lower() == _GSIMPLE_CAL_NAME
-
-
-def _find_gsimplecal_window(qtile):
-    if qtile is None:
-        return None
-    windows = getattr(qtile, "windows_map", None)
-    if windows is None:
-        return None
-    values = windows.values() if hasattr(windows, "values") else windows
-    for win in values:
-        if _is_gsimplecal_window(win):
-            return win
-    return None
-
-
-def _clock_anchor(widget):
-    bar = getattr(widget, "bar", None) if widget is not None else None
-    if bar is None:
-        return None
-    screen = (getattr(bar, "screen", None)
-              or getattr(widget, "screen", None)
-              or getattr(getattr(widget, "qtile", None),
-                         "current_screen", None))
-    if screen is None:
-        return None
-    try:
-        anchor_x = (float(getattr(bar, "x", 0) or 0)
-                    + float(getattr(widget, "offsetx", 0) or 0)
-                    + float(getattr(widget, "width", 0) or 0) / 2.0)
-    except (TypeError, ValueError):
-        return None
-    return {"bar": bar, "screen": screen, "anchor_x": anchor_x}
-
-
-def _find_clock_anchor(screen):
-    if screen is None:
-        return None
-    for side in ("bottom", "top", "left", "right"):
-        bar = getattr(screen, side, None)
-        if bar is None:
-            continue
-        for item in getattr(bar, "widgets", None) or ():
-            if (isinstance(item, widget.Clock)
-                    or getattr(item, "name", None) == "clock"):
-                anchor = _clock_anchor(item)
-                if anchor is not None:
-                    return anchor
-    return None
-
-
-def _toggle_gsimplecal(widget=None):
-    global _gsimplecal_anchor
-    qtile = getattr(widget, "qtile", None) if widget is not None else None
-    if qtile is None:
-        qtile = _current_qtile(widget)
-    if _find_gsimplecal_window(qtile) is not None:
-        _gsimplecal_anchor = None
-    else:
-        _gsimplecal_anchor = _clock_anchor(widget)
-    binary = shutil.which(_GSIMPLE_CAL_NAME)
-    if not binary:
-        _gsimplecal_anchor = None
-        logger.debug("gsimplecal is not installed; Clock click is a no-op")
-        return False
-    _spawn([binary])
-    return True
-
-
-def _center_position(screen, width, height):
-    sx = float(getattr(screen, "x", 0) or 0)
-    sy = float(getattr(screen, "y", 0) or 0)
-    sw = float(getattr(screen, "width", 0) or 0)
-    sh = float(getattr(screen, "height", 0) or 0)
-    x = sx + max(0.0, (sw - width) / 2.0) if sw > 0 else sx
-    y = sy + max(0.0, (sh - height) / 2.0) if sh > 0 else sy
-    if sw > 0:
-        x = min(max(x, sx), sx + sw - width)
-    if sh > 0:
-        y = min(max(y, sy), sy + sh - height)
-    return int(round(x)), int(round(y))
-
-
-def _place_gsimplecal_window(win, qtile, group=None):
-    """Float gsimplecal above the clicked Clock (or center it)."""
-    global _gsimplecal_anchor
-    if not _is_gsimplecal_window(win):
-        return False
-    try:
-        win.can_steal_focus = False
-        screen = getattr(group, "screen", None) if group is not None else None
-        if screen is None:
-            screen = _cursor_screen(qtile) or getattr(qtile, "current_screen", None)
-        width = int(getattr(win, "width", 0) or 0)
-        height = int(getattr(win, "height", 0) or 0)
-        if width <= 0:
-            width = 280
-        if height <= 0:
-            height = 220
-        anchor = None
-        pending = _gsimplecal_anchor
-        _gsimplecal_anchor = None
-        pending_screen = pending.get("screen") if isinstance(pending, dict) else None
-        if isinstance(pending, dict) and (screen is None
-                                          or pending_screen is None
-                                          or pending_screen is screen):
-            anchor = pending
-        if anchor is None:
-            anchor = _find_clock_anchor(screen)
-        bar = anchor.get("bar") if anchor else None
-        anchor_x = anchor.get("anchor_x") if anchor else None
-        if (bar is not None and anchor_x is not None and qtile is not None
-                and screen is not None):
-            rel_x, rel_y = _task_menu_position(bar, qtile, anchor_x, width, height)
-            origin = (getattr(qtile, "current_screen", None)
-                      or getattr(bar, "screen", None) or screen)
-            x = rel_x + float(getattr(origin, "x", 0) or 0)
-            y = rel_y + float(getattr(origin, "y", 0) or 0)
-        elif screen is not None:
-            x, y = _center_position(screen, width, height)
-        else:
-            return False
-        win.x = int(round(x))
-        win.y = int(round(y))
-        if screen is not None:
-            win.float_x = win.x - int(round(float(getattr(screen, "x", 0) or 0)))
-            win.float_y = win.y - int(round(float(getattr(screen, "y", 0) or 0)))
-        return True
-    except Exception:
-        logger.debug("gsimplecal placement failed", exc_info=True)
-        return False
-
-
-@hook.subscribe.group_window_add
-def _on_gsimplecal_group_window_add(group, win):
-    if not _is_gsimplecal_window(win):
-        return
-    qtile = getattr(group, "qtile", None) if group is not None else None
-    if qtile is None:
-        qtile = _current_qtile(win)
-    _schedule_gsimplecal_popup(win, group, qtile)
-
-
-def _apply_gsimplecal_popup(win, group, qtile):
-    """Place, raise above normal windows and focus gsimplecal (T119).
-
-    Only gsimplecal takes focus; every other popup keeps no-focus-steal.
-    """
-    if not _is_gsimplecal_window(win):
-        return False
-    _place_gsimplecal_window(win, qtile, group)
-    try:
-        win.keep_above(True)
-        win.bring_to_front()
-    except Exception:
-        logger.debug("gsimplecal raise failed", exc_info=True)
-    try:
-        group.focus(win, warp=False)
-        screen = getattr(group, "screen", None)
-        current = getattr(qtile, "current_screen", None) if qtile is not None else None
-        if screen is not None and current is not None and screen is not current:
-            # Group.focus() skips input focus when the group lives on a
-            # non-current screen; the popup is still visible, so focus it.
-            win.focus(warp=False)
-        return True
-    except Exception:
-        logger.debug("gsimplecal focus failed", exc_info=True)
-        return False
-
-
-def _schedule_gsimplecal_popup(win, group, qtile):
-    # group.add() fires group_window_add before the window joins
-    # group.windows and gets its float state: placing it inside the hook
-    # makes win.floating=True hit qtile's mark_floating KeyError and focus
-    # is dropped, so both run once the add completes.
-    if qtile is not None and hasattr(qtile, "call_later"):
-        try:
-            qtile.call_later(0, _apply_gsimplecal_popup, win, group, qtile)
-            return True
-        except Exception:
-            logger.debug("gsimplecal popup scheduling failed", exc_info=True)
-    return _apply_gsimplecal_popup(win, group, qtile)
-
-
 def _make_bar():
-    lead = PillSpacer(length=bar.STRETCH)
+    lead = widget.Spacer(length=bar.STRETCH)
     lead._pill_role = "lead"
-    gap1 = PillSpacer(length=bar.STRETCH)
+    gap1 = widget.Spacer(length=bar.STRETCH)
     gap1._pill_role = "gap1"
-    gap2 = PillSpacer(length=bar.STRETCH)
+    gap2 = widget.Spacer(length=bar.STRETCH)
     gap2._pill_role = "gap2"
-    trail = PillSpacer(length=bar.STRETCH)
+    trail = widget.Spacer(length=bar.STRETCH)
     trail._pill_role = "trail"
     clock = widget.Clock(
         format="%I:%M %p\n%m/%d/%Y",
@@ -5643,7 +3207,6 @@ def _make_bar():
         foreground=FG,
         padding=6,
         update_interval=60,
-        mouse_callbacks={"Button1": lambda: _toggle_gsimplecal(clock)},
     )
     widgets = [
         lead,
@@ -5662,7 +3225,7 @@ def _make_bar():
     ]
     return FloatingPillBar(
         widgets,
-        38,
+        44,
         background=TRANSPARENT,
         opacity=1,
         border_width=0,
@@ -5855,7 +3418,6 @@ floating_layout = Floating(
     float_rules=[
         *Floating.default_float_rules,
         Match(wm_type="desktop"),
-        Match(func=_is_gsimplecal_window),
         *_glazewm_ignore_float_rules(),
     ],
     no_reposition_rules=[Match(wm_type="desktop")],
@@ -5870,6 +3432,8 @@ bring_front_click = "floating_only"
 cursor_warp = True
 dgroups_app_rules = []
 floats_kept_above = False
+# T37: keep "smart" (a global "focus" lets any app steal focus); tray clicks
+# follow the clicked app's window in ui/tray.py instead.
 focus_on_window_activation = "smart"
 follow_mouse_focus = False
 main = None
@@ -5959,7 +3523,8 @@ def _screen_ruler_self_test():
 
 
 keys = [
-    # Focus: Alt + hjkl, wasd, arrows (crosses monitor boundaries).
+    # Focus: Alt + hjkl / wasd aliases, arrows (crosses monitor boundaries).
+    # GlazeWM alt+h/a/left, alt+l/d/right, alt+k/w/up, alt+j/s/down.
     Key([mod], "h", lazy.function(_focus_direction, "left")),
     Key([mod], "a", lazy.function(_focus_direction, "left")),
     Key([mod], "Left", lazy.function(_focus_direction, "left")),
@@ -5973,16 +3538,20 @@ keys = [
     Key([mod], "s", lazy.function(_focus_direction, "down")),
     Key([mod], "Down", lazy.function(_focus_direction, "down")),
 
-    # Move window: GlazeWM parity (wasd + arrows only), plus Win+Shift+Arrow
-    # to move the focused window to the spatial neighbor monitor.
+    # Move window: Alt+Shift + hjkl / wasd / arrows, plus Win+Shift+Arrow to
+    # move the focused window to the spatial neighbor monitor.
+    Key([mod, "shift"], "h", lazy.function(_move_window_direction, "left")),
     Key([mod, "shift"], "a", lazy.function(_move_window_direction, "left")),
     Key([mod, "shift"], "Left", lazy.function(_move_window_direction, "left")),
+    Key([mod, "shift"], "l", lazy.function(_move_window_direction, "right")),
     Key([mod, "shift"], "d", lazy.function(_move_window_direction, "right")),
     Key([mod, "shift"], "Right", lazy.function(_move_window_direction, "right")),
     Key(["mod4", "shift"], "Left", lazy.function(_move_window_to_other_monitor, -1)),
     Key(["mod4", "shift"], "Right", lazy.function(_move_window_to_other_monitor, 1)),
+    Key([mod, "shift"], "k", lazy.function(_move_window_direction, "up")),
     Key([mod, "shift"], "w", lazy.function(_move_window_direction, "up")),
     Key([mod, "shift"], "Up", lazy.function(_move_window_direction, "up")),
+    Key([mod, "shift"], "j", lazy.function(_move_window_direction, "down")),
     Key([mod, "shift"], "s", lazy.function(_move_window_direction, "down")),
     Key([mod, "shift"], "Down", lazy.function(_move_window_direction, "down")),
 
@@ -5999,23 +3568,25 @@ keys = [
         Key([], "d", lazy.function(_resize_width, 2)),
         Key([], "Right", lazy.function(_resize_width, 2)),
         Key([], "k", lazy.function(_resize_height, 2)),
-        Key([], "s", lazy.function(_resize_height, -2)),
+        Key([], "s", lazy.function(_resize_height, 2)),
         Key([], "Up", lazy.function(_resize_height, 2)),
         Key([], "j", lazy.function(_resize_height, -2)),
-        Key([], "w", lazy.function(_resize_height, 2)),
+        Key([], "w", lazy.function(_resize_height, -2)),
         Key([], "Down", lazy.function(_resize_height, -2)),
         Key([], "Escape", lazy.ungrab_chord()),
         Key([], "Return", lazy.ungrab_chord()),
         Key([mod], "r", lazy.ungrab_chord()),
     ]),
 
-    # Window actions.
+    # Window actions. Close is Alt+q (GlazeWM) and Super+q; Super+w is the
+    # GlazeWM alt+w focus-up alias, so it no longer closes.
     Key([mod], "v", lazy.layout.toggle_split()),
     Key([mod], "t", lazy.function(_win_toggle_float)),
     Key([mod], "f", lazy.function(_win_fullscreen)),
     Key([mod], "m", lazy.function(_win_minimize)),
-    Key([mod], "q", lazy.function(_win_kill)),
-    Key([mod, "shift"], "q", lazy.function(_win_close)),
+    Key([mod], "q", lazy.function(_win_close)),
+    Key(["mod4"], "q", lazy.function(_win_close)),
+    Key(["mod4"], "w", lazy.function(_focus_direction, "up")),
     _WM_PAUSE_KEY,
 
     # Applications and launcher.
@@ -6040,10 +3611,11 @@ keys = [
     _MOUSE_SPOTLIGHT_KEY,  # double-press Alt+Ctrl+Space: pointer spotlight
     _SCREEN_RULER_KEY,  # Win+Ctrl+Shift+M: click-to-measure screen ruler
     Key(["mod4"], "Tab", lazy.function(_task_view)),
-    Key(["mod4"], "d", lazy.function(_toggle_show_desktop)),
+    Key(["mod4", "control"], "d", lazy.function(_toggle_show_desktop)),
     Key(["mod4"], "r", lazy.spawn("rofi -show combi")),
     Key(["mod4", "control"], "t", lazy.function(_win_toggle_keep_above)),
     Key(["mod4"], "x", lazy.function(_show_power_menu)),
+    Key(["mod4"], "l", lazy.spawn("light-locker-command -l")),
 
     # Media and brightness keys (OSD).
     Key([], "XF86AudioRaiseVolume", lazy.function(_osd_volume, 5)),
@@ -6567,6 +4139,21 @@ def _glazewm_bindings_self_test():
     assert pause_key.commands[0].name == "function"
     assert pause_key.commands[0]._args[0] is _wm_toggle_pause
 
+    # T24 GlazeWM parity: no duplicated chord, and the moved Super bindings
+    # (Super+q close, Super+w focus up, Super+Ctrl+d show desktop).
+    chords = {
+        (frozenset(getattr(key, "modifiers", ())), getattr(key, "key", None))
+        for key in keys
+    }
+    assert len(chords) == len(keys), "duplicate key chord in keys"
+    close_key = find_key(["mod4"], "q").commands[0]
+    assert close_key.name == "function" and close_key._args[0] is _win_close
+    focus_up = find_key(["mod4"], "w").commands[0]
+    assert focus_up.name == "function" and focus_up._args[0] is _focus_direction
+    show_desktop = find_key(["mod4", "control"], "d").commands[0]
+    assert show_desktop.name == "function"
+    assert show_desktop._args[0] is _toggle_show_desktop
+
     class FakeQtile:
         def __init__(self):
             self.grabbed = []
@@ -6819,10 +4406,11 @@ def _workspace_pair_self_test():
             self.current_screen = self.screens[index]
 
     nq = NormQtile()
-    orig_ptr = getattr(switcher, "_pointer_root_xy", None) if switcher is not None else None
+    ws = getattr(switcher, "_workspaces", None) if switcher is not None else None
+    orig_ptr = getattr(ws, "_pointer_root_xy", None)
     try:
-        if switcher is not None and hasattr(switcher, "_pointer_root_xy"):
-            switcher._pointer_root_xy = lambda: (2500, 100)
+        if ws is not None and hasattr(ws, "_pointer_root_xy"):
+            ws._pointer_root_xy = lambda: (2500, 100)
         _normalize_workspace_pairs(nq)
         assert ns0.group is n1 and ns1.group is n2b, (
             ns0.group.name, ns1.group.name)
@@ -7037,15 +4625,15 @@ def _workspace_pair_self_test():
         assert vg0.focus_calls and vg0.focus_calls[-1] == (vw, True), vg0.focus_calls
 
         # New windows route to the cursor screen before manage() adds them.
-        if switcher is not None and hasattr(switcher, "_pointer_root_xy"):
-            switcher._pointer_root_xy = lambda: (2500, 400)
+        if ws is not None and hasattr(ws, "_pointer_root_xy"):
+            ws._pointer_root_xy = lambda: (2500, 400)
         dq.current_screen = ds0
         _on_client_new_route(SimpleNamespace(qtile=dq))
         assert dq.current_screen is ds1, dq.current_screen.index
         assert dq.focus_screen_calls[-1] == (1, False), dq.focus_screen_calls
     finally:
-        if switcher is not None and orig_ptr is not None:
-            switcher._pointer_root_xy = orig_ptr
+        if ws is not None and orig_ptr is not None:
+            ws._pointer_root_xy = orig_ptr
 
     # The desktop wallpaper window is pinned mapped: hiding its group must
     # never unmap it (that exposes the black root window = wallpaper blink).
@@ -7174,11 +4762,12 @@ def _show_desktop_self_test():
     wr2 = FakeWindow("right-win-2", g_right2)
     g_right2.windows.append(wr2)
     q = FakeQtile([s_left, s_right])
-    orig_query = getattr(switcher, "_pointer_root_xy", None) if switcher is not None else None
+    ws = getattr(switcher, "_workspaces", None) if switcher is not None else None
+    orig_query = getattr(ws, "_pointer_root_xy", None)
 
     def set_cursor(x, y):
-        if switcher is not None and hasattr(switcher, "_pointer_root_xy"):
-            switcher._pointer_root_xy = lambda: (x, y)
+        if ws is not None and hasattr(ws, "_pointer_root_xy"):
+            ws._pointer_root_xy = lambda: (x, y)
         else:
             q.core = SimpleNamespace(get_mouse_position=lambda: (x, y))
 
@@ -7222,7 +4811,7 @@ def _show_desktop_self_test():
         # 12px strip click toggles its own bar's screen regardless of cursor.
         _show_desktop.clear()
         set_cursor(100, 100)
-        strip = ShowDesktopStrip()
+        strip = _show_desktop_strip()
         assert strip.length == 12 == SHOW_DESKTOP_STRIP_WIDTH
         strip.qtile = q
         strip.bar = SimpleNamespace(screen=s_right, draw=lambda: None)
@@ -7242,9 +4831,8 @@ def _show_desktop_self_test():
         wtopmost = FakeWindow("", g_ignore, kept_above=True)
         wpopup = FakeWindow("popup", g_ignore, wm_type="notification")
         wor = FakeWindow("or", g_ignore, override_redirect=True)
-        wclass = FakeWindow("Calendar", g_ignore, wm_class=("GSIMPLEcal",))
         wtitle = FakeWindow("qtile-mouse-spotlight", g_ignore)
-        skipped = [wtopmost, wpopup, wor, wclass, wtitle]
+        skipped = [wtopmost, wpopup, wor, wtitle]
         g_ignore.windows.extend([wnormal] + skipped)
         set_cursor(3900, 500)
         _toggle_show_desktop(q)
@@ -7256,33 +4844,35 @@ def _show_desktop_self_test():
         q.screens.remove(s_ignore)
     finally:
         _show_desktop.clear()
-        if switcher is not None and orig_query is not None:
-            switcher._pointer_root_xy = orig_query
+        if ws is not None and orig_query is not None:
+            ws._pointer_root_xy = orig_query
     return True
 
 
 def _volume_battery_popup_self_test():
     """Offline assertions for volume/battery popup helpers and builders."""
-    assert _parse_pactl_volume("Volume: front-left: 32768 /  50% / -18.06 dB") == 50
-    assert _parse_pactl_volume("Volume: mono: 65536 / 100% / 0.00 dB") == 100
-    assert _parse_pactl_volume("Volume: mono: 98304 / 150% / 0.00 dB") == 100
-    assert _parse_pactl_volume("garbage") is None
-    assert _parse_pactl_mute("Mute: yes\n") is True
-    assert _parse_pactl_mute("Mute: no\n") is False
-    assert _parse_pactl_mute("Mute: 1") is True
-    assert _parse_pactl_mute("Mute: 0") is False
-    assert _parse_pactl_mute("") is None
-    assert _clamp_percent(42.6) == 43
-    assert _clamp_percent(-5) == 0
-    assert _clamp_percent(140) == 100
-    assert _clamp_percent("bad") is None
-    assert _volume_popup_label(40, False) == "Volume 40%"
-    assert _volume_popup_label(40, True) == "Volume 40% (muted)"
+    import ui.volume as ui_volume
+
+    assert parse_pactl_volume("Volume: front-left: 32768 /  50% / -18.06 dB") == 50
+    assert parse_pactl_volume("Volume: mono: 65536 / 100% / 0.00 dB") == 100
+    assert parse_pactl_volume("Volume: mono: 98304 / 150% / 0.00 dB") == 100
+    assert parse_pactl_volume("garbage") is None
+    assert parse_pactl_mute("Mute: yes\n") is True
+    assert parse_pactl_mute("Mute: no\n") is False
+    assert parse_pactl_mute("Mute: 1") is True
+    assert parse_pactl_mute("Mute: 0") is False
+    assert parse_pactl_mute("") is None
+    assert clamp_percent(42.6) == 43
+    assert clamp_percent(-5) == 0
+    assert clamp_percent(140) == 100
+    assert clamp_percent("bad") is None
+    assert volume_popup_label(40, False) == "Volume 40%"
+    assert volume_popup_label(40, True) == "Volume 40% (muted)"
     sinks_text = (
         "982\talsa_output.pci-0000_00_1f.3.hdmi-stereo\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED\n"
         "983\talsa_output.usb-headset.analog-stereo\tPipeWire\ts32le 2ch 48000Hz\tRUNNING\n"
     )
-    assert _parse_short_devices(sinks_text) == [
+    assert parse_short_devices(sinks_text) == [
         {"index": 982, "name": "alsa_output.pci-0000_00_1f.3.hdmi-stereo"},
         {"index": 983, "name": "alsa_output.usb-headset.analog-stereo"},
     ]
@@ -7290,17 +4880,17 @@ def _volume_battery_popup_self_test():
         "982\talsa_output.pci-0000_00_1f.3.hdmi-stereo.monitor\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED\n"
         "990\talsa_input.pci-0000_00_1f.3.analog-stereo\tPipeWire\ts32le 2ch 48000Hz\tRUNNING\n"
     )
-    assert _parse_short_devices(sources_text) == [
+    assert parse_short_devices(sources_text) == [
         {"index": 990, "name": "alsa_input.pci-0000_00_1f.3.analog-stereo"}
     ]
-    assert _parse_short_devices("") == []
-    assert _parse_pactl_default(
+    assert parse_short_devices("") == []
+    assert parse_pactl_default(
         "Server Name: PulseAudio\n"
         "Default Sample Specification: float32le 2ch 48000Hz\n"
         "Default Sink: sink-a\n"
         "Default Source: source-b\n"
     ) == {"sink": "sink-a", "source": "source-b"}
-    assert _parse_pactl_default("") == {}
+    assert parse_pactl_default("") == {}
     inputs_text = (
         "Sink Input #42\n"
         "\tDriver: protocol-native.c\n"
@@ -7317,25 +4907,25 @@ def _volume_battery_popup_self_test():
         "\tProperties:\n"
         '\t\tmedia.name = "YouTube"\n'
     )
-    streams = _parse_sink_inputs(inputs_text)
+    streams = parse_sink_inputs(inputs_text)
     assert [(s["index"], s["app"], s["volume"], s["muted"]) for s in streams] == [
         (42, "mpv", 50, False),
         (43, "YouTube", 40, True),
     ]
-    assert _parse_sink_inputs("") == []
-    stream_rows = _volume_stream_rows(streams)
+    assert parse_sink_inputs("") == []
+    stream_rows = volume_stream_rows(streams)
     assert [r["value"] for r in stream_rows] == [50, 40]
     assert [r["label"] for r in stream_rows] == ["mpv", "YouTube"]
     state_a = {
         "default_sink": "sink-a",
         "default_source": None,
-        "sinks": _parse_short_devices(sinks_text),
-        "sources": _parse_short_devices(sources_text),
+        "sinks": parse_short_devices(sinks_text),
+        "sources": parse_short_devices(sources_text),
         "streams": streams,
     }
     state_b = dict(state_a, streams=streams[:1])
-    assert _volume_flyout_signature(state_a) == _volume_flyout_signature(dict(state_a))
-    assert _volume_flyout_signature(state_a) != _volume_flyout_signature(state_b)
+    assert volume_flyout_signature(state_a) == volume_flyout_signature(dict(state_a))
+    assert volume_flyout_signature(state_a) != volume_flyout_signature(state_b)
 
     fake = {"volume": 40, "muted": False, "calls": []}
 
@@ -7354,18 +4944,18 @@ def _volume_battery_popup_self_test():
             return ""
         return None
 
-    original_pactl = globals()["_run_pactl"]
-    globals()["_run_pactl"] = fake_pactl
+    original_pactl = ui_volume.run_pactl
+    ui_volume.run_pactl = fake_pactl
     try:
         holder = {"mute_memory": None}
-        assert _toggle_volume_icon(holder) == (0, True)
+        assert toggle_volume_icon(holder) == (0, True)
         assert holder["mute_memory"] == 40
         assert fake["volume"] == 0 and fake["muted"] is True
-        assert _toggle_volume_icon(holder) == (40, False)
+        assert toggle_volume_icon(holder) == (40, False)
         assert holder["mute_memory"] is None
         assert fake["volume"] == 40 and fake["muted"] is False
     finally:
-        globals()["_run_pactl"] = original_pactl
+        ui_volume.run_pactl = original_pactl
 
     if PopupGridLayout is not None and PopupSlider is not None and PopupText is not None:
         flyout_state = {
@@ -7374,13 +4964,16 @@ def _volume_battery_popup_self_test():
             "source_volume": 60,
             "default_sink": "alsa_output.pci-0000_00_1f.3.hdmi-stereo",
             "default_source": "alsa_input.pci-0000_00_1f.3.analog-stereo",
-            "sinks": _parse_short_devices(sinks_text),
-            "sources": _parse_short_devices(sources_text),
+            "sinks": parse_short_devices(sinks_text),
+            "sources": parse_short_devices(sources_text),
             "streams": streams,
         }
-        volume_popup = _build_volume_popup(None, None, flyout_state, {"expanded": True})
+        volume_flyout = VolumeFlyout(None)
+        volume_flyout.holder["expanded"] = True
+        volume_flyout.holder["state"] = flyout_state
+        volume_popup = volume_flyout.build(None)
         assert volume_popup is not None
-        controls = {getattr(c, "name", None): c for c in volume_popup.controls}
+        controls = volume_flyout.holder["controls"]
         assert controls["volume_label"].text == "Volume 40% (muted)"
         assert controls["volume_slider"].value == 40
         assert controls["volume_icon"].text == MUTE_ICON
@@ -7391,8 +4984,10 @@ def _volume_battery_popup_self_test():
         assert controls["app_name_0"].text == "mpv"
         assert controls["app_slider_0"].value == 50
         assert controls["app_slider_1"].value == 40
-        collapsed = _build_volume_popup(None, None, flyout_state)
-        collapsed_names = {getattr(c, "name", None) for c in collapsed.controls}
+        collapsed = VolumeFlyout(None)
+        collapsed.holder["state"] = flyout_state
+        collapsed.build(None)
+        collapsed_names = set(collapsed.holder["controls"])
         assert "app_slider_0" not in collapsed_names
         assert "apps_toggle" in collapsed_names
     if DockWidget is not None:
@@ -7573,14 +5168,18 @@ def _battery_flyout_self_test():
         assert _set_power_mode("turbo", available) is False
 
         if PopupGridLayout is not None and PopupText is not None:
-            holder = {}
+            battery_flyout = BatteryFlyout(None)
             unavailable = {
                 "available": False,
                 "reason": "No power daemon (powerprofilesctl or platform_profile)",
             }
-            popup = _build_battery_popup(None, summary, unavailable, holder)
+            battery_flyout.holder["state"] = {
+                "summary": summary,
+                "power_mode": unavailable,
+            }
+            popup = battery_flyout.build(None)
             assert popup is not None
-            controls = holder["controls"]
+            controls = battery_flyout.holder["controls"]
             assert controls["battery_big_icon"].text == _battery_glyph(
                 summary["percent"]
             )
@@ -7591,270 +5190,86 @@ def _battery_flyout_self_test():
     return True
 
 
-def _gsimplecal_self_test():
-    """Offline assertions for the Clock gsimplecal toggle and float placement."""
-
-    class FakeWin:
-        def __init__(self, wm_class, name="Calendar"):
-            self._wm_class = wm_class
-            self.name = name
-            self.width = 300
-            self.height = 200
-            self.x = 0
-            self.y = 0
-            self.float_x = None
-            self.float_y = None
-            self.can_steal_focus = True
-            self.group = None
-            self.keep_above_calls = []
-            self.bring_to_front_calls = 0
-            self.focus_calls = []
-
-        def get_wm_class(self):
-            return self._wm_class
-
-        def keep_above(self, enable=None):
-            self.keep_above_calls.append(enable)
-
-        def bring_to_front(self):
-            self.bring_to_front_calls += 1
-
-        def focus(self, warp=True):
-            self.focus_calls.append(warp)
-
-    assert _is_gsimplecal_window(FakeWin(("gsimplecal", "GSimpleCal")))
-    assert _is_gsimplecal_window(FakeWin((), name="gsimplecal"))
-    assert not _is_gsimplecal_window(FakeWin(("gsimplecal2",)))
-    assert not _is_gsimplecal_window(FakeWin(("kitty",)))
-    assert not _is_gsimplecal_window(None)
-
-    s0 = SimpleNamespace(x=0, y=0, width=1920, height=1080)
-    s1 = SimpleNamespace(x=1920, y=0, width=1920, height=1080)
-    bar = SimpleNamespace(x=0, y=1042, width=1920, height=38,
-                          screen=s0, widgets=[])
-    clock = SimpleNamespace(bar=bar, offsetx=10, width=100,
-                            screen=s0, name="clock")
-    assert _clock_anchor(clock) == {"bar": bar, "screen": s0, "anchor_x": 60.0}
-    bar.widgets = [clock]
-    s0.bottom = bar
-    assert _find_clock_anchor(s0)["anchor_x"] == 60.0
-    assert _find_clock_anchor(SimpleNamespace()) is None
-
-    qtile = SimpleNamespace(current_screen=s0, windows_map={},
-                            screens=[s0, s1], groups_map={})
-    scheduled = []
-    qtile.call_later = lambda delay, callback, *args: scheduled.append(
-        (delay, callback, args))
-    clock.qtile = qtile
-    group = SimpleNamespace(qtile=qtile, screen=s0)
-    win = FakeWin(("gsimplecal",))
-    globals()["_gsimplecal_anchor"] = _clock_anchor(clock)
-    assert _place_gsimplecal_window(win, qtile, group)
-    assert win.can_steal_focus is False
-    assert (win.x, win.y) == (0, 836)
-    assert (win.float_x, win.float_y) == (0, 836)
-    assert _gsimplecal_anchor is None
-
-    bar1 = SimpleNamespace(x=1920, y=1042, width=1920, height=38,
-                           screen=s1, widgets=[])
-    clock1 = SimpleNamespace(bar=bar1, offsetx=0, width=100,
-                             screen=s1, name="clock", qtile=qtile)
-    group1 = SimpleNamespace(qtile=qtile, screen=s1)
-    win1 = FakeWin(("gsimplecal",))
-    globals()["_gsimplecal_anchor"] = _clock_anchor(clock1)
-    assert _place_gsimplecal_window(win1, qtile, group1)
-    assert (win1.x, win1.y) == (1920, 836)
-    assert (win1.float_x, win1.float_y) == (0, 836)
-
-    bare = SimpleNamespace(x=0, y=0, width=1920, height=1080)
-    win2 = FakeWin(("gsimplecal",))
-    globals()["_gsimplecal_anchor"] = None
-    assert _place_gsimplecal_window(
-        win2, SimpleNamespace(current_screen=bare),
-        SimpleNamespace(qtile=qtile, screen=bare))
-    assert (win2.x, win2.y) == (810, 440)
-
-    # T119: gsimplecal is raised above normal windows and focused exactly
-    # once after the group add, without warping the pointer off the Clock;
-    # every other popup keeps no-focus-steal.
-    class FakeGroup:
-        def __init__(self, qtile, screen):
-            self.qtile = qtile
-            self.screen = screen
-            self.windows = []
-            self.focus_calls = []
-
-        def focus(self, target, warp=True):
-            self.focus_calls.append((target, warp))
-
-    fgroup = FakeGroup(qtile, bare)
-    gwin = FakeWin(("gsimplecal",))
-    gwin.group = fgroup
-    fgroup.windows.append(gwin)
-    scheduled.clear()
-    _on_gsimplecal_group_window_add(fgroup, gwin)
-    assert len(scheduled) == 1, scheduled
-    delay, callback, args = scheduled[0]
-    assert delay == 0
-    # Placement, raise and focus run after group.add(), never inside the hook.
-    assert (gwin.x, gwin.y) == (0, 0)
-    assert gwin.keep_above_calls == [] and gwin.bring_to_front_calls == 0
-    assert callback(*args) is True
-    assert (gwin.x, gwin.y) == (810, 440)
-    assert (gwin.float_x, gwin.float_y) == (810, 440)
-    assert gwin.keep_above_calls == [True]
-    assert gwin.bring_to_front_calls == 1
-    assert fgroup.focus_calls == [(gwin, False)]
-    # Group on a non-current screen: Group.focus() cannot set input focus,
-    # so the popup is focused directly (still no pointer warp).
-    assert gwin.focus_calls == [False]
-    other = FakeWin(("dunst",), name="notification")
-    other.group = fgroup
-    fgroup.windows.append(other)
-    _on_gsimplecal_group_window_add(fgroup, other)
-    assert len(scheduled) == 1, scheduled
-    assert other.keep_above_calls == [] and other.bring_to_front_calls == 0
-    assert fgroup.focus_calls == [(gwin, False)]
-    # Group on the current screen: Group.focus() alone gives input focus.
-    qtile.current_screen = bare
-    fgroup.focus_calls.clear()
-    gwin2 = FakeWin(("gsimplecal",))
-    gwin2.group = fgroup
-    fgroup.windows.append(gwin2)
-    scheduled.clear()
-    _on_gsimplecal_group_window_add(fgroup, gwin2)
-    delay, callback, args = scheduled[0]
-    assert callback(*args) is True
-    assert fgroup.focus_calls == [(gwin2, False)]
-    assert gwin2.focus_calls == []
-    qtile.current_screen = s0
-
-    orig_which = shutil.which
-    orig_spawn = _spawn
-    calls = []
-    try:
-        shutil.which = lambda name: None
-        globals()["_gsimplecal_anchor"] = {"stale": True}
-        assert _toggle_gsimplecal(clock) is False
-        assert _gsimplecal_anchor is None
-        shutil.which = lambda name: "/usr/bin/gsimplecal"
-        globals()["_spawn"] = lambda argv: calls.append(list(argv))
-        assert _toggle_gsimplecal(clock) is True
-        assert calls == [["/usr/bin/gsimplecal"]]
-        assert _gsimplecal_anchor["anchor_x"] == 60.0
-        qtile.windows_map = {1: win}
-        assert _toggle_gsimplecal(clock) is True
-        assert _gsimplecal_anchor is None
-        assert len(calls) == 2
-    finally:
-        shutil.which = orig_which
-        globals()["_spawn"] = orig_spawn
-        globals()["_gsimplecal_anchor"] = None
-    return True
-
-
-def _adaptive_poll_self_test():
-    """Offline assertions for T107 bounded adaptive bar/widget polling."""
+def _auto_hide_self_test():
+    """Offline assertions for event-driven FloatingPillBar auto-hide."""
     defaults = {name: value for name, value, _desc in FloatingPillBar.EXTRA_DEFAULTS}
-    assert defaults["poll_interval"] > 0
-    assert defaults["idle_poll_interval"] >= defaults["poll_interval"]
-    assert defaults["approach_zone"] >= defaults["hot_zone"]
+    assert defaults["auto_hide"] is True
+    for removed in ("poll_interval", "idle_poll_interval", "approach_zone"):
+        assert removed not in defaults
 
     handles = []
 
-    class Handle:
-        def __init__(self, delay, callback):
-            self.delay = float(delay)
-            self.callback = callback
-            self.cancelled = False
+    def call_later(delay, callback):
+        handle = SimpleNamespace(delay=float(delay), callback=callback, cancelled=False)
+        handle.cancel = lambda: setattr(handle, "cancelled", True)
+        handles.append(handle)
+        return handle
 
-        def cancel(self):
-            self.cancelled = True
-
-    pos = [50, 500]
-    screen = SimpleNamespace(x=0, y=0, width=1920, height=1080)
-    qtile = SimpleNamespace(
-        core=SimpleNamespace(get_mouse_position=lambda: tuple(pos)),
-        call_later=lambda delay, callback: handles.append(Handle(delay, callback)) or handles[-1],
-    )
-    actions = []
-    window = SimpleNamespace(
-        hide=lambda: actions.append("hide"),
-        unhide=lambda: actions.append("unhide"),
-    )
+    calls = []
     pill = object.__new__(FloatingPillBar)
-    pill.auto_hide = True
-    pill.hot_zone = defaults["hot_zone"]
-    pill.approach_zone = defaults["approach_zone"]
-    pill.hide_delay = defaults["hide_delay"]
-    pill.poll_interval = defaults["poll_interval"]
-    pill.idle_poll_interval = defaults["idle_poll_interval"]
-    pill.qtile = qtile
-    pill.screen = screen
-    pill.height = 38
-    pill.window = window
-    pill.geometry = lambda: (0, 1042, 1920, 38)
-    pill.set_layer = lambda: None
-    pill.draw = lambda: None
-    pill.widgets = []
-    pill._hidden = False
-    pill._hide_deadline = None
-    pill._poll_fast = True
-    pill._poll_handle = None
-    pill._finalized = False
+    for name, value in defaults.items():
+        setattr(pill, name, value)
+    pill.height, pill.width = 44, 1920
+    pill.x, pill.y = 0, 1042
+    pill.horizontal, pill.size, pill.border_width = True, 44, [0, 0, 0, 0]
+    pill.widgets, pill._has_cursor = [], None
+    pill.qtile = SimpleNamespace(call_later=call_later)
+    pill.window = SimpleNamespace(place=lambda *args: calls.append(("place",) + args))
+    pill.drawer = SimpleNamespace(
+        clear_rect=lambda *args: calls.append(("clear",) + args),
+        draw=lambda *args: calls.append(("flush",) + args),
+    )
+    pill.set_layer = lambda: calls.append(("layer",))
+    pill.draw = lambda: calls.append(("draw",))
+    pill._refresh_poll_widgets = lambda: calls.append(("refresh",))
+    pill._hidden, pill._hide_handle, pill._finalized = False, None, False
 
-    pos[:] = [50, 1060]
-    pill._update_auto_hide()
-    assert pill._poll_fast is True
-    assert pill._poll_delay() == defaults["poll_interval"]
+    pill.process_pointer_leave(0, 0)
+    assert len(handles) == 1 and handles[0].delay == defaults["hide_delay"]
+    pill.process_pointer_enter(0, 0)
+    assert handles[0].cancelled and pill._hide_handle is None
 
-    pos[:] = [50, 500]
-    pill._update_auto_hide()
-    assert pill._hidden is False
-    assert pill._poll_fast is True
-    assert pill._poll_delay() == defaults["poll_interval"]
-    pill._hide_deadline = time.monotonic() - 0.01
-    pill._update_auto_hide()
+    pill.process_pointer_leave(0, 0)
+    handles[-1].callback()
+    height, hot = 44, defaults["hot_zone"]
     assert pill._hidden is True
-    assert "hide" in actions
-    assert pill._poll_fast is False
-    assert pill._poll_delay() == defaults["idle_poll_interval"]
+    hidden_y = 1042 + height - hot
+    assert ("place", 0, hidden_y, 1920, height, 0, None) in calls
+    # The hidden offset leaves only the reveal strip on screen: the window
+    # never extends above the bottom hot zone, and the strip is erased
+    # (clear + flush) so no dock pixels leak while idle.
+    assert hidden_y == pill.y + height - hot
+    assert (pill.y + height) - hidden_y == hot
+    assert ("clear", 0, 0, 1920, hot) in calls
+    assert ("flush", 0, 0, 1920, hot) in calls
+    handled = len(handles)
+    pill.process_pointer_leave(0, 0)
+    assert len(handles) == handled  # a hidden bar does not reschedule
 
-    pos[:] = [50, 1000]
-    pill._update_auto_hide()
-    assert pill._hidden is True
-    assert pill._poll_fast is True
-    assert pill._poll_delay() == defaults["poll_interval"]
-
-    refreshed = []
-    fake_poll = object.__new__(widget_base.InLoopPollText)
-    fake_poll.force_update = lambda: refreshed.append("poll")
-    plain = SimpleNamespace(force_update=lambda: refreshed.append("plain"))
-    pill.widgets = [fake_poll, plain]
-    pos[:] = [50, 1075]
-    pill._update_auto_hide()
+    calls.clear()
+    pill.process_pointer_enter(0, 0)
     assert pill._hidden is False
-    assert "unhide" in actions
-    assert refreshed == ["poll"]
-    assert pill._poll_fast is True
+    assert ("place", 0, 1042, 1920, height, 0, None) in calls
+    assert all(entry in calls for entry in (("layer",), ("refresh",), ("draw",)))
 
-    pos[:] = [50, 500]
-    pill._hidden = True
-    pill._hide_deadline = None
-    pill._poll_fast = False
-    for _ in range(5):
-        pill._schedule_poll(defaults["poll_interval"])
-    assert sum(not handle.cancelled for handle in handles) == 1
-    before = len(handles)
-    pill._poll_tick()
-    assert len(handles) == before + 1
-    assert handles[-1].delay == defaults["idle_poll_interval"]
-
-    old_total = 2 * (1 / 0.08 + 1 / 1.0 + 1 / 10.0 + 1 / 30.0)
-    new_total = 2 * (1 / defaults["idle_poll_interval"] + 1 / 60.0 + 1 / 30.0 + 1 / 60.0)
-    assert new_total < old_total * 0.30
+    reached = []
+    del pill.draw  # drop the instance stub so the real override runs
+    bar_draw, bar_finalize = bar.Bar.draw, bar.Bar.finalize
+    bar.Bar.draw = lambda self: reached.append("draw")
+    bar.Bar.finalize = lambda self: None
+    try:
+        pill._hidden = True
+        pill.draw()
+        assert reached == []
+        pill._hidden = False
+        pill.draw()
+        assert reached == ["draw"]
+        pill._hide_handle = handles[-1]
+        pill.finalize()
+    finally:
+        bar.Bar.draw, bar.Bar.finalize = bar_draw, bar_finalize
+    assert handles[-1].cancelled and pill._hide_handle is None and pill._finalized
     return True
-
 
 def _desktop_layer_self_test():
     """Offline assertions that desktops end below normal windows in the X stack."""
@@ -7959,15 +5374,15 @@ def _task_menu_self_test():
     """Offline assertions for taskbar menus opening upward across monitors."""
     s0 = SimpleNamespace(x=0, y=0, width=1920, height=1080)
     s1 = SimpleNamespace(x=1920, y=0, width=1920, height=1080)
-    bar = SimpleNamespace(x=1920, y=1042, width=1920, height=38, screen=s1)
+    bar = SimpleNamespace(x=1920, y=1042, width=1920, height=44, screen=s1)
     qtile = SimpleNamespace(current_screen=s1)
     assert _task_menu_position(bar, qtile, 3500, 240, 110) == (1460, 926)
     qtile.current_screen = s0
     assert _task_menu_position(bar, qtile, 3500, 240, 110) == (3380, 926)
-    bar = SimpleNamespace(x=0, y=0, width=1920, height=38, screen=s0)
+    bar = SimpleNamespace(x=0, y=0, width=1920, height=44, screen=s0)
     qtile.current_screen = s1
-    assert _task_menu_position(bar, qtile, 100, 240, 110) == (-1920, 44)
-    bar = SimpleNamespace(x=0, y=1042, width=1920, height=38, screen=s0)
+    assert _task_menu_position(bar, qtile, 100, 240, 110) == (-1920, 50)
+    bar = SimpleNamespace(x=0, y=1042, width=1920, height=44, screen=s0)
     qtile.current_screen = s0
     assert _task_menu_position(bar, qtile, 100, 240, 110) == (0, 926)
     return True
@@ -8162,7 +5577,6 @@ def _network_flyout_self_test():
 
 def _flyout_framework_self_test():
     """Offline assertions for the shared Flyout lifecycle (T156/T159)."""
-    global _active_flyout
 
     class _FakePopup:
         _killed = False
@@ -8245,16 +5659,16 @@ def _flyout_framework_self_test():
     assert fake.poll_tick() is True and fake.rebuilds == 1
     # one registry: _close_active_flyout closes and clears whoever is registered
     other = _FakeFlyout()
-    _active_flyout = other
+    ui_flyout._active_flyout = other
     assert _close_active_flyout() is True
-    assert _active_flyout is None and other.popup.killed
+    assert ui_flyout._active_flyout is None and other.popup.killed
     assert _close_active_flyout() is False
     # closing a stale flyout does not clear a newer registry entry
     newer = _FakeFlyout()
-    _active_flyout = newer
+    ui_flyout._active_flyout = newer
     other.close()
-    assert _active_flyout is newer
-    _active_flyout = None
+    assert ui_flyout._active_flyout is newer
+    ui_flyout._active_flyout = None
     return True
 
 
@@ -8270,8 +5684,7 @@ if __name__ == "__main__":
     _battery_flyout_self_test()
     _network_flyout_self_test()
     _flyout_framework_self_test()
-    _gsimplecal_self_test()
-    _adaptive_poll_self_test()
+    _auto_hide_self_test()
     _mouse_spotlight_self_test()
     _screen_ruler_self_test()
     print("config self-test: OK")
