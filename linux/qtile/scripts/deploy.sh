@@ -29,6 +29,7 @@ Mapping (repo -> $HOME):
   configs/kitty/               -> ~/.config/kitty/
   configs/rofi/                -> ~/.config/rofi/
   configs/gtk-3.0/             -> ~/.config/gtk-3.0/
+  configs/gtk-4.0/             -> ~/.config/gtk-4.0/
   configs/lxqt/                -> ~/.config/lxqt/
   configs/fontconfig/          -> ~/.config/fontconfig/
   configs/xprofile             -> ~/.xprofile
@@ -78,6 +79,7 @@ SOURCES=(
   "configs/kitty"
   "configs/rofi"
   "configs/gtk-3.0"
+  "configs/gtk-4.0"
   "configs/lxqt"
   "configs/fontconfig"
   "configs/xprofile"
@@ -99,6 +101,7 @@ TARGETS=(
   ".config/kitty"
   ".config/rofi"
   ".config/gtk-3.0"
+  ".config/gtk-4.0"
   ".config/lxqt"
   ".config/fontconfig"
   ".xprofile"
@@ -161,6 +164,24 @@ for i in "${!SOURCES[@]}"; do
   fi
 done
 
+echo
+# Default handlers (T88): Thorium owns the web, thunar owns directories.
+# xdg-mime/xdg-settings rewrite only the affected keys of mimeapps.list, so
+# unrelated user associations are preserved.
+if command -v xdg-mime >/dev/null 2>&1; then
+  if [ "$MODE" = "apply" ]; then
+    xdg-settings set default-web-browser thorium-browser-avx2.desktop || \
+      echo "warning: xdg-settings could not set the default browser" >&2
+    xdg-mime default text/html thorium-browser-avx2.desktop
+    xdg-mime default thunar.desktop inode/directory
+    echo "mime: http/https/html -> thorium-browser-avx2.desktop, inode/directory -> thunar.desktop"
+  else
+    echo "WOULD set mime: http/https/html -> thorium-browser-avx2.desktop, inode/directory -> thunar.desktop"
+  fi
+else
+  echo "MISSING (skipped): xdg-mime (cannot set default browser/file manager)"
+  missing=$((missing + 1))
+fi
 echo
 shortcut_script="$REPO/scripts/desktop-shortcuts.sh"
 if [ -f "$shortcut_script" ]; then
