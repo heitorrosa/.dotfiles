@@ -2280,6 +2280,109 @@ def gtk_theme_problems(css_path=None, settings_path=None, lxqt_path=None):
     return problems
 
 
+def browser_dark_mode_problems(
+    dock_path=None,
+    config_path=None,
+    deploy_path=None,
+    gtk4_path=None,
+    xprofile_path=None,
+):
+    """T88: Thorium is the only browser launch and the dark-mode leaks stay closed."""
+    problems = []
+    dpath = Path(dock_path) if dock_path else REPO / "dock.py"
+    cpath = Path(config_path) if config_path else REPO / "config.py"
+    shpath = Path(deploy_path) if deploy_path else REPO / "scripts/deploy.sh"
+    gpath = Path(gtk4_path) if gtk4_path else REPO / "configs/gtk-4.0/settings.ini"
+    xpath = Path(xprofile_path) if xprofile_path else REPO / "configs/xprofile"
+
+    dock = _read_source(dpath)
+    if dock is None:
+        problems.append(f"cannot read dock.py: {dpath}")
+    else:
+        browser = None
+        try:
+            spec = importlib.util.spec_from_file_location("checks_dock_t88", dpath)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            browser = next(
+                (s for s in mod.PINNED if isinstance(s, dict) and s.get("id") == "browser"),
+                None,
+            )
+            for app in mod.PINNED:
+                launch = app.get("launch") if isinstance(app, dict) else None
+                if launch and "firefox" in [str(part) for part in launch]:
+                    problems.append(f"pinned {app.get('id')} still launches firefox")
+        except Exception as exc:
+            problems.append(f"cannot import dock.py PINNED: {exc}")
+        if browser is None:
+            problems.append("dock.py PINNED has no browser spec")
+        else:
+            wm = [str(x).lower() for x in browser.get("wm_class") or []]
+            icons = [str(x) for x in browser.get("icons") or []]
+            if browser.get("launch") != ["thorium-browser-avx2"]:
+                problems.append(
+                    f"browser pin launches {browser.get('launch')!r}, not thorium-browser-avx2"
+                )
+            if "thorium" not in wm:
+                problems.append("browser pin wm_class missing thorium")
+            if "firefox" not in wm:
+                problems.append("browser pin wm_class lost the firefox fallback")
+            if browser.get("icon") != "thorium-browser-avx2":
+                problems.append(
+                    f"browser pin icon {browser.get('icon')!r} != thorium-browser-avx2"
+                )
+            if not icons or icons[0] != "thorium-browser-avx2":
+                problems.append("browser pin icons must start with thorium-browser-avx2")
+            if "web-browser" not in icons:
+                problems.append("browser pin icons lost the web-browser fallback")
+        for match in re.finditer(r"(?m)^.*\bspawn\([^)\n]*firefox.*$", dock):
+            line = match.group(0).strip()
+            if not line.startswith("#"):
+                problems.append(f"dock.py still spawns firefox: {line}")
+
+    cfg = _read_source(cpath)
+    if cfg is None:
+        problems.append(f"cannot read config.py: {cpath}")
+    else:
+        if re.search(r"spawn\([^)\n]*firefox", cfg):
+            problems.append("config.py spawns firefox")
+        if not re.search(r'spawn\("xdg-open ', cfg):
+            problems.append("Alt+b must keep launching via xdg-open")
+        for needle in ("gsettings", "color-scheme", "prefer-dark", "gtk-theme", "Adwaita-dark"):
+            if needle not in cfg:
+                problems.append(f"config.py startup hook missing {needle}")
+
+    deploy = _read_source(shpath)
+    if deploy is None:
+        problems.append(f"cannot read deploy.sh: {shpath}")
+    else:
+        for needle in (
+            "configs/gtk-4.0",
+            "xdg-mime",
+            "thorium-browser-avx2.desktop",
+            "thunar.desktop",
+            "inode/directory",
+        ):
+            if needle not in deploy:
+                problems.append(f"deploy.sh missing {needle}")
+
+    gtk4 = _read_source(gpath)
+    if gtk4 is None:
+        problems.append(f"cannot read gtk-4.0 settings.ini: {gpath}")
+    else:
+        if not re.search(r"(?m)^\s*gtk-theme-name\s*=\s*Adwaita-dark\s*$", gtk4):
+            problems.append("gtk-4.0 settings.ini must select Adwaita-dark")
+        if not re.search(r"(?m)^\s*gtk-application-prefer-dark-theme\s*=\s*1\s*$", gtk4):
+            problems.append("gtk-4.0 settings.ini must prefer dark theme")
+
+    xprofile = _read_source(xpath)
+    if xprofile is None:
+        problems.append(f"cannot read xprofile: {xpath}")
+    elif "GTK_THEME=Adwaita-dark" not in xprofile:
+        problems.append("xprofile missing GTK_THEME=Adwaita-dark")
+    return problems
+
+
 def quick_actions_problems(rofi_config_path=None, script_path=None):
     problems = []
     rcpath = Path(rofi_config_path) if rofi_config_path else REPO / "configs/rofi/config.rasi"
@@ -7600,6 +7703,51 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             "gtk.css missing warm token/dialog selector fails",
             any("bg_base" in p for p in prob)
             and any("messagedialog" in p for p in prob),
+        )
+
+    expect(
+        "T88 Thorium browser + dark mode wiring passes",
+        browser_dark_mode_problems() == [],
+    )
+    with tempfile.TemporaryDirectory() as td:
+        dock_src = (REPO / "dock.py").read_text(encoding="utf-8")
+        bad_dock = Path(td) / "dock.py"
+        bad_dock.write_text(
+            dock_src.replace(
+                '"launch": ["thorium-browser-avx2"]', '"launch": ["firefox"]'
+            ),
+            encoding="utf-8",
+        )
+        prob = browser_dark_mode_problems(dock_path=bad_dock)
+        expect(
+            "T88 browser pin back on firefox fails",
+            any("thorium-browser-avx2" in p for p in prob)
+            and any("launches firefox" in p for p in prob),
+        )
+        gtk4_src = (REPO / "configs/gtk-4.0/settings.ini").read_text(encoding="utf-8")
+        bad_gtk4 = Path(td) / "settings.ini"
+        bad_gtk4.write_text(
+            gtk4_src.replace(
+                "gtk-application-prefer-dark-theme=1",
+                "gtk-application-prefer-dark-theme=0",
+            ),
+            encoding="utf-8",
+        )
+        prob = browser_dark_mode_problems(gtk4_path=bad_gtk4)
+        expect(
+            "T88 gtk-4.0 light preference fails",
+            any("prefer dark" in p for p in prob),
+        )
+        deploy_src = (REPO / "scripts/deploy.sh").read_text(encoding="utf-8")
+        bad_deploy = Path(td) / "deploy.sh"
+        bad_deploy.write_text(
+            deploy_src.replace("thunar.desktop", "pcmanfm-qt.desktop"),
+            encoding="utf-8",
+        )
+        prob = browser_dark_mode_problems(deploy_path=bad_deploy)
+        expect(
+            "T88 deploy without thunar directory handler fails",
+            any("thunar.desktop" in p for p in prob),
         )
 
     expect("current rofi quick-actions mode passes", quick_actions_problems() == [])

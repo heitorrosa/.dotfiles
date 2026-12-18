@@ -31,7 +31,7 @@ may be a list or dict of app specs. A spec is either a command string
 dict with keys: ``id``, ``name``, ``launch`` (list or string), ``wm_class``
 (string or list), ``icon``/``icons`` (icon names or absolute paths) and
 ``glyph`` (Nerd Font fallback glyph). Defaults are exported in ``PINNED``:
-Files (thunar), Terminal (kitty), Launcher (rofi) and Browser (firefox).
+Files (thunar), Terminal (kitty), Launcher (rofi) and Browser (Thorium).
 
 Main options and defaults::
 
@@ -222,10 +222,10 @@ PINNED = [
     {
         "id": "browser",
         "name": "Browser",
-        "wm_class": ["firefox", "firefox-esr", "librewolf", "chromium", "google-chrome", "brave-browser"],
-        "launch": ["firefox"],
-        "icon": "firefox",
-        "icons": ["firefox", "firefox-esr", "web-browser", "org.mozilla.firefox"],
+        "wm_class": ["thorium", "firefox", "firefox-esr", "librewolf", "chromium", "google-chrome", "brave-browser"],
+        "launch": ["thorium-browser-avx2"],
+        "icon": "thorium-browser-avx2",
+        "icons": ["thorium-browser-avx2", "thorium", "web-browser", "firefox", "org.mozilla.firefox"],
         "glyph": "\uf269",
     },
 ]
@@ -236,12 +236,14 @@ _GLYPH_RULES = (
     (("terminal", "kitty", "alacritty", "wezterm", "foot", "xterm", "konsole"), "\uf120"),
     (("file", "thunar", "nautilus", "dolphin"), "\uf07c"),
     (("rofi", "dmenu", "wofi", "launcher", "launch", "search"), "\uf002"),
-    (("firefox", "chromium", "chrome", "brave", "browser", "librewolf"), "\uf269"),
+    (("thorium", "firefox", "chromium", "chrome", "brave", "browser", "librewolf"), "\uf269"),
     (("code", "codium", "vscode"), "\uf121"),
     (("spotify",), "\uf1bc"),
     (("volume",), "Vol"),
 )
 _ICON_ALIASES = {
+    "thorium-browser-avx2": ("thorium-browser-avx2", "thorium", "web-browser", "firefox"),
+    "thorium": ("thorium", "thorium-browser-avx2", "web-browser", "firefox"),
     "firefox-esr": ("firefox-esr", "firefox", "web-browser", "org.mozilla.firefox"),
     "firefox": ("firefox", "firefox-esr", "web-browser", "org.mozilla.firefox"),
     "librewolf": ("librewolf", "firefox", "web-browser"),
@@ -3171,6 +3173,12 @@ def _icon_rendering_self_test():
     assert ff and ff[0] == "Firefox", ff
     assert "firefox" in ff and "web-browser" in ff, ff
     assert "firefox-symbolic" in ff, ff
+    th = _icon_candidates("thorium-browser-avx2")
+    assert th and th[0] == "thorium-browser-avx2", th
+    assert "thorium" in th and "web-browser" in th, th
+    browser = next(spec for spec in PINNED if spec.get("id") == "browser")
+    assert browser["launch"] == ["thorium-browser-avx2"], browser
+    assert "thorium" in browser["wm_class"] and "firefox" in browser["wm_class"], browser
     assert _icon_candidates("") == []
     assert _icon_candidates("thing.desktop")[0] == "thing", _icon_candidates("thing.desktop")
 
