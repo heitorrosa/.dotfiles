@@ -31,7 +31,7 @@ may be a list or dict of app specs. A spec is either a command string
 dict with keys: ``id``, ``name``, ``launch`` (list or string), ``wm_class``
 (string or list), ``icon``/``icons`` (icon names or absolute paths) and
 ``glyph`` (Nerd Font fallback glyph). Defaults are exported in ``PINNED``:
-Files (pcmanfm-qt), Terminal (kitty), Launcher (rofi) and Browser (firefox).
+Files (thunar), Terminal (kitty), Launcher (rofi) and Browser (firefox).
 
 Main options and defaults::
 
@@ -195,10 +195,10 @@ PINNED = [
     {
         "id": "files",
         "name": "Files",
-        "wm_class": ["pcmanfm-qt", "pcmanfm"],
-        "launch": ["pcmanfm-qt"],
-        "icon": "system-file-manager",
-        "icons": ["system-file-manager", "folder", "folder-open", "pcmanfm-qt"],
+        "wm_class": ["thunar"],
+        "launch": ["thunar"],
+        "icon": "thunar",
+        "icons": ["thunar", "org.xfce.thunar", "system-file-manager", "folder", "folder-open"],
         "glyph": "\uf07c",
     },
     {
@@ -234,7 +234,7 @@ _SURFACE_CACHE_CAP = 128
 _X11_CONTROL_MASK = 0x0004
 _GLYPH_RULES = (
     (("terminal", "kitty", "alacritty", "wezterm", "foot", "xterm", "konsole"), "\uf120"),
-    (("file", "pcmanfm", "thunar", "nautilus", "dolphin"), "\uf07c"),
+    (("file", "thunar", "nautilus", "dolphin"), "\uf07c"),
     (("rofi", "dmenu", "wofi", "launcher", "launch", "search"), "\uf002"),
     (("firefox", "chromium", "chrome", "brave", "browser", "librewolf"), "\uf269"),
     (("code", "codium", "vscode"), "\uf121"),
@@ -242,8 +242,6 @@ _GLYPH_RULES = (
     (("volume",), "Vol"),
 )
 _ICON_ALIASES = {
-    "pcmanfm-qt": ("pcmanfm-qt", "pcmanfm", "system-file-manager", "folder"),
-    "pcmanfm": ("pcmanfm", "pcmanfm-qt", "system-file-manager", "folder"),
     "firefox-esr": ("firefox-esr", "firefox", "web-browser", "org.mozilla.firefox"),
     "firefox": ("firefox", "firefox-esr", "web-browser", "org.mozilla.firefox"),
     "librewolf": ("librewolf", "firefox", "web-browser"),
@@ -3166,10 +3164,9 @@ def _focus_warp_self_test():
 
 def _icon_rendering_self_test():
     """Offline assertions for icon aliases, .desktop fallback and aspect fit."""
-    cands = _icon_candidates("pcmanfm-qt")
-    assert cands and cands[0] == "pcmanfm-qt", cands
-    assert "pcmanfm" in cands, cands
-    assert "pcmanfm-qt-symbolic" in cands, cands
+    cands = _icon_candidates("thunar")
+    assert cands and cands[0] == "thunar", cands
+    assert "thunar-symbolic" in cands, cands
     ff = _icon_candidates("Firefox")
     assert ff and ff[0] == "Firefox", ff
     assert "firefox" in ff and "web-browser" in ff, ff

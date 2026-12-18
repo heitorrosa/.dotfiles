@@ -1,6 +1,6 @@
 # Operations — daily use, files, CLI, keymap
 
-Target: bare Qtile 0.37.1 X11 session (LightDM), pcmanfm-qt desktop, picom 13, kitty, rofi, dunst, lxqt-config. XFCE removed. Docs snapshot 2026-12-15 (updated through T52–T87: T72 hover PASS, T74 combi launcher, T75c/T76d/T78b/T80/T81 dual-monitor parity, T86 pair normalization/spawn routing/restack); commands marked **verify** need a live Qtile login.
+Target: bare Qtile 0.37.1 X11 session (LightDM), thunar file manager, feh wallpaper, picom 13, kitty, rofi, dunst, lxqt-config. XFCE removed. Docs snapshot 2026-12-15 (updated through T52–T87: T72 hover PASS, T74 combi launcher, T75c/T76d/T78b/T80/T81 dual-monitor parity, T86 pair normalization/spawn routing/restack); commands marked **verify** need a live Qtile login.
 
 ## 1. File and ownership map
 
@@ -14,14 +14,13 @@ Target: bare Qtile 0.37.1 X11 session (LightDM), pcmanfm-qt desktop, picom 13, k
 | `~/.config/qtile/switcher.py` | Alt+Tab thumbnail grid filtered to the current group of the monitor under the pointer including its focused window (T75c; XQueryPointer root coords matched to screens, fallback current screen; `COLS=4`, `MAX_ROWS=3`, 220×132 thumbs, 44 px labels, margin 12); in-RAM PNG thumbnail cache per wid with a 16 MiB cap, 2 s freshness and LRU pruning, last-good fallback on capture failure (T12/T120; the old `/tmp/opencode/qtile-switcher-cache/` disk cache is deleted once at startup) and a 0.15 s capture budget so the popup never appears empty; `Win+Alt+Tab` unions every monitor's current group (`all_monitors=True`); static all-window `TaskView` grid with 12-window cap (`MAX_ITEMS=12`, T24) | Deployed by `scripts/deploy.sh`; Alt+Tab, Win+Alt+Tab and Win+Tab (`Super+Tab`) wired into `config.py` (`task_view`/`task_view_select`/`task_view_commit`/`task_view_cancel`) |
 | `~/.config/qtile/osd.py` | OSD volume/brightness popup (240×76, warm tokens, ~1.5 s auto-close, T25): `show_volume`/`show_brightness` drawn with qtile-extras `PopupRelativeLayout` (the only OSD window; no standalone X11 fallback) | Deployed by `scripts/deploy.sh`; wired in `config.py` to `XF86AudioRaiseVolume`/`XF86AudioLowerVolume`/`XF86AudioMute` and `XF86MonBrightnessUp`/`XF86MonBrightnessDown` (±5 steps; Mute toggles via `pactl` then `wpctl` and refreshes the OSD); volume uses `pactl` then `wpctl`, brightness writes sysfs then `brightnessctl`; `python3 osd.py --self-test` |
 | `~/.config/qtile/scripts/` | Repo helper scripts deployed from `scripts/` (`deploy*.sh`, `verify-config.sh`, `checks.py`, `qtile-probe.py`, `capture.sh`, `visual-smoke.sh`, `desktop-shortcuts.sh`, …) | Keep executable; no blocking calls at config import |
-| `~/.config/pcmanfm-qt/default/settings.conf` | `[Desktop]` `Wallpaper`, `WallpaperMode`, `BgColor`, `DesktopIconSize`, `DesktopShortcuts` | Default profile under bare Qtile. If launching `--profile=lxqt`, use `~/.config/pcmanfm-qt/lxqt/settings.conf` instead (see README note) |
 | `~/.config/picom/picom.conf` | Main picom 13 config (GLX/EGL blur + rounded corners) | Fallback: `~/.config/picom/picom-xrender.conf` (explicit `blur-background=false`, no blur) |
 | `~/.config/rofi/config.rasi` + `~/.config/rofi/scripts/` | Rofi modes `combi,drun,run,files,quick-actions,window,powertoys-run`, combi-modes `powertoys-run,drun,window,files` (`Win+R` runs `rofi -show combi`, T74; `Ctrl+Tab` cycles): `powertoys-run.sh` wraps `quick-actions.sh` (`ROFI_POWERTOYS_COMBI=1`); `quick-actions.sh` handles `= EXPR` safe arithmetic, `?`/`web` DuckDuckGo query, URL open, `> CMD` confirmed shell mode, uuid/hash/base64/service helpers and fd/plocate file search; `files.sh` bounded find search | Warm palette/states (T18/T20/T21/T74); no `rofi-calc`/`rofi-emoji`; `quick-actions` needs `python3` (`xdg-open` for web/URL; install `xdg-utils`) |
 | `~/.config/dunst/dunstrc` | Notification daemon config | Start with `/etc/dunst/dunstrc` as template |
 | `~/.config/lxqt/` | `lxqt.conf` (`__userfile__=true`, Fusion style + warm `[Palette]`, `[Screensaver] lock_command`), GTK `settings.ini`, input settings written by lxqt-config-*, optional `lxqt-powermanagement.conf`. Saved monitor layouts (`lxqt-config-monitor.conf`) are **not** applied at login. | `lxqt-config-appearance` writes config; do not let it spawn a second xsettingsd; T23 palette updates apply to new/restarted apps; monitor layout is owned by `scripts/session-xrandr.sh` (see Monitor layout) |
 | `~/.config/gtk-3.0/` | `settings.ini` GTK fallback theme/font + CSD controls (`gtk-decoration-layout=:minimize,maximize,close`, `gtk-dialogs-use-header=1`, T23), `gtk.css` warm dark GTK3 overrides (T23), and `bookmarks` sidebar places (W17/T10) | Mapped recursively by `scripts/deploy.sh`; `xsettingsd` remains the live single bridge; `gtk.css` loads in new GTK 3 apps |
 | `~/.config/xsettingsd/xsettingsd.conf` | GTK theme/cursor bridge tokens ([VISUAL_SPEC.md](VISUAL_SPEC.md) §3.7) | `xsettingsd` is started once by the Qtile startup hook (single owner; no `xfsettingsd`) |
-| `~/.xprofile` | Export `DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus` if unset, `XDG_SESSION_TYPE=x11`, `QT_QPA_PLATFORMTHEME=lxqt` (and `LANG` if needed); run `scripts/session-xrandr.sh` guarded by `|| true`; then start the heavy daemons `picom`, `dunst` and `pcmanfm-qt --desktop` (each only if installed) | Sourced by `/etc/lightdm/Xsession` before `qtile start`; applies HDMI-2 primary at 0x0 with eDP-1 off; owns the compositor/notification/desktop daemons (the Qtile hook starts only polkit-gnome, xsettingsd and lxqt-config-input) |
+| `~/.xprofile` | Export `DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus` if unset, `XDG_SESSION_TYPE=x11`, `QT_QPA_PLATFORMTHEME=lxqt` (and `LANG` if needed); run `scripts/session-xrandr.sh` guarded by `|| true`; then start the heavy daemons `picom`, `dunst` and the `feh` wallpaper (each only if installed) | Sourced by `/etc/lightdm/Xsession` before `qtile start`; applies HDMI-2 primary at 0x0 with eDP-1 off; owns the compositor/notification/wallpaper daemons (the Qtile hook starts only polkit-gnome, xsettingsd and lxqt-config-input) |
 | `~/.dmrc` | `Session=qtile` (rollback `Session=xfce` only while XFCE exists) | LightDM session selection |
 | `~/.local/bin/` | User helper scripts (acceptance, optional MRU) | Ensure on `PATH` |
 | `~/.local/share/qtile/qtile.log` | Qtile log, also `$XDG_DATA_HOME/qtile/qtile.log` when set | RotatingFileHandler 100000 B, 1 backup |
@@ -65,7 +64,7 @@ qtile cmd-obj -o cmd -f get_groups              # groups/workspace names
 qtile cmd-obj -o root -f status                 # Qtile status
 qtile cmd-obj -o root -f display_kb             # verify actual bindings
 xprop -root _NET_SUPPORTING_WM_CHECK            # WM running / EWMH check
-pgrep -a qtile; pgrep -a picom; pgrep -a pcmanfm-qt; pgrep -a dunst; pgrep -a xsettingsd
+pgrep -a qtile; pgrep -a picom; pgrep -a dunst; pgrep -a xsettingsd
 tail -n 50 ~/.local/share/qtile/qtile.log
 tail -n 50 ~/.cache/picom.log
 journalctl --user -b --no-pager | tail -n 50    # user session services
@@ -148,16 +147,14 @@ Works without `lxqt-session`. Appearance writes `~/.config/lxqt/lxqt.conf` + GTK
 
 **Desktop/file manager:**
 ```bash
-pgrep -a pcmanfm-qt
-pcmanfm-qt --desktop &           # single desktop daemon; started from ~/.xprofile
-pcmanfm-qt /path/to/dir &
-xprop -name pcmanfm-desktop0 WM_CLASS _NET_WM_WINDOW_TYPE   # verify name on host
+pgrep -a thunar
+thunar /path/to/dir &
 ```
 Use `default/settings.conf` unless launching with `--profile=lxqt` (README note). `scripts/desktop-shortcuts.sh` creates standard desktop shortcuts (`file-manager`, `terminal`, `app-launcher`, optional `text-editor`) in `$XDG_DESKTOP_DIR`/user-dirs or `~/Desktop`; `--dry-run` previews, `--force` overwrites differing files, and it never elevates privileges.
 
 ## 6. Startup hook / autostart ownership
 
-`startup_once` in `config.py` launches the remaining session daemons once with `subprocess.Popen(..., start_new_session=True)`: polkit-gnome agent (if present), `xsettingsd` (single GTK bridge owner), plus `lxqt-config-input --load-touchpad` (without lxqt-session autostarts do not reapply; locale writes config only). The heavy daemons `pcmanfm-qt --desktop`, `picom --config ~/.config/picom/picom.conf` and `dunst` are started from `~/.xprofile` instead (each guarded by `command -v`). `lxqt-config-monitor -l` is deliberately absent: display layout is applied once from `~/.xprofile` by `scripts/session-xrandr.sh`. No `xss-lock`/`slock` autostart is launched (removed 2026-12-15 to stop unexpected idle red-screen locks); optional `lxqt-powermanagement` + `lxqt-globalkeysd` only if that path is chosen and its idle lock disabled until a locker is verified. Keep exactly one instance of each; no XFCE components (`xfsettingsd`, `xfce4-notifyd`, `xfconf`, `xfce4-power-manager`, `xflock4`, `xfce4-screensaver` are removed). `lxqt-config` itself is launched on demand.
+`startup_once` in `config.py` launches the remaining session daemons once with `subprocess.Popen(..., start_new_session=True)`: polkit-gnome agent (if present), `xsettingsd` (single GTK bridge owner), plus `lxqt-config-input --load-touchpad` (without lxqt-session autostarts do not reapply; locale writes config only). The heavy daemons `picom --config ~/.config/picom/picom.conf`, `dunst` and the `feh` wallpaper are started from `~/.xprofile` instead (each guarded by `command -v`). `lxqt-config-monitor -l` is deliberately absent: display layout is applied once from `~/.xprofile` by `scripts/session-xrandr.sh`. No `xss-lock`/`slock` autostart is launched (removed 2026-12-15 to stop unexpected idle red-screen locks); optional `lxqt-powermanagement` + `lxqt-globalkeysd` only if that path is chosen and its idle lock disabled until a locker is verified. Keep exactly one instance of each; no XFCE components (`xfsettingsd`, `xfce4-notifyd`, `xfconf`, `xfce4-power-manager`, `xflock4`, `xfce4-screensaver` are removed). `lxqt-config` itself is launched on demand.
 
 ### Monitor layout / laptop panel
 
@@ -187,12 +184,12 @@ The bar network widget (`SysNetwork`) still draws sysfs link state; left-click o
 ```bash
 scripts/deploy.sh                 # show planned backup/copy operations
 scripts/deploy.sh --apply         # back up overwritten targets, then copy
-scripts/deploy-reload.sh --apply  # validate, stop pcmanfm-qt, deploy, reload Qtile, restart helpers
-scripts/deploy-reload.sh --rollback [BACKUP_DIR] --apply  # restore with same stop-before-copy guard
+scripts/deploy-reload.sh --apply  # validate, deploy, reload Qtile, restart helpers
+scripts/deploy-reload.sh --rollback [BACKUP_DIR] --apply  # restore a backup
 ```
 
-- `scripts/deploy.sh` plans **47 tracked files**: 8 modules (`config.py`, `dock.py`, `switcher.py`, `workspaces.py`, `thumbnails.py`, `osd.py`, `mouse_spotlight.py`, `screen_ruler.py`) + the 9-file `ui/` package → `~/.config/qtile/`, 14 scripts from `scripts/` → `~/.config/qtile/scripts/` (skips `__pycache__/`/`*.pyc`), and 16 config files from `configs/{pcmanfm-qt,picom,dunst,kitty,rofi,gtk-3.0,lxqt,fontconfig,xsettingsd}/` → `~/.config/<name>/` plus `configs/xprofile` → `~/.xprofile`. `configs/gtk-3.0/` is mapped recursively (T10). `configs/dmrc` is a manual template and is **never** copied; dry-run reports `47 file(s) planned` (plus any untracked local scripts present) and missing source paths. Backups go to `~/.config/qtile-backups/<timestamp>/`; packages, LightDM, system paths and sudo are never touched.
-- `scripts/deploy-reload.sh` runs `verify-config.sh` and `qtile check` first, stops `pcmanfm-qt` and waits for it before copying so its exit-save cannot overwrite fresh pcmanfm settings (T10), then deploys, reloads Qtile over IPC and restarts running `picom`/`pcmanfm-qt`. Plain `deploy.sh --apply` does not stop pcmanfm; stop it first if deploying manually.
+- `scripts/deploy.sh` plans **48 mapped files**: 8 modules (`config.py`, `dock.py`, `switcher.py`, `workspaces.py`, `thumbnails.py`, `osd.py`, `mouse_spotlight.py`, `screen_ruler.py`) + the 10-file `ui/` package → `~/.config/qtile/`, 15 files from `scripts/` → `~/.config/qtile/scripts/` (skips `__pycache__/`/`*.pyc`), and 15 config files from `configs/{picom,dunst,kitty,rofi,gtk-3.0,lxqt,fontconfig,xsettingsd}/` → `~/.config/<name>/` plus `configs/xprofile` → `~/.xprofile`. `configs/gtk-3.0/` is mapped recursively (T10). `configs/dmrc` is a manual template and is **never** copied; dry-run reports the mapped file count (plus any untracked local scripts present) and missing source paths. Backups go to `~/.config/qtile-backups/<timestamp>/`; packages, LightDM, system paths and sudo are never touched.
+- `scripts/deploy-reload.sh` runs `verify-config.sh` and `qtile check` first, then deploys, reloads Qtile over IPC and restarts running `picom`.
 
 **Harness**:
 

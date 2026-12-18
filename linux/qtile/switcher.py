@@ -762,6 +762,13 @@ class Switcher:
         """Commit a card only when press and release land on the same card."""
         if not self.is_open:
             return False
+        qtile = getattr(self, "qtile", None)
+        if qtile is not None and getattr(qtile, "_drag", None) is not None:
+            # A mod1-drag owns the pointer grab: never swallow its release or
+            # the grab (and workspace switching) stays stuck. Let the core
+            # process_button_release end the drag.
+            self._pressed_index = None
+            return False
         pressed = self._pressed_index
         self._pressed_index = None
         if button != 1:

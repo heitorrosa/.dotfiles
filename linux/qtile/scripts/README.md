@@ -7,15 +7,15 @@ install packages, edit LightDM/`~/.dmrc`, or change system files.
 
 | Script | Purpose |
 |---|---|
-| `deploy.sh` | Dry-run by default; `--apply` copies repo configs/scripts into `$HOME`, backing up overwritten files to `~/.config/qtile-backups/<timestamp>/`. Maps `config.py`/`dock.py`/`switcher.py`/`osd.py` → `~/.config/qtile/`, `scripts/` → `~/.config/qtile/scripts/`, `configs/{pcmanfm-qt,picom,dunst,kitty,rofi,gtk-3.0,lxqt,xsettingsd}/` → `~/.config/<name>/`, `configs/xprofile` → `~/.xprofile`; `configs/dmrc` manual only. |
+| `deploy.sh` | Dry-run by default; `--apply` copies repo configs/scripts into `$HOME`, backing up overwritten files to `~/.config/qtile-backups/<timestamp>/`. Maps `config.py`/`dock.py`/`switcher.py`/`osd.py` → `~/.config/qtile/`, `scripts/` → `~/.config/qtile/scripts/`, `configs/{picom,dunst,kitty,rofi,gtk-3.0,lxqt,xsettingsd}/` → `~/.config/<name>/`, `configs/xprofile` → `~/.xprofile`; `configs/dmrc` manual only. |
 | `verify-config.sh` | Static config checks: `python3 -m py_compile config.py dock.py switcher.py osd.py` (temp pycache), `bash -n` on `scripts/visual-smoke.sh`, `scripts/desktop-shortcuts.sh`, `configs/rofi/scripts/quick-actions.sh`, `configs/rofi/scripts/files.sh`, rofi modes include `quick-actions`, deploy maps `osd.py`, `qtile check` when installed, forbidden legacy-desktop reference scan over `config.py` + `configs/`, kitty/rofi/picom/dunst/gtk `settings.ini` validation, missing companion-file report. |
 | `qtile-acceptance` | Read-only session helper: process counts, key inspection commands, PSS/RSS summary. |
 | `setup-qtile-extras.sh` | Signed AUR build sequence for `qtile-extras` (only AUR package): clone/update, PKGBUILD review, `.SRCINFO` diff, `makepkg --verifysource`, `makepkg -si`. |
 | `qtile-probe.py` | Read-only JSON probe using Qtile IPC (`libqtile`), `xcffib.randr`, and `pgrep`: screens/RandR geometry, groups/screen mapping, windows, bar geometry with mapped/`map_state`, widgets, `battery_widgets`, process counts. Fails cleanly without `DISPLAY`/IPC. |
 | `capture.sh` | Timestamped screenshot via a legacy screenshot helper (may be absent after cleanup; then warns/exits 1 — use `visual-smoke.sh` or another screenshot tool) plus `qtile-probe.py` JSON, `ps` snapshot, and `xprop -root` output into `OUTDIR`. `--window` captures the active window. |
 | `visual-smoke.sh` | Targeted visual-smoke evidence capture (T19): `scripts/visual-smoke.sh OUTDIR [--dry-run]` captures `v5-dock-hover.png`, `v7-rofi.png`, `v9-alt-tab.png`, `v12-dunst.png` and writes `manifest.txt` (TSV status per item; missing tools/states are `SKIP`/`FAIL`, never crashes silently). `--dry-run` prints planned actions/tool availability without touching the session. Needs a running Qtile session plus a screenshot tool and input injection (xdotool or python3 ctypes X11/XTest); cleans up temporary windows, notifications, rofi, pointer and held keys on exit. Does **not** replace T16's V1–V14 measurements. |
-| `desktop-shortcuts.sh` | Creates standard desktop `.desktop` shortcuts (T22) in `$XDG_DESKTOP_DIR`/user-dirs.dirs or `~/Desktop`: `file-manager.desktop` (`pcmanfm-qt`), `terminal.desktop` (`kitty`), `app-launcher.desktop` (`rofi -show drun`), and optional `text-editor.desktop` when mousepad/featherpad/xed/gedit/kate/leafpad/l3afpad/geany is installed. Applies by default; `--dry-run` previews, `--force` replaces differing existing files, otherwise differing existing shortcuts are left untouched. Never elevates privileges. |
-| `deploy-reload.sh` | Validated deploy/reload/rollback: runs `verify-config.sh` + `qtile check`, **stops `pcmanfm-qt` before copying** so its exit save cannot overwrite fresh settings (T10), calls `deploy.sh --apply`, reloads Qtile over IPC, restarts running `picom`/`pcmanfm-qt`. Dry-run default; rollback from latest/selected backup uses the same stop-before-copy guard. |
+| `desktop-shortcuts.sh` | Creates standard desktop `.desktop` shortcuts (T22) in `$XDG_DESKTOP_DIR`/user-dirs.dirs or `~/Desktop`: `file-manager.desktop` (`thunar`), `terminal.desktop` (`kitty`), `app-launcher.desktop` (`rofi -show drun`), and optional `text-editor.desktop` when mousepad/featherpad/xed/gedit/kate/leafpad/l3afpad/geany is installed. Applies by default; `--dry-run` previews, `--force` replaces differing existing files, otherwise differing existing shortcuts are left untouched. Never elevates privileges. |
+| `deploy-reload.sh` | Validated deploy/reload/rollback: runs `verify-config.sh` + `qtile check`, calls `deploy.sh --apply`, reloads Qtile over IPC, restarts running `picom`. Dry-run default; rollback restores the latest/selected backup. |
 | `checks.py` / `run-checks.sh` | Automated acceptance checks emitting `report.json` + `report.md` with evidence paths; exit 1 on failure. Checks `syntax/ipc/processes/screens/groups/battery/font/desktop` plus opt-in `--behavior` (Alt+Tab grid, Win+D, Alt+m, workspace switch, AltSnap desktop/tiled drag). Supports `--self-test`. |
 
 ## Automated harness usage
@@ -65,7 +65,7 @@ and Alt+Tab grid logic without touching the session.
 |---|---|---|
 | `syntax` | always | `verify-config.sh` passes (`py_compile`, `qtile check`, forbidden-reference scan). |
 | `ipc` | live | `qtile cmd-obj -o root -f status` returns `OK` (with retries for reload races). |
-| `processes` | live | Exactly one `qtile`, `picom`, `dunst`, `pcmanfm-qt`, `xsettingsd`. |
+| `processes` | live | Exactly one `qtile`, `picom`, `dunst`, `xsettingsd`. |
 | `screens` | live | Qtile screen count equals RandR monitor count; exactly one 38px bottom bar per screen with matching width/internal window and mapped/`map_state=2` state. |
 | `groups` | live | Group set is exactly `1`..`9` plus `parsec`. |
 | `battery` | live | `upower -d` lists `BAT0`; config uses `SysBattery` (reads sysfs `/sys/class/power_supply/BAT0/{capacity,status}`) and bar `battery_widgets` texts show `BAT n%` (+ ` CHG`/` AC`); no `UPowerWidget` dependency. |
@@ -95,13 +95,12 @@ scripts/deploy.sh --apply    # copies files; backs up existing targets first
 ```
 
 Mapping: `config.py`/`dock.py`/`switcher.py`/`osd.py` → `~/.config/qtile/`; `scripts/` →
-`~/.config/qtile/scripts/`; `configs/{pcmanfm-qt,picom,dunst,kitty,rofi,gtk-3.0,lxqt,xsettingsd}/`
+`~/.config/qtile/scripts/`; `configs/{picom,dunst,kitty,rofi,gtk-3.0,lxqt,xsettingsd}/`
 → `~/.config/<name>/` (including `configs/gtk-3.0/` recursively, T10);
 `configs/xprofile` → `~/.xprofile`. `configs/dmrc` is a manual template for `~/.dmrc` and is
 **not** copied by `deploy.sh`; edit `~/.dmrc` manually per `docs/INSTALL.md` §4.
-Plain `deploy.sh --apply` does not stop `pcmanfm-qt`; use `scripts/deploy-reload.sh --apply`
-(or `--rollback [BACKUP_DIR] --apply`) which stops and waits for `pcmanfm-qt` **before** copying
-so its exit save cannot overwrite fresh pcmanfm settings (T10).
+Use `scripts/deploy-reload.sh --apply` (or `--rollback [BACKUP_DIR] --apply`) for a
+validated live deploy that reloads Qtile and restarts picom.
 - Missing repo sources are reported and skipped (the config tree may be added by
   other work); the script never deletes target files not present in the repo.
 - Backups live at `~/.config/qtile-backups/<timestamp>/<relative target path>`
@@ -146,7 +145,7 @@ scripts/qtile-acceptance
 ```
 
 - Read-only. Prints counts for `qtile`, `picom`, `dunst`, `xss-lock` (expected 0 after
-  T14 removed automatic idle locking), `polkit-gnome`, `xsettingsd`, `pcmanfm-qt` (warns when a
+  T14 removed automatic idle locking), `polkit-gnome`, `xsettingsd` (warns when a
   count is > 1), the key inspection commands to run in the live session, and a per-process
   PSS/RSS summary (reads `/proc/<pid>/smaps_rollup` PSS with `ps` RSS fallback).
 - Does not start/stop processes or touch configs. It is a reporting helper, not
@@ -169,10 +168,8 @@ scripts/setup-qtile-extras.sh
 
 ## Deploy safety, harness and limitations
 
-- `scripts/deploy-reload.sh --apply` is the safe live deploy: validates first, stops
-  `pcmanfm-qt` before copying (T10), reloads Qtile IPC, restarts picom/pcmanfm;
-  `--rollback [BACKUP_DIR] --apply` uses the same guard. Plain `deploy.sh --apply` does not
-  stop `pcmanfm-qt`; stop it manually first or use `deploy-reload.sh`.
+- `scripts/deploy-reload.sh --apply` is the safe live deploy: validates first, reloads
+  Qtile IPC, restarts picom; `--rollback [BACKUP_DIR] --apply` restores a backup.
 - `scripts/verify-config.sh` is the static gate; `scripts/checks.py --self-test` is offline;
   `scripts/run-checks.sh [--behavior]` is live and read-only by default. `scripts/visual-smoke.sh
   OUTDIR [--dry-run]` captures V5/V7/V9/V12 evidence and `manifest.txt`; it needs a running

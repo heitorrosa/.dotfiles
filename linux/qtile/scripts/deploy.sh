@@ -24,7 +24,6 @@ Mapping (repo -> $HOME):
   screen_ruler.py              -> ~/.config/qtile/screen_ruler.py
   ui/                          -> ~/.config/qtile/ui/
   scripts/                     -> ~/.config/qtile/scripts/
-  configs/pcmanfm-qt/          -> ~/.config/pcmanfm-qt/
   configs/picom/               -> ~/.config/picom/
   configs/dunst/               -> ~/.config/dunst/
   configs/kitty/               -> ~/.config/kitty/
@@ -74,7 +73,6 @@ SOURCES=(
   "screen_ruler.py"
   "ui"
   "scripts"
-  "configs/pcmanfm-qt"
   "configs/picom"
   "configs/dunst"
   "configs/kitty"
@@ -96,7 +94,6 @@ TARGETS=(
   ".config/qtile/screen_ruler.py"
   ".config/qtile/ui"
   ".config/qtile/scripts"
-  ".config/pcmanfm-qt"
   ".config/picom"
   ".config/dunst"
   ".config/kitty"

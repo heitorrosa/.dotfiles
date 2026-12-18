@@ -1,40 +1,164 @@
 # dunst 1.13 configuration for Qtile X11
-# Target: ~/.config/dunst/dunstrc
+# Target: ~/.config/dunst/dunstrc (deployed by linux/qtile/scripts/deploy.sh)
 # Single notification owner; do not also run the Qtile Notify widget.
-# Reference palette: warm #261f1a overlays, #d2b48c cream accents, #3b332b border.
-# Native corner_radius matches the picom rounded look; picom also blurs it.
+# Palette: warm #261f1a base, #d2b48c cream accent, #3b332b border.
+# Native corner_radius matches the picom rounded/blurred acrylic look.
+# Every option here exists in dunst 1.13 (checked against /etc/dunst/dunstrc).
 
 [global]
-    font = JetBrainsMono Nerd Font 10
-    width = 340
-    height = (80, 180)
+    ### Placement ###
+    follow = keyboard
+    width = 360
+    height = (76, 220)
     origin = top-right
-    offset = (12, 50)
+    offset = (16, 16)
+    notification_limit = 10
+    indicate_hidden = yes
+    gap_size = 10
+
+    ### Frame ###
     frame_width = 1
     frame_color = "#3b332b"
-    separator_color = frame
-    corner_radius = 12
-    gap_size = 8
+    corner_radius = 14
     padding = 12
-    horizontal_padding = 14
-    icon_position = left
-    max_icon_size = 48
-    format = "<b>%s</b>\n%b"
+    horizontal_padding = 16
+    text_icon_padding = 10
+    highlight = "#d2b48c"
+
+    ### Behaviour ###
+    sort = urgency_descending
+    idle_threshold = 120
+
+    ### Text ###
+    font = JetBrainsMono Nerd Font 10
     markup = full
+    format = "<span size='small' foreground='#a89a8a'>%a</span>\n<span size='large' weight='bold'>%s</span>\n%b"
     alignment = left
+    vertical_alignment = center
+    ellipsize = middle
+    word_wrap = yes
+
+    ### Stacking ###
+    stack_duplicates = true
+    hide_duplicate_count = false
+
+    ### Icons ###
+    icon_position = left
+    icon_corner_radius = 8
+    min_icon_size = 28
+    max_icon_size = 40
+    enable_recursive_icon_lookup = true
+    icon_theme = "Adwaita"
+
+    ### History ###
+    sticky_history = yes
+    history_length = 50
+
+    ### Progress bar (volume/brightness hints get a bar) ###
+    progress_bar = true
+    progress_bar_height = 6
+    progress_bar_frame_width = 1
+    progress_bar_min_width = 120
+    progress_bar_max_width = 320
+    progress_bar_corner_radius = 3
+
+    ### Rules use POSIX ERE ###
+    enable_posix_regex = true
+
+    ### Mouse ###
+    mouse_left_click = close_current
+    mouse_middle_click = do_action, close_current
+    mouse_right_click = context
+
+    ### Context menu picker (dmenu is not installed here; rofi is) ###
+    dmenu = /usr/bin/rofi -dmenu -p dunst:
+
+    ### Keyboard shortcuts ([shortcuts] is deprecated in 1.13; keys live here) ###
+    close = mod4+space
+    close_all = mod4+shift+space
+    history = mod4+grave
+    context = mod4+shift+grave
 
 [urgency_low]
     background = "#261f1ae6"
-    foreground = "#b3aba0"
+    foreground = "#a89a8a"
+    frame_color = "#3b332b"
+    highlight = "#a89a8a"
     timeout = 4
+    default_icon = dialog-information
 
 [urgency_normal]
     background = "#261f1aee"
     foreground = "#f2eee8"
+    frame_color = "#3b332b"
+    highlight = "#d2b48c"
     timeout = 6
+    override_pause_level = 30
+    default_icon = dialog-information
 
 [urgency_critical]
     background = "#3a2624f2"
     foreground = "#f2eee8"
     frame_color = "#d25a4e"
+    highlight = "#d25a4e"
     timeout = 0
+    override_pause_level = 60
+    default_icon = dialog-warning
+
+# Music players (MPRIS clients): stack one tag, show a music icon.
+# No player is installed on this machine, so this rule is untested live.
+[music]
+    appname = "^([Ss]potify|vlc|mpv|[Rr]hythmbox|[Cc]lementine|[Ll]ollypop|[Aa]udacious|[Ee]lisa)$"
+    set_stack_tag = "music"
+    new_icon = "audio-x-generic"
+    format = "♪ %a\n<b>%s</b>\n<i>%b</i>"
+    timeout = 5
+
+# Volume/brightness OSDs from media keys: short-lived, stacked, progress bar
+# is drawn automatically when the sender passes an int:value hint.
+[volume]
+    summary = ".*[Vv]olume.*"
+    set_stack_tag = "volume"
+    timeout = 2
+
+[brightness]
+    summary = ".*[Bb]rightness.*"
+    set_stack_tag = "brightness"
+    timeout = 2
+
+# Screenshots: common capture tools.
+[screenshot]
+    appname = "^(maim|scrot|flameshot|spectacle|grim|swappy)$"
+    new_icon = "camera-photo"
+    timeout = 3
+
+# Battery warnings stay until dismissed.
+[battery-critical]
+    summary = ".*[Bb]attery.*"
+    msg_urgency = "critical"
+    timeout = 0
+
+# Volume at 100% (or any "volume" message containing 100%): pure noise.
+[volume-max]
+    summary = ".*[Vv]olume.*100 ?%.*"
+    skip_display = yes
+    history_ignore = yes
+
+# Chat messages (Discord sends category im.received): stack per app.
+[chat]
+    category = "im.received"
+    set_stack_tag = "chat"
+    timeout = 5
+
+# Downloads: group transfer notifications under one tag.
+[downloads]
+    category = "^transfer\\."
+    set_stack_tag = "downloads"
+    new_icon = "folder-download"
+    timeout = 5
+
+# Low-priority chatter: short-lived, never saved to history.
+[transient]
+    match_transient = yes
+    timeout = 3
+    history_ignore = yes

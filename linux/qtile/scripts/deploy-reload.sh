@@ -14,14 +14,13 @@ usage() {
 Usage:
   scripts/deploy-reload.sh [--apply]
       Dry-run by default: validates config, shows deploy plan.
-      --apply: verify + qtile check, stop running pcmanfm-qt before copying
-               configs, deploy via deploy.sh --apply, reload Qtile via IPC
-               when possible, restart picom and start pcmanfm-qt.
+      --apply: verify + qtile check, deploy via deploy.sh --apply, reload
+               Qtile via IPC when possible, restart picom.
 
   scripts/deploy-reload.sh --rollback [BACKUP_DIR] [--apply]
       Dry-run by default: restore plan from BACKUP_DIR (default: latest
-      ~/.config/qtile-backups/<timestamp>). With --apply, stop pcmanfm-qt,
-      restore files into $HOME, then reload/restart as above.
+      ~/.config/qtile-backups/<timestamp>). With --apply, restore files into
+      $HOME, then reload/restart as above.
 
 Rollback never deletes files added after the backup; it only copies backed-up
 files back to their original paths. Dry-run makes no filesystem or process
@@ -145,45 +144,6 @@ reload_qtile() {
   return 1
 }
 
-PCMAN_WAS_RUNNING=0
-
-stop_pcmanfm_before_copy() {
-  local pids
-  pids="$(pgrep -x pcmanfm-qt 2>/dev/null || true)"
-  if [ -z "$pids" ]; then
-    echo "SKIP: pcmanfm-qt not running; not stopping before copy"
-    return 0
-  fi
-  local pids_flat
-  pids_flat="$(echo "$pids" | tr '\n' ' ' | sed 's/ $//')"
-  PCMAN_WAS_RUNNING=1
-  if [ "$APPLY" -ne 1 ]; then
-    echo "WOULD stop pcmanfm-qt before copying configs (running pids: $pids_flat)"
-    return 0
-  fi
-  if [ -z "${DISPLAY:-}" ]; then
-    echo "SKIP: pcmanfm-qt stop/start needs DISPLAY; leaving daemon untouched"
-    PCMAN_WAS_RUNNING=0
-    return 0
-  fi
-  echo "stopping pcmanfm-qt before copying configs (old pids: $pids_flat)"
-  # shellcheck disable=SC2086
-  kill -TERM $pids 2>/dev/null || true
-  local i alive
-  for i in $(seq 1 50); do
-    alive="$(pgrep -x pcmanfm-qt 2>/dev/null || true)"
-    [ -z "$alive" ] && break
-    sleep 0.1
-  done
-  alive="$(pgrep -x pcmanfm-qt 2>/dev/null || true)"
-  if [ -n "$alive" ]; then
-    echo "deploy-reload.sh: pcmanfm-qt did not exit after SIGTERM (pids: $(echo "$alive" | tr '\n' ' ')); aborting before copy" >&2
-    return 1
-  fi
-  echo "stopped: pcmanfm-qt (settings save complete)"
-  return 0
-}
-
 start_service() {
   local name="$1"
   shift
@@ -263,22 +223,9 @@ restart_service() {
   start_service "$name" "$@"
 }
 
-start_pcmanfm_if_running() {
-  if [ "$PCMAN_WAS_RUNNING" -ne 1 ]; then
-    echo "SKIP: pcmanfm-qt was not running; leaving stopped"
-    return 0
-  fi
-  if [ "$APPLY" -ne 1 ]; then
-    echo "WOULD start pcmanfm-qt --desktop after copy (if DISPLAY is set)"
-    return 0
-  fi
-  start_service pcmanfm-qt pcmanfm-qt --desktop
-}
-
 restart_services() {
   local rc=0
   restart_service picom picom --config "$HOME/.config/picom/picom.conf" || rc=1
-  start_pcmanfm_if_running || rc=1
   return "$rc"
 }
 
@@ -294,13 +241,7 @@ if [ "$ROLLBACK" -eq 1 ]; then
     echo "deploy-reload.sh: backup directory not found: $BAK" >&2
     exit 1
   fi
-  if ! stop_pcmanfm_before_copy; then
-    exit 1
-  fi
   if ! restore_plan_or_apply "$BAK"; then
-    if [ "$APPLY" -eq 1 ]; then
-      start_pcmanfm_if_running || true
-    fi
     exit 1
   fi
   if [ "$APPLY" -eq 1 ]; then
@@ -311,7 +252,6 @@ if [ "$ROLLBACK" -eq 1 ]; then
   fi
   echo "WOULD reload Qtile via IPC (if running)"
   echo "WOULD restart running picom (if DISPLAY is set)"
-  start_pcmanfm_if_running
   echo "Dry run: re-run with --apply to restore from $BAK"
   exit 0
 fi
@@ -321,29 +261,18 @@ if ! run_verify; then
 fi
 echo
 if [ "$APPLY" -eq 0 ]; then
-  echo "== stop pcmanfm-qt before copy =="
-  stop_pcmanfm_before_copy || exit 1
-  echo
   echo "== deploy.sh dry-run =="
   "$SCRIPT_DIR/deploy.sh" || exit 1
   echo
   echo "WOULD reload Qtile via IPC (if running): qtile cmd-obj -o root -f reload_config"
   echo "WOULD restart running picom (if DISPLAY is set)"
-  start_pcmanfm_if_running
   echo "Dry run: re-run with --apply to deploy and reload"
   exit 0
 fi
 
-echo "== stop pcmanfm-qt before copy =="
-if ! stop_pcmanfm_before_copy; then
-  echo "deploy-reload.sh: cannot stop pcmanfm-qt safely; aborting before copy" >&2
-  exit 1
-fi
-echo
 echo "== deploy.sh --apply =="
 if ! "$SCRIPT_DIR/deploy.sh" --apply; then
   echo "deploy-reload.sh: deploy.sh failed" >&2
-  start_pcmanfm_if_running || true
   exit 1
 fi
 rc=0

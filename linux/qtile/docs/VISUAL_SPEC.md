@@ -1,7 +1,7 @@
 # VISUAL_SPEC — Qtile X11 visual target from `rice-references`
 
 Scope: visual reference analysis and concrete styling/settings for the dry Qtile stack
-(Qtile 0.37.1 X11 + qtile-extras 0.37.1 + picom 13 + pcmanfm-qt 2.5.0 + kitty + rofi + dunst +
+(Qtile 0.37.1 X11 + qtile-extras 0.37.1 + picom 13 + thunar + kitty + rofi + dunst +
 lxqt-config). This document proposes values; it does not edit user configs. Updated for W16-W17/T9-T14,
 T18–T25, T41–T57, T80/T75c/T81/T76d/T78b dual-monitor parity (paired workspace groups,
 cursor-monitor Alt+Tab / Win+Alt+Tab union, hardened session-xrandr login layout, per-monitor
@@ -176,11 +176,11 @@ References analyzed (`/home/h/rice-references/`):
 |---|---|
 | UI font | `JetBrainsMono Nerd Font` 10–11 pt (bar/dunst/rofi), reference look ≈ Segoe UI / Inter; accepted Nerd Mono substitution |
 | Terminal font | `JetBrainsMono Nerd Font` 11 pt (installed W17; Noto Sans Mono fallback if absent) |
-| Desktop labels | `JetBrainsMono Nerd Font` 9–10 px (pcmanfm-qt `Font=JetBrainsMono Nerd Font,10`), white `#f2eee8`, label shadow not exposed by settings.conf |
+| Desktop labels | n/a — no desktop icons (thunar does not draw the desktop; `feh` paints the wallpaper only) |
 | Taskbar/bar height | `44 px` bar window, `42 px` centered pill inset `1 px`, radius `18 px`, T48 measured width `1382 px`; padding `6–8 px`; icon size dock `24 px` / TaskList `22 px` (T43) |
 | Launcher | width `640 px` (VISUAL_PARITY canonical), max 4 rows, row height `44–48 px`, search text `15–16 px`, result `13–14 px`, subtitle `10–11 px`; 3 px left stripe/2-line subtitles accepted LIMIT |
 | Bar spacing | widget padding `4–8 px`; separator `1 px` line, `padding=8`; gap between centered icons ≈ `6–10 px` |
-| Desktop icons | `DesktopIconSize=40`; grid spacing not exposed by `settings.conf` (closest default; optional qss/theme tuning) |
+| Desktop icons | none — thunar is the file manager and does not draw a desktop; the old pcmanfm-qt icon LIMIT is historical (T79/T70/T83) |
 | Notification | width `340 px`, padding `12–14 px`, icon `48 px`, radius `12 px` (via picom) |
 
 ## 3. Implementation mapping
@@ -194,13 +194,11 @@ Layouts/windows:
 
 - `layout.Bsp(margin=6, border_width=0)` is the T52 default (`config.py:3182`), with `layout.Columns`
   fallback for resize helpers → **12 px inner gaps** (matching GlazeWM `inner_gap: 12px`); outer edge is 6 px in the current plan (exact 12 px outer needs custom layout/screen padding). Keep `border_width=0` on tiled/floating layouts (no focus ring).
-- Floating rules for pcmanfm-qt desktop and dialogs remain as in the existing config; picom handles
+- Floating rules for dialogs remain as in the existing config; picom handles
   rounding/transparency; do not add Qtile border decorations.
-- The bar is configured with `reserve=False` (W16/T9) and remains visibly mapped; launch
-  `pcmanfm-qt --desktop` after bar creation and verify desktop geometry/shortcut placement on
-  the primary/left monitor with one union `DesktopWindow` (T16/T72 measured; V10 accepted LIMIT
-  T79/T70/T83: all 8 shortcuts primary/left, right icon-free; historical T48: right wallpaper/bar
-  PASS, left 4 icons/right 0 before T70 helper fix).
+- The bar is configured with `reserve=False` (W16/T9) and remains visibly mapped; `feh` paints the
+  wallpaper from `~/.xprofile` and no desktop icon window exists (the old pcmanfm-qt desktop V10
+  LIMIT T79/T70/T83 is historical; T16/T72 measured).
 
 Bar (`libqtile.bar.Bar`):
 
@@ -371,9 +369,6 @@ rules = (
   # Fullscreen video/apps: no effects for performance and correct edges
   { match = "fullscreen";
     blur-background = false; corner-radius = 0; shadow = false; },
-  # File manager: screenshot acrylic look, kept readable
-  { match = "class_i = 'pcmanfm-qt' && window_type != 'desktop'";
-    opacity = 0.90; corner-radius = 12; blur-background = true; shadow = false; },
   # Rofi launcher overlay: warm acrylic rounded panel
   { match = "class_i = 'rofi'";
     opacity = 0.96; corner-radius = 14; blur-background = true; shadow = false; },
@@ -385,9 +380,7 @@ rules = (
 
 - Normal apps default to opaque; kitty uses its own `background_opacity = 0.94` and browser
   windows stay opaque, so no global `opacity-rule` is used (avoids double-dimming and text blur).
-- If `class_i = 'pcmanfm-qt' && window_type != 'desktop'` syntax is rejected by the installed
-  picom, split the match or rely on rule ordering with the desktop rule last; verify with the
-  live config. `class_i` is case-insensitive; check the actual `WM_CLASS` with `xprop`.
+- `class_i` is case-insensitive; check the actual `WM_CLASS` with `xprop` if a rule does not match.
 - Nested `blur: { ... }` and `rules` are supported in picom 13; top-level `blur-*` keys and CLI
   flags remain accepted for compatibility. Validate before enabling autostart.
   If picom fails, fall back to `~/.config/picom/picom-xrender.conf`:
@@ -400,37 +393,23 @@ rules = (
   appear. Keep `unredir-if-possible = false` to avoid rounded-corner/flicker interactions; test
   fullscreen video on the real session.
 
-### 3.3 pcmanfm-qt desktop (`~/.config/pcmanfm-qt/default/settings.conf`)
+### 3.3 Desktop wallpaper (`feh` via `~/.xprofile`)
 
-Under bare Qtile (no `--profile=lxqt`), use the `default` profile; `lxqt/` only if launched with
-`--profile=lxqt`. Suggested `[Desktop]` values:
+There is no desktop icon manager: `thunar` owns the file manager role (Super+E) and does not draw
+the desktop. `~/.xprofile` paints the wallpaper when `feh` is installed:
 
-```ini
-[Desktop]
-Wallpaper=/home/h/.dotfiles/wallpapers/<warm-eva-or-asuka-image>.png
-WallpaperMode=zoom
-BgColor=#1a1714
-DesktopIconSize=40
-DesktopShortcuts=
+```sh
+feh --no-fehbg --bg-fill /home/h/.dotfiles/wallpapers/kaworu.png
 ```
 
 - **Wallpaper:** use a warm amber/cream/red anime image from `/home/h/.dotfiles/wallpapers/`
-  (e.g. an Asuka/EVA image with warm tones). The exact screenshot wallpaper was not identified from
-  the compressed captures; `WallpaperMode=zoom` avoids tiling and keeps crops edge-to-edge.
-  `BgColor=#1a1714` is the fallback behind letterboxing or before wallpaper load.
-- **Icons/labels:** `DesktopIconSize=40` matches the 32–40 px reference icons. pcmanfm-qt does not
-  expose label shadow or icon-grid spacing in `settings.conf`; labels use the Qt font/palette and a
-  dark shadow by default in most LXQt themes. If spacing/contrast needs tuning, handle it via
-  lxqt-config-appearance/Qt palette and leave grid spacing at default rather than adding a custom
-  stylesheet. White labels (`#f2eee8`) with dark shadow; colorful icons (Adwaita or optional
-  Papirus) approximate the reference.
-- **Work area/bar overlap:** Qtile's bottom bar sets an EWMH strut; pcmanfm-qt should place icons
-  inside the remaining work area. Restart `pcmanfm-qt --desktop` after the bar exists; verify with
-  `xprop` / visible icon row that nothing sits under the 44 px bar. Do not enable a second desktop
-  manager; keep one `pcmanfm-qt --desktop` from `startup_once`.
-- **Picom relationship:** desktop window type is excluded from blur/rounding/shadow, so the
-  wallpaper stays sharp and Windows-like desktop icons remain readable. Desktop file manager
-  windows (non-desktop `pcmanfm-qt` windows) get the 0.88-opacity blurred acrylic rule.
+  (kaworu.png in the repo). The exact screenshot wallpaper was not identified from the compressed
+  captures; `--bg-fill` crops to fill each monitor without tiling and `--no-fehbg` avoids writing
+  `~/.fehbg`.
+- **No desktop icons:** the reference desktop-icon look is not reproduced (accepted LIMIT); the
+  old pcmanfm-qt desktop V10 measurement (one union `DesktopWindow`, T79/T70/T83) is historical.
+- **Work area/bar overlap:** Qtile's bottom bar sets an EWMH strut; the wallpaper is unaffected.
+  Do not start a second desktop manager.
 
 ### 3.4 kitty (`~/.config/kitty/kitty.conf`)
 
@@ -603,7 +582,7 @@ element-text { vertical-align: 0.5; }
 
 ### 3.7 lxqt-config, Qt/GTK theme, icons, cursor
 
-- **lxqt-config-appearance (Qt6 apps: pcmanfm-qt, lxqt-config, Qt dialogs):** choose `Fusion` style
+- **lxqt-config-appearance (Qt apps: lxqt-config, Qt dialogs):** choose `Fusion` style
   with a custom dark palette: Window `#1c1916`, WindowText `#f2eee8`, Base `#141210`, AlternateBase
   `#231e1a`, Text `#f2eee8`, Button `#211d19`, ButtonText `#f2eee8`, Highlight `#d2b48c`,
   HighlightedText `#1a1714`, ToolTipBase `#261f1a`, ToolTipText `#f2eee8`, Link `#d2b48c`.
@@ -625,11 +604,9 @@ element-text { vertical-align: 0.5; }
   Adwaita icons; Inter and Papirus icons are not installed. Configs use JetBrainsMono Nerd Font 10/11
   with Noto Sans Mono fallback; do not silently rely on missing fonts—Qtile/kitty fall back to
   available families.
-- **Wallpaper:** repo uses `kaworu.png` with `WallpaperMode=zoom` and `PerScreenWallpaper=true`
-  in pcmanfm-qt settings (W17); T48 V10 verified both monitors' wallpapers pixel-identical outside
-  icons (historical left 4 icons/right 0 before T70 added 4 helper shortcuts; `~/Desktop` then had
-  only 4 files); T70/T72 live: 8 shortcuts primary/left only, right icon-free accepted LIMIT via
-  one union `DesktopWindow` (T79/T70/T83). Avoid
+- **Wallpaper:** `~/.xprofile` runs `feh --no-fehbg --bg-fill .../kaworu.png` (W17/T57); T48 V10
+  historically verified both monitors' wallpapers pixel-identical outside icons (the desktop icon
+  LIMIT is gone with pcmanfm-qt, T79/T70/T83). Avoid
   blue/neutral wallpapers—the warm amber/cream cast shows through acrylic surfaces.
 
 ### 3.8 Windows styling pieces that are not reproducible on Qtile/X11
@@ -639,7 +616,7 @@ element-text { vertical-align: 0.5; }
   surfaces and Qt/rofi/dunst styling.
 - **Windows 11 Snap Layouts, taskbar grouping/flyouts, system tray overflow, Win11 notification
   center, PowerToys Run (action search/web search), Explorer tabs/home:** not available as native
-  Qtile stack features; use Qtile layouts/group, rofi drun, dunst, pcmanfm-qt.
+  Qtile stack features; use Qtile layouts/group, rofi drun, dunst, thunar.
 - **Window titlebars:** Qtile is borderless; reference windows largely hide active borders too.
   Accepting no titlebar matches the visual clean look; if a window needs moving/resizing use
   Qtile's floating drag/resize bindings.
@@ -655,22 +632,22 @@ Source: `/home/h/.dotfiles/windows/.glzr/glazewm/config.yaml` (read-only analysi
 | Inner gap | `inner_gap: '12px'` | Not clearly visible; floating/reference crops | `layout margin=6` → 12 px gap |
 | Outer gap | `outer_gap: 12px` all sides | Screenshots show windows near edges; taskbar full width | Qtile `margin=6` gives 12 px inner / 6 px outer; current plan accepts 6 px outer (exact 12 px outer needs custom layout/screen padding); bar full-width; no extra outer chrome |
 | Focus border | `enabled: false` | No visible focus ring | `border_width=0` on layouts/windows |
-| Window corners | `corner_style: small_rounded` | 8–10 px rounded Explorer/app windows; 14 px overlay | picom `corner-radius = 12` (rofi 14; desktop/bar 0) |
-| Window transparency | `transparency.enabled: false` (focused & others, 95%) | Strong acrylic/blur in Explorer and overlays | picom rules: file manager 0.88 + blur; overlay 0.96 + blur; normal apps opaque; kitty own 0.90 (`kitty.conf`); desktop/bar square |
+| Window corners | `corner_style: small_rounded` | 8–10 px rounded Explorer/app windows; 14 px overlay | picom `corner-radius = 12` (rofi 14; bar 0) |
+| Window transparency | `transparency.enabled: false` (focused & others, 95%) | Strong acrylic/blur in Explorer and overlays | picom rules: overlay 0.96 + blur; normal apps opaque; kitty own 0.90 (`kitty.conf`); bar square |
 | Floating behavior | `floating: centered: true` | Floating Explorer/Spotify centered-ish over desktop | Use Qtile floating layout plus existing float rules; center new floats if configured |
 | Fullscreen | `fullscreen: maximized: true` | Not demonstrated | picom fullscreen rule disables radius/blur/shadow; Qtile fullscreen group behavior |
-| Taskbar | GlazeWM config has none (Windows taskbar outside GlazeWM) | Bottom 38–48 px dark translucent bar, centered icons, right tray/2-line clock | Current: `FloatingPillBar` 44 px transparent window with 42 px centered pill inset 1 px, width min 72% (T48 measured 1382 px), radius 18 px, `#1a1714ee`, `reserve=False`; `PillSpacer` lead/gap markers center `CompactGroupBox` (paired-group dots, T80) + `DockWidget` (T43 open-window icons, `item_width=56`, `icon_size=24`, effective hover 1.45×/100 px/200 ms, T54 screen-group filter, T57 preview clamp/retry, accent underline) + `TaskList` fallback 56 px; right `_volume_widget` (36/22, hover 1.0, `Vol`/`Mute`), two-line `Clock`, `StatusNotifier`, custom `SysBattery` (`BAT n%` + ` CHG`/` AC`), and right-end 12 px `ShowDesktopStrip` (per-monitor Win+D, T76d); taskbar restacked above eligible windows below fullscreen/scratchpad layers (T78b); excluded from picom blur; T16/T48/T72 measured (V8 PASS; V10 accepted primary/left-only LIMIT T79/T70/T83) |
+| Taskbar | GlazeWM config has none (Windows taskbar outside GlazeWM) | Bottom 38–48 px dark translucent bar, centered icons, right tray/2-line clock | Current: `FloatingPillBar` 44 px transparent window with 42 px centered pill inset 1 px, width min 72% (T48 measured 1382 px), radius 18 px, `#1a1714ee`, `reserve=False`; `PillSpacer` lead/gap markers center `CompactGroupBox` (paired-group dots, T80) + `DockWidget` (T43 open-window icons, `item_width=56`, `icon_size=24`, effective hover 1.45×/100 px/200 ms, T54 screen-group filter, T57 preview clamp/retry, accent underline) + `TaskList` fallback 56 px; right `_volume_widget` (36/22, hover 1.0, `Vol`/`Mute`), two-line `Clock`, `StatusNotifier`, custom `SysBattery` (`BAT n%` + ` CHG`/` AC`), and right-end 12 px `ShowDesktopStrip` (per-monitor Win+D, T76d); taskbar restacked above eligible windows below fullscreen/scratchpad layers (T78b); excluded from picom blur; T16/T48/T72 measured (V8 PASS; V10 icon LIMIT historical T79/T70/T83) |
 | Task view (Win+Tab) | Windows OS | Windows 11 all-window thumbnail grid | `switcher.py` `TaskView` static all-window grid incl. current window, max 12 items (4×3), cached thumbnails/icon fallback (T24); wired to `Super+Tab` (`mod4+Tab`) in `config.py` (T30); T75c Alt+Tab MRU filters to the cursor monitor's current group with `Win+Alt+Tab` unioning every monitor's current group while `TaskView` stays all-window |
 | OSD popup | none (DockWidget volume only) | Windows volume/brightness overlay | standalone `osd.py` (T25) 240×76 warm popup, ~1.5 s auto-close, qtile-extras `PopupRelativeLayout` (the only OSD window; no ctypes/libX11 fallback); volume `pactl`→`wpctl`, brightness sysfs (needs `video` group/udev) or `brightnessctl`; wired to `XF86Audio*`/`XF86MonBrightness*` in `config.py` (T30); `python3 osd.py --self-test` |
 | Launcher | PowerToys Run / PowerToys Accents | Warm brown acrylic overlay with rows/icons/subtitles | rofi modes `combi,drun,run,files,quick-actions,window,powertoys-run` (combi-modes `powertoys-run,drun,window,files`) overlay 640 px / radius 14 / 4 lines / warm panel + placeholder/active/urgent states; `quick-actions` `=` safe calculator, `?`/`web` DuckDuckGo, URL open, `> CMD` confirmed shell mode, uuid/hash/base64/service helpers, fd/plocate file search; 3 px stripe + 2-line subtitles + no plugins/web previews accepted LIMIT; T16 V7 PASS (640 px, 4 rows) |
-| Wallpaper/desktop | Not in GlazeWM config | Warm amber/red anime wallpaper, colorful desktop icons | pcmanfm-qt desktop, `kaworu.png` with `WallpaperMode=zoom` and `PerScreenWallpaper=true`, 40 px icons (`DesktopIconSize=40`), shortcuts `Home,Trash,Computer,Network` (W17); T79/T70/T83 accepted V10 LIMIT: all 8 shortcuts (4 pcmanfm-qt + 4 helpers) primary/left only via one union `DesktopWindow`, right icon-free (Windows primary-only; no upstream patch planned) |
+| Wallpaper/desktop | Not in GlazeWM config | Warm amber/red anime wallpaper, colorful desktop icons | `feh --no-fehbg --bg-fill .../kaworu.png` from `~/.xprofile`; no desktop icons (thunar does not draw the desktop; the old pcmanfm-qt V10 LIMIT T79/T70/T83 is historical) |
 | Window transparency discrepancy | Config disables transparency (95% enabled=false) yet screenshots are heavily translucent | Acrylic comes from Windows DWM/Explorer/PowerToys layers, not GlazeWM | Don’t copy `transparency.enabled=false`; use targeted picom opacity rules only where the reference needs acrylic |
 
 Key discrepancy: **GlazeWM config alone would produce opaque, borderless, small-rounded windows
 with 12 px gaps; the acrylic, rounded Explorer and centered warm taskbar in the screenshots are
 Windows 11 shell effects layered on top.** For Qtile, the closest faithful translation is:
 12 px gaps + no focus borders (GlazeWM) **plus** picom dual_kawase/radius/opacity + styled Qtile
-bar/pcmanfm/rofi/dunst (Windows shell effects). Do not blindly copy GlazeWM’s disabled
+bar/thunar/rofi/dunst (Windows shell effects). Do not blindly copy GlazeWM’s disabled
 transparency; do keep its 12 px gaps and borderless look. The old `show_all_in_taskbar: false`,
 `hide_method: cloak` and ignore rules in GlazeWM have no direct visual analog; Qtile DockWidget
 and TaskList fallback show the bar screen's current-group windows only (T54; focused included,
@@ -692,7 +669,7 @@ desktop excluded), while Win+Tab `TaskView` is all-window.
 4. **Picom 13 syntax:** nested `blur: {...}` is preferred and `rules` behavior must be validated
    against the installed picom 13-2; top-level `blur-*` keys remain accepted for compatibility.
    `class_i` names (`rofi`, `dunst`,
-   `pcmanfm-qt`) should be checked with `xprop` in the live session; if a rule does not match,
+   `thunar`) should be checked with `xprop` in the live session; if a rule does not match,
    adjust `WM_CLASS` matches rather than disabling global opacity.
 5. **Rofi 2.1.2 rasi compatibility:** hex-alpha background and some layout properties may differ
    from older rofi theme syntax; validate visually. The selected-row left accent stripe and
@@ -701,19 +678,12 @@ desktop excluded), while Win+Tab `TaskView` is all-window.
    custom script mode (`=` safe Python-ast arithmetic with 200-char/exp-1000/10 000-bit limits,
    `?`/`web` DuckDuckGo, URL and file passthrough; needs `python3`, `xdg-open` for web/URL); no
    plugins/web previews/emoji/unit/date/Everything; T16 V7 PASS.
-6. **pcmanfm-qt desktop limits:** `settings.conf` exposes icon size/wallpaper but not label shadow
-   or icon grid spacing; work-area/bar overlap depends on Qtile setting its strut before
-   pcmanfm-qt starts. Verify desktop icons don’t sit under the bar and no duplicate desktop
-   daemons run. pcmanfm-qt 2.5.0 X11 creates one union `DesktopWindow` (3840×1080) and renders
-   all 8 shortcuts on primary/left only; right monitor icon-free is an accepted V10 LIMIT
-   (T79/T70/T83; Windows screenshots/dotfiles primary-only; Wayland fixes #2206/#2208 not
-   applicable; optional upstream patch not planned).
-7. **Wallpaper:** repo uses `kaworu.png` with `WallpaperMode=zoom`/`PerScreenWallpaper=true`
-   (W17); the exact reference wallpaper is unmatched. T48 V10 verified both monitors' wallpapers
-   pixel-identical outside icons, with historical 4 left/0 right icons (`~/Desktop` then had only
-   4 files before T70 added the 4 helper shortcuts); T70/T72 live measure 8 left/0 right, accepted
-   LIMIT via one union `DesktopWindow` (T79/T70/T83); confirm with the user if a specific image
-   is required.
+6. **Desktop icons:** none — thunar does not draw the desktop and `feh` only paints the wallpaper.
+   The old pcmanfm-qt desktop LIMIT (one union `DesktopWindow` 3840×1080, 8 shortcuts
+   primary/left only, T79/T70/T83) is historical and disappears with the desktop daemon.
+7. **Wallpaper:** `~/.xprofile` runs `feh --no-fehbg --bg-fill .../kaworu.png` (W17/T57); the exact
+   reference wallpaper is unmatched (T48 V10 historically verified both monitors' wallpapers
+   pixel-identical outside icons). Confirm with the user if a specific image is required.
 8. **Semantics vs. reference:** 12 px gaps/floating behavior are inferred from GlazeWM rather than
    clearly measurable in the screenshots; confirm gap preference if the desktop should be denser
    or fully edge-to-edge. The reference is Windows 11; exact DWM acrylic/Mica, Snap Layouts and

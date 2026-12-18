@@ -17,7 +17,6 @@ TARGET_PROCS = (
     "qtile",
     "picom",
     "dunst",
-    "pcmanfm-qt",
     "xsettingsd",
     "xss-lock",
     "polkit-gnome-au",

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # desktop-shortcuts.sh — create standard .desktop shortcuts for the Qtile
-# desktop (pcmanfm-qt file manager, kitty terminal, rofi app launcher).
+# desktop (thunar file manager, kitty terminal, rofi app launcher).
 # Respects $XDG_DESKTOP_DIR (or ~/.config/user-dirs.dirs), defaults to
 # ~/Desktop. Applies by default; --dry-run previews only; existing differing
 # shortcuts are refused unless --force is given. Never elevates privileges.
@@ -11,7 +11,7 @@ usage() {
 Usage: desktop-shortcuts.sh [--dry-run] [--force] [--self-test] [--help]
 
 Create standard .desktop shortcuts on the user's desktop:
-  File Manager (pcmanfm-qt)
+  File Manager (thunar)
   Terminal (kitty)
   App Launcher (rofi -show drun)
   Text Editor (optional; added only when a supported editor is installed)
@@ -169,7 +169,7 @@ add_shortcut() {
 }
 
 add_shortcut "file-manager.desktop" \
-  "$(shortcut_body "File Manager" "pcmanfm-qt" "pcmanfm-qt" "Browse files" "System;FileManager;")"
+  "$(shortcut_body "File Manager" "thunar" "system-file-manager" "Browse files" "System;FileManager;")"
 add_shortcut "terminal.desktop" \
   "$(shortcut_body "Terminal" "kitty" "kitty" "Terminal emulator" "System;TerminalEmulator;")"
 add_shortcut "app-launcher.desktop" \

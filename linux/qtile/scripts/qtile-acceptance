@@ -30,7 +30,7 @@ if [ "${#}" -eq 0 ] || [ "${1:-}" = "summary" ]; then
   }
 
   echo "== Process counts =="
-  for name in qtile picom dunst xss-lock polkit-gnome xsettingsd pcmanfm-qt; do
+  for name in qtile picom dunst xss-lock polkit-gnome xsettingsd; do
     mapfile -t pids < <(proc_pids "$name" | sort -n -u)
     count="${#pids[@]}"
     if [ "$count" -gt 0 ]; then
@@ -58,7 +58,7 @@ EOF
   echo "== PSS/RSS summary =="
   total=0
   metric="PSS"
-  for name in qtile picom dunst xss-lock polkit-gnome xsettingsd pcmanfm-qt; do
+  for name in qtile picom dunst xss-lock polkit-gnome xsettingsd; do
     while IFS= read -r pid; do
       [ -n "$pid" ] || continue
       comm="$(cat "/proc/$pid/comm" 2>/dev/null || ps -o comm= -p "$pid" 2>/dev/null | tr -d ' ')"
@@ -105,7 +105,7 @@ from pathlib import Path
 
 PROCESS_LABELS = (
     "qtile", "picom", "dunst", "xss-lock", "polkit-gnome",
-    "xsettingsd", "pcmanfm-qt",
+    "xsettingsd",
 )
 POLKIT_PATTERN = "polkit-gnome-authentication-agent"
 PSS_WARN_KB = 20 * 1024
@@ -113,7 +113,7 @@ PSS_FAIL_KB = 100 * 1024
 GROWTH_LIMIT_KB_PER_MIN = 20 * 1024
 
 METRIC_ORDER = (
-    "total_pss_kb", "qtile_pss_kb", "picom_pss_kb", "pcmanfm_qt_pss_kb",
+    "total_pss_kb", "qtile_pss_kb", "picom_pss_kb",
     "dunst_pss_kb", "polkit_gnome_pss_kb", "xsettingsd_pss_kb", "xss_lock_pss_kb",
     "total_cpu_pct", "total_wakeups_per_s", "growth_kb_per_min",
     "launch_p95_ms", "alt_tab_p95_ms", "dock_hover_p95_ms",

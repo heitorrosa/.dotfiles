@@ -1,5 +1,5 @@
 """Qtile 0.37.1 X11 config: GlazeWM-style Alt keymap, alternating Bsp layout,
-pcmanfm-qt desktop handling, MRU Alt+Tab, Win+D and standalone startup.
+thunar file manager handling, MRU Alt+Tab, Win+D and standalone startup.
 """
 
 import math
@@ -698,6 +698,52 @@ def _on_setgroup():
         _sync_desktops(qtile)
 
 
+def _pointer_screen(qtile):
+    """Return the screen under the pointer, or None when it is unknown."""
+    try:
+        px, py = qtile.core.get_mouse_position()
+    except Exception:
+        return None
+    for screen in getattr(qtile, "screens", ()) or ():
+        if (
+            screen.x <= px < screen.x + screen.width
+            and screen.y <= py < screen.y + screen.height
+        ):
+            return screen
+    return None
+
+
+def _sync_bars(qtile):
+    """Reconcile bar visibility after startup, reload or screen changes.
+
+    A visible bar hides only on a pointer leave, so a bar the pointer never
+    entered (the other monitor) would stay visible forever; hide it when its
+    screen does not hold the pointer. Fullscreen state is re-applied here too
+    because no float_change fires for windows that were already fullscreen.
+    """
+    if qtile is None:
+        return
+    target = _pointer_screen(qtile)
+    for screen in getattr(qtile, "screens", ()) or ():
+        hovered = target is screen
+        for side in ("top", "bottom", "left", "right"):
+            bar_obj = getattr(screen, side, None)
+            sync = getattr(bar_obj, "_sync_fullscreen", None)
+            if callable(sync):
+                try:
+                    sync()
+                except Exception:
+                    logger.exception("bar fullscreen sync failed")
+            if hovered:
+                continue
+            schedule = getattr(bar_obj, "_schedule_hide", None)
+            if callable(schedule):
+                try:
+                    schedule()
+                except Exception:
+                    logger.exception("bar hide scheduling failed")
+
+
 def _on_config_ready():
     qtile = _current_qtile()
     if qtile is None:
@@ -708,6 +754,7 @@ def _on_config_ready():
             _setup_desktop_window(qtile, win)
     _sync_desktops(qtile)
     _restack_taskbars(qtile)
+    _sync_bars(qtile)
 
 
 @hook.subscribe.startup
@@ -730,6 +777,7 @@ def _on_screens_reconfigured():
         qtile.call_later(0.2, _sync_desktops, qtile)
     except Exception:
         _sync_desktops(qtile)
+    _sync_bars(qtile)
 
 
 @hook.subscribe.group_window_add
@@ -756,7 +804,10 @@ def _on_taskbar_client_managed(win):
 
 @hook.subscribe.focus_change
 def _on_taskbar_focus_change():
-    _restack_taskbars(_current_qtile())
+    qtile = _current_qtile()
+    _restack_taskbars(qtile)
+    # The bar follows the focused window's fullscreen state (T76).
+    _sync_bars(qtile)
 
 
 @hook.subscribe.current_screen_change
@@ -801,7 +852,7 @@ def _spawn(argv):
 
 @hook.subscribe.startup_once
 def _autostart():
-    # Heavy session daemons (picom, dunst, pcmanfm-qt) start from
+    # Heavy session daemons (picom, dunst) start from
     # ~/.xprofile; keep only the fast WM-coupled spawns here.
     if os.path.exists("/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1"):
         _spawn(["/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1"])
@@ -1041,6 +1092,28 @@ def _win_fullscreen(qtile):
     win = _real_window(qtile)
     if win is not None:
         win.toggle_fullscreen()
+
+
+def _detach_fullscreen_from_layout(win):
+    """Free the fullscreen window's tiling slot so the others fill the screen.
+
+    libqtile keeps a fullscreen window in its group's tiled_windows/layouts
+    (Group.mark_floating skips the removal while win.fullscreen), so the
+    remaining tiled windows stay squeezed into the old slot. Removing it here
+    lets them take the whole screen; leaving fullscreen re-adds it through
+    Group.mark_floating(False).
+    """
+    group = getattr(win, "group", None)
+    tiled = getattr(group, "tiled_windows", None)
+    if group is None or tiled is None or win not in tiled:
+        return
+    try:
+        tiled.remove(win)
+        for layout_obj in list(getattr(group, "layouts", ()) or ()):
+            layout_obj.remove(win)
+        group.layout_all()
+    except Exception:
+        logger.exception("freeing the fullscreen layout slot failed")
 
 
 def _window_toggle_minimize(win):
@@ -1298,10 +1371,18 @@ def _switch_workspace(qtile, name):
     )
     if group is None or getattr(group, "screen", None) is screen:
         return
-    if getattr(group, "screen", None) is not None:
-        # Another screen owns this member: never swap groups silently.
+    owner = getattr(group, "screen", None)
+    if owner is not None:
+        # This screen's pair member is mapped on another screen (a missed
+        # normalize, a monitor reconfigure or a window move can strand it).
+        # A keypress only ever moves the screen it was requested on: repairing
+        # the other screen here would re-sync the two monitors (T76). The pair
+        # is normalized at startup and on reconfigure instead.
         logger.warning(
-            "workspace %s member %s is mapped on another screen", base, group.name
+            "workspace %s member %s is mapped on another screen; "
+            "leaving both screens untouched",
+            base,
+            group.name,
         )
         return
     try:
@@ -1977,10 +2058,13 @@ SHOW_DESKTOP_IGNORE_CLASSES = (
 )
 SHOW_DESKTOP_IGNORE_TITLES = (
     "qtile-mouse-spotlight",  # mouse_spotlight.WINDOW_NAME
+    # Picture-in-picture players stay visible over the desktop.
+    "picture-in-picture",
+    "picture in picture",
 )
 SHOW_DESKTOP_POPUP_TYPES = frozenset({
     "dock", "toolbar", "utility", "splash", "menu", "dropdown", "tooltip",
-    "notification", "combo", "dnd",
+    "notification", "combo", "dnd", "dialog",
 })
 
 
@@ -2117,7 +2201,7 @@ def _toggle_show_desktop(qtile, screen=None):
                         setter(prev_group)
                 except Exception:
                     logger.exception("Win+D previous group restore failed")
-        for win, was_floating, geom in saved:
+        for win, was_floating, was_fullscreen, geom in saved:
             try:
                 prev_windows = getattr(prev_group, "windows", None)
                 if prev_windows is not None and win not in prev_windows:
@@ -2125,7 +2209,11 @@ def _toggle_show_desktop(qtile, screen=None):
                 win.minimized = False
                 if getattr(win, "hidden", False):
                     win.unhide()
-                if was_floating:
+                if was_fullscreen:
+                    # Minimizing a fullscreen window dropped it to a tiled
+                    # state; restore fullscreen after the window is back.
+                    win.fullscreen = True
+                elif was_floating:
                     win.floating = True
                     if geom is not None:
                         win.place(*geom, win.borderwidth, win.bordercolor)
@@ -2136,9 +2224,10 @@ def _toggle_show_desktop(qtile, screen=None):
     for win in list(group.windows):
         if _skip_show_desktop(win):
             continue
-        was_floating = bool(win.floating)
+        was_fullscreen = bool(getattr(win, "fullscreen", False))
+        was_floating = bool(win.floating) and not was_fullscreen
         geom = _geom(win) if was_floating else None
-        saved.append((win, was_floating, geom))
+        saved.append((win, was_floating, was_fullscreen, geom))
         try:
             win.minimized = True
         except Exception:
@@ -2219,6 +2308,7 @@ class FloatingPillBar(bar.Bar):
         self._pill_rect = (0, 0, 0, 0)
         self._hidden = False
         self._hide_handle = None
+        self._fullscreen_hidden = False
         self._finalized = False
 
     def _configure(self, qtile, screen, reconfigure=False):
@@ -2519,7 +2609,7 @@ class FloatingPillBar(bar.Bar):
     def process_pointer_enter(self, x, y):
         super().process_pointer_enter(x, y)
         self._cancel_hide()
-        if self._hidden:
+        if self._hidden and not self._fullscreen_active():
             self._reveal_bar()
 
     def process_pointer_leave(self, x, y):
@@ -2580,6 +2670,46 @@ class FloatingPillBar(bar.Bar):
         except Exception:
             logger.debug("FloatingPillBar: redraw after reveal failed", exc_info=True)
 
+    # ------------------------------------------------------------ fullscreen
+    def _fullscreen_active(self):
+        """True when the focused window on this bar's screen is fullscreen.
+
+        Only the focused window counts: an unfocused fullscreen window sits
+        in the normal layer below the focused window, so the bar stays usable
+        (taskbar clicks must work while another window is focused).
+        """
+        screen = getattr(self, "screen", None)
+        group = getattr(screen, "group", None)
+        win = getattr(group, "current_window", None)
+        return bool(getattr(win, "fullscreen", False))
+
+    def _pointer_on_screen(self):
+        """True when the pointer sits on this bar's screen (reveal target)."""
+        qtile = getattr(self, "qtile", None) or _current_qtile(self)
+        if qtile is None:
+            return True
+        target = _pointer_screen(qtile)
+        return target is None or target is self.screen
+
+    def _sync_fullscreen(self):
+        """Hide under a fullscreen window, restore when it leaves.
+
+        A fullscreen window is stacked above the explicitly placed bar, so the
+        bar cannot rely on pointer leave: it must follow the fullscreen state
+        of its screen (float_change hook).
+        """
+        if self._finalized:
+            return
+        if self._fullscreen_active():
+            if not self._hidden:
+                self._cancel_hide()
+                self._hide_bar()
+            self._fullscreen_hidden = self._hidden
+        elif self._fullscreen_hidden:
+            self._fullscreen_hidden = False
+            if self._pointer_on_screen():
+                self._reveal_bar()
+
     def draw(self):
         if self._hidden:
             return
@@ -2590,6 +2720,17 @@ class FloatingPillBar(bar.Bar):
             self._draw_queued = False
             return
         super()._actual_draw()
+
+
+@hook.subscribe.float_change
+def _on_fullscreen_float_change():
+    """Fullscreen changes are float changes: free the layout, reconcile bars."""
+    qtile = _current_qtile()
+    if qtile is not None:
+        for win in list((getattr(qtile, "windows_map", None) or {}).values()):
+            if getattr(win, "fullscreen", False):
+                _detach_fullscreen_from_layout(win)
+    _sync_bars(qtile)
 
 
 def _bar_has_dock(bar):
@@ -3252,7 +3393,7 @@ layouts = [
 ]
 
 # GlazeWM window_rules ignore list (windows/.glzr/glazewm/config.yaml:134-201).
-_GLAZEWM_IGNORE_TITLES = (
+_WINDOW_RULE_IGNORE_TITLES = (
     "Minecraft",
     "Roblox",
     "Task Manager",
@@ -3260,7 +3401,7 @@ _GLAZEWM_IGNORE_TITLES = (
     "LocalSend",
     "WhatsApp",
 )
-_GLAZEWM_IGNORE_PROCESSES = (
+_WINDOW_RULE_IGNORE_PROCESSES = (
     "zebar",
     "cs2",
     "VALORANT-Win64-Shipping",
@@ -3303,14 +3444,20 @@ _GLAZEWM_IGNORE_PROCESSES = (
     "VirtualBoxVM",
     "Spotify",
     "Soundpad",
+    "sober",
+    "org.vinegarhq.Sober",
 )
-_GLAZEWM_PIP_TITLE = re.compile(r"[Pp]icture.in.[Pp]icture")
-_GLAZEWM_PIP_CLASS = re.compile(r"Chrome_WidgetWin_1|MozillaDialogClass")
-_GLAZEWM_POWERTOYS_ACCENT_CLASS = re.compile(
+# Picture-in-picture players: Firefox reports WM_CLASS firefox with title
+# "Picture-in-Picture", Chromium-based browsers "... Picture in picture".
+# Title-only on purpose: Firefox's PiP class is not MozillaDialogClass.
+# mpv's tiny windows carry no stable PiP title/class marker, so they are
+# not matched here.
+_WINDOW_RULE_PIP_TITLE = re.compile(r"(?i)picture[- ]in[- ]picture")
+_POWERTOYS_ACCENT_CLASS = re.compile(
     r"HwndWrapper\[PowerToys\.PowerAccent.*?\]"
 )
-_GLAZEWM_POWERTOYS_PEEK_TITLE = re.compile(r".*? - Peek")
-_GLAZEWM_LIVELY_CLASS = re.compile(r"HwndWrapper")
+_POWERTOYS_PEEK_TITLE = re.compile(r".*? - Peek")
+_LIVELY_CLASS = re.compile(r"HwndWrapper")
 
 
 def _process_key(name):
@@ -3359,7 +3506,7 @@ def _window_process_names(win):
     return names
 
 
-def _glazewm_process_predicate(names):
+def _window_process_predicate(names):
     wanted = frozenset(_process_key(name) for name in names)
 
     def predicate(win):
@@ -3382,43 +3529,64 @@ def _title_matches(win, pattern):
     return isinstance(title, str) and bool(pattern.match(title))
 
 
-_GLAZEWM_PROCESS_MATCH = _glazewm_process_predicate(_GLAZEWM_IGNORE_PROCESSES)
-_GLAZEWM_POWERTOYS_MATCH = _glazewm_process_predicate(("PowerToys",))
-_GLAZEWM_LIVELY_MATCH = _glazewm_process_predicate(("Lively",))
+def _window_rule_pip(win):
+    title = getattr(win, "name", None)
+    return isinstance(title, str) and bool(_WINDOW_RULE_PIP_TITLE.search(title))
 
 
-def _glazewm_powertoys_accent(win):
-    return (_GLAZEWM_POWERTOYS_MATCH(win)
-            and _wm_class_matches(win, _GLAZEWM_POWERTOYS_ACCENT_CLASS))
+_WINDOW_RULE_PROCESS_MATCH = _window_process_predicate(_WINDOW_RULE_IGNORE_PROCESSES)
+_POWERTOYS_MATCH = _window_process_predicate(("PowerToys",))
+_LIVELY_MATCH = _window_process_predicate(("Lively",))
 
 
-def _glazewm_powertoys_peek(win):
-    return (_GLAZEWM_POWERTOYS_MATCH(win)
-            and _title_matches(win, _GLAZEWM_POWERTOYS_PEEK_TITLE))
+def _powertoys_accent(win):
+    return (_POWERTOYS_MATCH(win)
+            and _wm_class_matches(win, _POWERTOYS_ACCENT_CLASS))
 
 
-def _glazewm_lively(win):
-    return (_GLAZEWM_LIVELY_MATCH(win)
-            and _wm_class_matches(win, _GLAZEWM_LIVELY_CLASS))
+def _powertoys_peek(win):
+    return (_POWERTOYS_MATCH(win)
+            and _title_matches(win, _POWERTOYS_PEEK_TITLE))
 
 
-def _glazewm_ignore_float_rules():
-    rules = [Match(title=title) for title in _GLAZEWM_IGNORE_TITLES]
+def _lively(win):
+    return (_LIVELY_MATCH(win)
+            and _wm_class_matches(win, _LIVELY_CLASS))
+
+
+def _window_rule_ignore_float_rules():
+    rules = [Match(title=title) for title in _WINDOW_RULE_IGNORE_TITLES]
     rules.extend([
-        Match(func=_GLAZEWM_PROCESS_MATCH),
-        Match(title=_GLAZEWM_PIP_TITLE, wm_class=_GLAZEWM_PIP_CLASS),
-        Match(func=_glazewm_powertoys_accent),
-        Match(func=_glazewm_powertoys_peek),
-        Match(func=_glazewm_lively),
+        Match(func=_WINDOW_RULE_PROCESS_MATCH),
+        Match(func=_window_rule_pip),
+        Match(func=_powertoys_accent),
+        Match(func=_powertoys_peek),
+        Match(func=_lively),
     ])
     return rules
+
+
+@hook.subscribe.client_managed
+def _on_window_rule_client_managed(win):
+    """Keep PiP players above tiled windows (Qtile has no keep-above rule)."""
+    if not _window_rule_pip(win):
+        return
+    try:
+        win.keep_above()
+    except Exception:
+        logger.exception("PiP keep-above failed")
 
 
 floating_layout = Floating(
     float_rules=[
         *Floating.default_float_rules,
         Match(wm_type="desktop"),
-        *_glazewm_ignore_float_rules(),
+        # Not in Qtile's default_float_rules on this host (which covers
+        # utility/notification/toolbar/splash/dialog): managed popups.
+        Match(wm_type="tooltip"),
+        Match(wm_type="menu"),
+        Match(wm_type="dropdown"),
+        *_window_rule_ignore_float_rules(),
     ],
     no_reposition_rules=[Match(wm_type="desktop")],
     border_width=0,
@@ -3591,7 +3759,7 @@ keys = [
 
     # Applications and launcher.
     Key([mod], "Return", lazy.spawn("kitty")),
-    Key([mod], "e", lazy.spawn("pcmanfm-qt")),
+    Key([mod], "e", lazy.spawn("thunar")),
     Key([mod], "c", lazy.spawn("code")),
     Key([mod], "b", lazy.spawn("xdg-open " + BROWSER_HOME)),
 
@@ -3611,6 +3779,7 @@ keys = [
     _MOUSE_SPOTLIGHT_KEY,  # double-press Alt+Ctrl+Space: pointer spotlight
     _SCREEN_RULER_KEY,  # Win+Ctrl+Shift+M: click-to-measure screen ruler
     Key(["mod4"], "Tab", lazy.function(_task_view)),
+    Key(["mod4"], "d", lazy.function(_toggle_show_desktop)),
     Key(["mod4", "control"], "d", lazy.function(_toggle_show_desktop)),
     Key(["mod4"], "r", lazy.spawn("rofi -show combi")),
     Key(["mod4", "control"], "t", lazy.function(_win_toggle_keep_above)),
@@ -4052,19 +4221,24 @@ def _drag_tiled_self_test():
     return True
 
 
-def _glazewm_bindings_self_test():
+def _window_rules_self_test():
     """Offline assertions for GlazeWM ignore rules/pause and Win+R."""
     class FakeWindow:
-        def __init__(self, title="", wm_class=(), pid=None):
+        def __init__(self, title="", wm_class=(), pid=None, wm_type="normal"):
             self.name = title
             self._wm_class = tuple(wm_class)
             self._pid = pid
+            self._wm_type = wm_type
+            self.kept_above = False
 
         def get_wm_class(self):
             return self._wm_class or None
 
         def get_wm_type(self):
-            return "normal"
+            return self._wm_type
+
+        def keep_above(self, enable=None):
+            self.kept_above = True if enable is None else enable
 
         def get_wm_role(self):
             return None
@@ -4090,20 +4264,32 @@ def _glazewm_bindings_self_test():
     for title in ("Minecraft Launcher", "Calculator Plus", "Task Manager "):
         assert not floats(FakeWindow(title=title)), title
 
-    for process in _GLAZEWM_IGNORE_PROCESSES:
+    for process in _WINDOW_RULE_IGNORE_PROCESSES:
         assert floats(FakeWindow(wm_class=(process,))), process
         assert floats(FakeWindow(wm_class=(process.lower(),))), process
     for process in ("SpotifyHelper", "cs2_extra", "java-helper", "nope"):
         assert not floats(FakeWindow(wm_class=(process,))), process
 
-    assert floats(FakeWindow(
-        title="Picture-in-Picture", wm_class=("Chrome_WidgetWin_1",)))
-    assert floats(FakeWindow(
-        title="picture in picture", wm_class=("MozillaDialogClass",)))
-    assert not floats(FakeWindow(
-        title="Picture-in-Picture", wm_class=("kitty",)))
-    assert not floats(FakeWindow(
-        title="Editor", wm_class=("Chrome_WidgetWin_1",)))
+    assert floats(FakeWindow(title="Picture-in-Picture"))
+    assert floats(FakeWindow(title="picture in picture"))
+    assert floats(FakeWindow(title="YouTube - Picture-in-picture"))
+    assert not floats(FakeWindow(title="Editor"))
+    assert not floats(FakeWindow(title="Picture frame in picture mode"))
+
+    pip_win = FakeWindow(title="Picture-in-Picture")
+    _on_window_rule_client_managed(pip_win)
+    assert pip_win.kept_above
+    plain_win = FakeWindow(title="Editor")
+    _on_window_rule_client_managed(plain_win)
+    assert not plain_win.kept_above
+
+    for process in ("sober", "org.vinegarhq.Sober"):
+        assert process in _WINDOW_RULE_IGNORE_PROCESSES, process
+        assert floats(FakeWindow(wm_class=(process,))), process
+
+    for wm_type in ("tooltip", "utility", "menu", "dropdown", "dialog",
+                    "splash", "notification"):
+        assert floats(FakeWindow(wm_type=wm_type)), wm_type
 
     accent = "HwndWrapper[PowerToys.PowerAccent;1]"
     assert floats(FakeWindow(wm_class=("PowerToys", accent)))
@@ -4153,6 +4339,10 @@ def _glazewm_bindings_self_test():
     show_desktop = find_key(["mod4", "control"], "d").commands[0]
     assert show_desktop.name == "function"
     assert show_desktop._args[0] is _toggle_show_desktop
+    # Win+D (Windows muscle memory) shows the desktop too (T76).
+    show_desktop_win = find_key(["mod4"], "d").commands[0]
+    assert show_desktop_win.name == "function"
+    assert show_desktop_win._args[0] is _toggle_show_desktop
 
     class FakeQtile:
         def __init__(self):
@@ -4263,13 +4453,18 @@ def _workspace_pair_self_test():
             self.set_group_calls = []
 
         def set_group(self, group, save_prev=True, warp=True):
-            assert group.screen in (None, self), "unexpected mapped-group swap"
             old = self.group
+            if group.screen is not None and group.screen is not self:
+                # Same swap as libqtile Screen.set_group: the other screen
+                # takes the group this screen was showing.
+                other = group.screen
+                other.group = old
+                old.screen = other
+            else:
+                old.screen = None
             self.group = group
             self.set_group_calls.append((group.name, save_prev, warp))
             group.screen = self
-            if old is not group:
-                old.screen = None
 
         def focus(self, win, warp=True):
             pass
@@ -4323,6 +4518,18 @@ def _workspace_pair_self_test():
     assert s0.group is g2 and s1.group is g2b, (s0.group.name, s1.group.name)
     assert s0.set_group_calls[-1] == ("2", False, False)
     assert s1.set_group_calls[-1] == ("2b", False, False)
+
+    # A stranded pair member never re-syncs the screens: a switch on one
+    # screen leaves the other screen's group untouched (T76 regression).
+    s0.set_group(g2b, save_prev=False, warp=False)  # strand "2b" on screen 0
+    assert s0.group is g2b and s1.group is g2, (s0.group.name, s1.group.name)
+    stranded_calls = (len(s0.set_group_calls), len(s1.set_group_calls))
+    _switch_workspace(q, "2")  # current screen is s1; its member "2b" is stranded
+    assert s0.group is g2b and s1.group is g2, (s0.group.name, s1.group.name)
+    assert (len(s0.set_group_calls), len(s1.set_group_calls)) == stranded_calls
+    assert g2b.screen is s0 and g2.screen is s1
+    s0.set_group(g2, save_prev=False, warp=False)  # unstrand for the next block
+    assert s0.group is g2 and s1.group is g2b, (s0.group.name, s1.group.name)
 
     # Alt+Shift+N: move the focused window to the current screen's pair
     # member, then switch only that screen.
@@ -4675,10 +4882,11 @@ def _show_desktop_self_test():
     class FakeWindow:
         def __init__(self, name, group, floating=False, wm_type="normal",
                      kept_above=False, width=400, height=300, hidden=False,
-                     wm_class=(), override_redirect=False):
+                     wm_class=(), override_redirect=False, fullscreen=False):
             self.name = name
             self.group = group
             self.floating = floating
+            self.fullscreen = fullscreen
             self.minimized = False
             self.hidden = hidden
             self.wm_type = wm_type
@@ -4832,7 +5040,9 @@ def _show_desktop_self_test():
         wpopup = FakeWindow("popup", g_ignore, wm_type="notification")
         wor = FakeWindow("or", g_ignore, override_redirect=True)
         wtitle = FakeWindow("qtile-mouse-spotlight", g_ignore)
-        skipped = [wtopmost, wpopup, wor, wtitle]
+        wpip = FakeWindow("Picture-in-Picture", g_ignore)
+        wpip2 = FakeWindow("YouTube - Picture in picture", g_ignore)
+        skipped = [wtopmost, wpopup, wor, wtitle, wpip, wpip2]
         g_ignore.windows.extend([wnormal] + skipped)
         set_cursor(3900, 500)
         _toggle_show_desktop(q)
@@ -4841,6 +5051,20 @@ def _show_desktop_self_test():
         _toggle_show_desktop(q)
         assert not wnormal.minimized
         assert not any(w.minimized or w.place_calls for w in skipped)
+
+        # A fullscreen window comes back fullscreen, not tiled or re-placed.
+        g_fs = FakeGroup("fs")
+        s_fs = FakeScreen(3, 5760, 1920, g_fs)
+        q.screens.append(s_fs)
+        wfs = FakeWindow("full", g_fs, fullscreen=True)
+        g_fs.windows.append(wfs)
+        set_cursor(5800, 500)
+        _toggle_show_desktop(q)
+        assert wfs.minimized
+        _toggle_show_desktop(q)
+        assert not wfs.minimized and wfs.fullscreen is True, wfs.fullscreen
+        assert not wfs.place_calls, wfs.place_calls
+        q.screens.remove(s_fs)
         q.screens.remove(s_ignore)
     finally:
         _show_desktop.clear()
@@ -5269,6 +5493,63 @@ def _auto_hide_self_test():
     finally:
         bar.Bar.draw, bar.Bar.finalize = bar_draw, bar_finalize
     assert handles[-1].cancelled and pill._hide_handle is None and pill._finalized
+
+    # T76: only the FOCUSED window drives the fullscreen hide; an unfocused
+    # fullscreen window (behind the focused app) keeps the bar clickable.
+    full_win = SimpleNamespace(fullscreen=True)
+    other_win = SimpleNamespace(fullscreen=False)
+    group = SimpleNamespace(windows=[full_win, other_win], current_window=other_win)
+    pill.screen = SimpleNamespace(group=group)
+    assert pill._fullscreen_active() is False
+    group.current_window = full_win
+    assert pill._fullscreen_active() is True
+    actions = []
+    pill._finalized = False
+    pill._hidden = False
+    pill._fullscreen_hidden = False
+    pill._cancel_hide = lambda: actions.append("cancel")
+    pill._hide_bar = lambda: (setattr(pill, "_hidden", True), actions.append("hide"))
+    pill._reveal_bar = lambda: (setattr(pill, "_hidden", False), actions.append("reveal"))
+    pill._sync_fullscreen()
+    assert pill._hidden is True and pill._fullscreen_hidden is True, actions
+    group.current_window = other_win
+    pill._sync_fullscreen()
+    assert pill._hidden is False and pill._fullscreen_hidden is False, actions
+    return True
+
+
+def _fullscreen_layout_self_test():
+    """Offline assertions that a fullscreen window frees its tiling slot."""
+    a, b, c = SimpleNamespace(name="a"), SimpleNamespace(name="b"), SimpleNamespace(name="c")
+
+    class FakeLayout:
+        def __init__(self, clients):
+            self.clients = list(clients)
+            self.removed = []
+
+        def remove(self, win):
+            self.removed.append(win)
+            if win in self.clients:
+                self.clients.remove(win)
+
+    layout_obj = FakeLayout([a, b])
+    group = SimpleNamespace(
+        tiled_windows=[a, b],
+        layouts=[layout_obj],
+        layout_all_calls=0,
+    )
+    group.layout_all = lambda: setattr(group, "layout_all_calls", group.layout_all_calls + 1)
+    a.group = group
+    _detach_fullscreen_from_layout(a)
+    assert group.tiled_windows == [b], group.tiled_windows
+    assert layout_obj.clients == [b], layout_obj.clients
+    assert group.layout_all_calls == 1
+    # Idempotent: an already detached (or floating) window is left alone.
+    _detach_fullscreen_from_layout(a)
+    assert group.layout_all_calls == 1
+    c.group = group
+    _detach_fullscreen_from_layout(c)
+    assert group.layout_all_calls == 1
     return True
 
 def _desktop_layer_self_test():
@@ -5674,7 +5955,7 @@ def _flyout_framework_self_test():
 
 if __name__ == "__main__":
     _drag_tiled_self_test()
-    _glazewm_bindings_self_test()
+    _window_rules_self_test()
     _tasklist_fallback_self_test()
     _workspace_pair_self_test()
     _show_desktop_self_test()
@@ -5685,6 +5966,7 @@ if __name__ == "__main__":
     _network_flyout_self_test()
     _flyout_framework_self_test()
     _auto_hide_self_test()
+    _fullscreen_layout_self_test()
     _mouse_spotlight_self_test()
     _screen_ruler_self_test()
     print("config self-test: OK")

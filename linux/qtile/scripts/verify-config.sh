@@ -185,7 +185,7 @@ if [ -f "$CONFIG" ]; then
 fi
 
 # 3. Forbidden legacy desktop references in active config tree
-PATTERN='xfce|xfsettingsd|xfwm4|xfdesktop|xfconf|xflock4|tumbler|thunar'
+PATTERN='xfce|xfsettingsd|xfwm4|xfdesktop|xfconf|xflock4|tumbler'
 targets=()
 [ -f "$CONFIG" ] && targets+=("$CONFIG")
 [ -d "$REPO_ROOT/configs" ] && targets+=("$REPO_ROOT/configs")
@@ -490,7 +490,6 @@ fi
 
 # 5. Companion files (expected repo layout; missing files are reported)
 required_companions=(
-  "configs/pcmanfm-qt/default/settings.conf"
   "configs/picom/picom.conf"
   "configs/dunst/dunstrc"
   "configs/xsettingsd/xsettingsd.conf"

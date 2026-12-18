@@ -1,6 +1,6 @@
 # XFCE Cleanup Runbook — Full Removal After Qtile Is Proven
 
-2026-12-15 decision: remove XFCE completely (no XFCE fallback session, no XFCE daemons). Keep LightDM + `lightdm-gtk-greeter`, polkit/dbus/portals, Xorg/mesa/input, audio, network, fonts, `qtile`, `qtile-extras`, `kitty`, `picom`, `pcmanfm-qt`, `lxqt-config` and the lean replacements verified in [INSTALL.md](./INSTALL.md).
+2026-12-15 decision: remove XFCE completely (no XFCE fallback session, no XFCE daemons). Keep LightDM + `lightdm-gtk-greeter`, polkit/dbus/portals, Xorg/mesa/input, audio, network, fonts, `qtile`, `qtile-extras`, `kitty`, `picom`, `thunar`, `lxqt-config` and the lean replacements verified in [INSTALL.md](./INSTALL.md).
 
 **Do not start this runbook until** all of INSTALL.md Phase C actions pass in a real Qtile login and `/usr/share/xsessions/qtile.desktop` is present. Once `xfce4-session`/`xfwm4`/`xfdesktop` are removed, LightDM has no XFCE fallback; recovery is a TTY, the saved package/config backups, and a live USB. Keep a live Arch USB and working TTY access throughout. Host package state was not inspectable from the drafting sandbox; every command is verify-on-host.
 
@@ -20,7 +20,7 @@ cat ~/.dmrc
 
 # Critical packages and their reverse dependencies — must not be removed
 pacman -Q lightdm lightdm-gtk-greeter polkit polkit-gnome dbus \
-  xdg-desktop-portal-gtk qtile qtile-extras kitty picom pcmanfm-qt lxqt-config
+  xdg-desktop-portal-gtk qtile qtile-extras kitty picom thunar lxqt-config
 pacman -Qi lightdm lightdm-gtk-greeter polkit polkit-gnome dbus \
   xdg-desktop-portal-gtk | grep -E '^(Name|Version|Depends On|Required By)'
 ```
@@ -28,7 +28,7 @@ pacman -Qi lightdm lightdm-gtk-greeter polkit polkit-gnome dbus \
 Pass conditions:
 - Qtile is the current session (`.dmrc` has `Session=qtile`; LightDM greeter shows Qtile). If `.dmrc` was rewritten by the greeter, fix it and re-login before cleanup.
 - `lightdm` and `lightdm-gtk-greeter` are installed and no installed XFCE package is required by either (the 2026-12-15 check found greeter depends on gtk3 + lightdm only; recheck with `pacman -Qi` and `pactree -r <pkg>` on the host).
-- `qtile`, `qtile-extras`, `kitty`, `picom`, `pcmanfm-qt`, `lxqt-config` all answer with installed versions.
+- `qtile`, `qtile-extras`, `kitty`, `picom`, `thunar`, `lxqt-config` all answer with installed versions.
 - User `h` is in `video` if brightnessctl is used; all replacement apps from INSTALL.md §5 are installed and working.
 
 ### Backup and TTY rescue drill
@@ -74,8 +74,8 @@ while read -r p; do
 done < "$BK/xfce-remove-candidates.txt"
 ```
 
-- If any **retained** package requires a candidate (especially `lightdm-gtk-greeter`, `qtile`, `picom`, `pcmanfm-qt`, `lxqt-config`, `polkit*`, `dbus`, portals, Xorg/mesa, fonts, network, audio, Qt6/libfm-qt/breeze), do **not** remove that candidate; drop it from the list and record why.
-- Keep mandatory packages out of the removal list explicitly: `lightdm`, `lightdm-gtk-greeter`, `polkit`, `polkit-gnome`, `dbus`, `xdg-desktop-portal-gtk`, Xorg/mesa/input, pipewire/pulseaudio, network, fonts, `qtile`, `qtile-extras`, `kitty`, `picom`, `pcmanfm-qt`, `lxqt-config`, and shared runtime deps.
+- If any **retained** package requires a candidate (especially `lightdm-gtk-greeter`, `qtile`, `picom`, `thunar`, `lxqt-config`, `polkit*`, `dbus`, portals, Xorg/mesa, fonts, network, audio, Qt6/libfm-qt/breeze), do **not** remove that candidate; drop it from the list and record why.
+- Keep mandatory packages out of the removal list explicitly: `lightdm`, `lightdm-gtk-greeter`, `polkit`, `polkit-gnome`, `dbus`, `xdg-desktop-portal-gtk`, Xorg/mesa/input, pipewire/pulseaudio, network, fonts, `qtile`, `qtile-extras`, `kitty`, `picom`, `thunar`, `lxqt-config`, and shared runtime deps.
 - Trim the candidate file to the reviewed final set and save both:
 
 ```bash
@@ -92,7 +92,7 @@ printf '%s\n' "${REMOVE[@]}"
 pacman -Rns --print "${REMOVE[@]}"     # verify on host: confirm --print is supported for -R; do not use --noconfirm
 ```
 
-Read the entire target list and abort if any protected package, LightDM/greeter, polkit/dbus/portals, Xorg/mesa, fonts, network, audio, Qtile/kitty/picom/pcmanfm-qt/lxqt-config, or required shared Qt6/breeze/libfm-qt package appears. Never use `-Rsc`, `-Rdd`, `--noconfirm`, or an unreviewed cascade removal. If `--print` is unavailable on the host's pacman, do not run removal blind: review `pacman -Qi` reverse deps for every target and list them with `pacman -Rns --print` equivalent manually; stop if unsure.
+Read the entire target list and abort if any protected package, LightDM/greeter, polkit/dbus/portals, Xorg/mesa, fonts, network, audio, Qtile/kitty/picom/thunar/lxqt-config, or required shared Qt6/breeze/libfm-qt package appears. Never use `-Rsc`, `-Rdd`, `--noconfirm`, or an unreviewed cascade removal. If `--print` is unavailable on the host's pacman, do not run removal blind: review `pacman -Qi` reverse deps for every target and list them with `pacman -Rns --print` equivalent manually; stop if unsure.
 
 ## 3. Execute the cleanup (Phase E)
 
@@ -126,14 +126,14 @@ Backups already exist in `$BK`; remove only active references, not the backups:
 ```bash
 # see what references XFCE in retained config locations
 grep -rilE 'xfce|xfwm4|xfdesktop|xfsettingsd|xfconf|xfce4-panel|xfce4-session|xfce4-notifyd|xfce4-power-manager|xfce4-screensaver|xfce4-terminal|xfce4-screenshooter|xfce4-clipman|xflock4|tumbler|thunar' \
-  ~/.config/qtile ~/.config/pcmanfm-qt ~/.config/autostart ~/.config/lxqt ~/.xprofile 2>/dev/null || true
+  ~/.config/qtile ~/.config/autostart ~/.config/lxqt ~/.xprofile 2>/dev/null || true
 ```
 
 - Move `~/.config/xfce4` aside or remove it after the backup (e.g. `mv ~/.config/xfce4 "$BK/xfce4.active"`); do not delete `$BK/xfce4`.
 - Move any XFCE `.desktop` entries from `~/.config/autostart` into `$BK/autostart-removed/`; leave non-XFCE entries (picom/dunst) untouched. Remove any legacy xss-lock/slock autostart entry; no automatic idle locker is started by default.
 - Remove/empty `~/.cache/sessions` XFCE session files after the backup; `~/.dmrc` remains `Session=qtile`.
-- Edit the repo templates — `config.py`, `dock.py`, `switcher.py`, `workspaces.py`, `thumbnails.py`, `osd.py`, `ui/`, `configs/gtk-3.0/`, `configs/rofi/` (including `scripts/`), `scripts/`, and the other mapped `configs/` — to drop `xfce4-terminal`, xfce4-notifyd/power-manager/screensaver, `xflock4`, `xfconf-query`, `xfsettingsd`, and thunar references. Replace with kitty, dunst, no automatic idle locker (do not add xss-lock/slock to `startup_once`; `Super+L` spawns `light-locker-command -l` but is inert without a locker), lxqt-config, pcmanfm-qt per INSTALL.md; optional lxqt-powermanagement path only with a verified locker and `enableIdlenessWatcher=false` (repo `configs/lxqt/lxqt.conf` leaves `[Screensaver] lock_command` unset). Keep historical cleanup notes in `docs/`, not `configs/`, because `scripts/verify-config.sh` scans `config.py` and the whole `configs/` tree (including `configs/README.md`).
-- Deploy from the repo with `scripts/deploy.sh` (dry-run default; plans 47 files: 8 modules + 9 `ui/` files + 14 scripts + 16 configs including `xprofile`, mapping `configs/gtk-3.0/` and `configs/rofi/scripts/` recursively; `configs/dmrc` is manual only) or `scripts/deploy-reload.sh --apply` (runs `verify-config.sh` + `qtile check`, stops `pcmanfm-qt` before copying, reloads Qtile; `--rollback [BACKUP_DIR] --apply` restores with the same guard). `--apply` backups go to `~/.config/qtile-backups/<timestamp>/`.
+- Edit the repo templates — `config.py`, `dock.py`, `switcher.py`, `workspaces.py`, `thumbnails.py`, `osd.py`, `ui/`, `configs/gtk-3.0/`, `configs/rofi/` (including `scripts/`), `scripts/`, and the other mapped `configs/` — to drop `xfce4-terminal`, xfce4-notifyd/power-manager/screensaver, `xflock4`, `xfconf-query`, `xfsettingsd`, and thunar references. Replace with kitty, dunst, no automatic idle locker (do not add xss-lock/slock to `startup_once`; `Super+L` spawns `light-locker-command -l` but is inert without a locker), lxqt-config, thunar per INSTALL.md; optional lxqt-powermanagement path only with a verified locker and `enableIdlenessWatcher=false` (repo `configs/lxqt/lxqt.conf` leaves `[Screensaver] lock_command` unset). Keep historical cleanup notes in `docs/`, not `configs/`, because `scripts/verify-config.sh` scans `config.py` and the whole `configs/` tree (including `configs/README.md`).
+- Deploy from the repo with `scripts/deploy.sh` (dry-run default; plans 48 files: 8 modules + 10 `ui/` files + 15 scripts + 15 configs including `xprofile`, mapping `configs/gtk-3.0/` and `configs/rofi/scripts/` recursively; `configs/dmrc` is manual only) or `scripts/deploy-reload.sh --apply` (runs `verify-config.sh` + `qtile check`, reloads Qtile; `--rollback [BACKUP_DIR] --apply` restores with the same guard). `--apply` backups go to `~/.config/qtile-backups/<timestamp>/`.
 - Verify statically with `scripts/verify-config.sh` (compiles `config.py`/`dock.py`/`switcher.py`/`osd.py`/`mouse_spotlight.py`/`screen_ruler.py`, `bash -n` on nine shell scripts, checks rofi quick-actions mode and combi submodes and deploy `osd.py` mapping, validates kitty/rofi/picom/dunst/GTK/LXQt configs, scans for legacy desktop names) and `qtile check -c ~/.config/qtile/config.py`; run live checks with `scripts/run-checks.sh [--behavior]` and targeted capture evidence with `scripts/visual-smoke.sh OUTDIR [--dry-run]` (6 stages + `manifest.txt`).
 
 ## 4. Post-cleanup gate — Phase E verification (must pass)
@@ -144,7 +144,7 @@ pacman -Qs xfce || echo 'no xfce packages remain'
 ps -u h -o pid,comm,args | grep -E 'xfce|xfwm4|xfdesktop|xfsettingsd|xfconf|tumbler|thunar|xfce4-terminal|xflock4' | grep -v grep || echo 'no xfce processes'
 
 # Lean stack intact and running
-pacman -Q qtile qtile-extras kitty picom pcmanfm-qt lxqt-config dunst rofi brightnessctl
+pacman -Q qtile qtile-extras kitty picom thunar lxqt-config dunst rofi brightnessctl
 systemctl is-active lightdm
 test -f /usr/share/xsessions/qtile.desktop
 pgrep -a -u h -f 'qtile|picom|dunst|polkit-gnome'
@@ -156,17 +156,17 @@ scripts/run-checks.sh [--behavior]
 scripts/visual-smoke.sh OUTDIR [--dry-run]
 ```
 
-Process expectations after cleanup: Qtile (floating auto-hide pill bar), picom, dunst (one), polkit-gnome, xsettingsd (one), plus kitty/pcmanfm-qt/lxqt-config only while open; no xss-lock/slock or other locker by default (optional lxqt-powermanagement + lxqt-globalkeysd only if that path is chosen and its watcher/lock command verified). No XFCE daemon names. Verify replacement behavior with no XFCE daemon running:
+Process expectations after cleanup: Qtile (floating auto-hide pill bar), picom, dunst (one), polkit-gnome, xsettingsd (one), plus kitty/thunar/lxqt-config only while open; no xss-lock/slock or other locker by default (optional lxqt-powermanagement + lxqt-globalkeysd only if that path is chosen and its watcher/lock command verified). No XFCE daemon names. Verify replacement behavior with no XFCE daemon running:
 
 | Function | Check |
 |---|---|
 | Notifications | `notify-send probe "one owner"` appears exactly once; `pgrep -a dunst` = 1; `busctl --user status org.freedesktop.Notifications` or `dbus-send --session --dest=org.freedesktop.DBus --type=method_call --print-reply /org/freedesktop/DBus org.freedesktop.DBus.GetNameOwner string:org.freedesktop.Notifications` shows the dunst owner; no Qtile Notify widget. |
-| Theme/cursor | Change theme/cursor in `lxqt-config-appearance`; fresh Qt app (pcmanfm-qt) and GTK app change and persist after Qtile restart/relogin; `pgrep -a xsettingsd` = 1; no xfsettingsd. |
+| Theme/cursor | Change theme/cursor in `lxqt-config-appearance`; fresh Qt app and GTK app (thunar) change and persist after Qtile restart/relogin; `pgrep -a xsettingsd` = 1; no xfsettingsd. |
 | Power/brightness | `upower -d` shows battery; icon-only `SysBattery` bar glyph reads sysfs BAT0 (poll text `BAT n%` with ` CHG`/` AC`, checked by `scripts/checks.py`) and updates; `brightnessctl --list` works after video-group relogin and `brightnessctl set 10%` then restore; lid/suspend behavior per systemd-logind; no xfce4-power-manager. |
 | Lock | No automatic locker/idle lock by default: `pgrep -a xss-lock` and `pgrep -a slock` empty; `startup_once` starts none; `Super+L` is bound to `light-locker-command -l` (`config.py:3537`) but inert without a locker; power-menu Lock calls `loginctl lock-session` and is inert with no handler. Optional manual lock only with a locker verified to unlock on this host (slock caused the red-screen incident). Optional lxqt-powermanagement path: start `lxqt-powermanagement` + `lxqt-globalkeysd` once, keep `enableIdlenessWatcher=false` until verified, set `[Screensaver] lock_command` to a verified locker (repo copy leaves it unset), and keep no xfce4-screensaver/xflock4 references. |
 | Settings center | `lxqt-config` opens, each module opens/closes; no lxqt-session. Appearance/theme, file associations, brightness, input, monitor work as tested; locale may require profile edit/relogin. |
-| Terminal | kitty launches from keybinding/rofi/pcmanfm-qt and closes cleanly; no xfce4-terminal. |
-| File manager/desktop/thumbnails | pcmanfm-qt opens, desktop management/icons work, associations resolve with `xdg-mime query default text/plain image/png application/pdf`, icons render; no tumbler/thunar dependencies. |
+| Terminal | kitty launches from keybinding/rofi/thunar and closes cleanly; no xfce4-terminal. |
+| File manager/desktop/thumbnails | thunar opens, associations resolve with `xdg-mime query default text/plain image/png application/pdf`, icons render; wallpaper is drawn by `feh` (no desktop icon manager); no tumbler/pcmanfm-qt dependencies. |
 
 `pacman -Qs xfce` must be empty; if anything remains, stop and investigate/remove it (report any package that cannot be removed because a retained package requires it). A residual `xfce` config reference from `grep` must be fixed or explained.
 

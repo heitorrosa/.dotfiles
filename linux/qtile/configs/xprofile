@@ -21,6 +21,11 @@ fi
 if command -v dunst >/dev/null 2>&1; then
   dunst &
 fi
-if command -v pcmanfm-qt >/dev/null 2>&1; then
-  pcmanfm-qt --desktop &
+# Wallpaper via feh (T57): thunar owns the file manager role (Super+e);
+# it does not draw the desktop.
+if command -v feh >/dev/null 2>&1; then
+  feh --no-fehbg --bg-fill "/home/h/.dotfiles/wallpapers/kaworu.png" &
 fi
+# Discord Phoenix (T55): its autostart .desktop never runs because
+# graphical-session.target is inactive under LightDM+Qtile, so launch it here.
+[ -x /home/h/Applications/discord-phoenix/bin/discord-phoenix ] && { /home/h/Applications/discord-phoenix/bin/discord-phoenix >/dev/null 2>&1 & }

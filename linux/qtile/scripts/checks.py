@@ -30,7 +30,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO = SCRIPT_DIR.parent
 DEPLOYED_CONFIG = Path.home() / ".config/qtile/config.py"
 
-PROCESS_NAMES = ("qtile", "picom", "dunst", "pcmanfm-qt", "xsettingsd")
+PROCESS_NAMES = ("qtile", "picom", "dunst", "xsettingsd")
 WORKSPACE_BASES = tuple(str(i) for i in range(1, 10)) + ("parsec",)
 EXPECTED_GROUPS = {
     name for base in WORKSPACE_BASES for name in (base, base + "b")
@@ -1398,6 +1398,67 @@ def bar_autohide_behavior_problems(config_path=None):
                 problems.append(f"reveal missing {entry[0]}")
     except Exception as exc:
         problems.append(f"auto-hide behavior raised: {exc!r}")
+    return problems
+
+
+def fullscreen_bar_problems(config_path=None):
+    """T76: the bar hides under the FOCUSED fullscreen window and restores."""
+    try:
+        cfg = _config_module(config_path)
+    except Exception as exc:
+        return [f"cannot import config.py offline: {exc}"]
+    problems = []
+    pill, _handles, _calls = _pill_harness(cfg)
+    win = SimpleNamespace(fullscreen=False)
+    other = SimpleNamespace(fullscreen=False)
+    group = SimpleNamespace(windows=[win, other], current_window=win)
+    pill.screen = SimpleNamespace(group=group)
+    pill._fullscreen_hidden = False
+    if pill._fullscreen_active():
+        problems.append("fullscreen predicate true without a fullscreen window")
+    win.fullscreen = True
+    if not pill._fullscreen_active():
+        problems.append("fullscreen predicate misses a fullscreen window")
+    group.current_window = other
+    if pill._fullscreen_active():
+        problems.append("fullscreen predicate follows an unfocused window")
+    group.current_window = win
+    pill._sync_fullscreen()
+    if pill._hidden is not True or pill._fullscreen_hidden is not True:
+        problems.append("fullscreen did not hide the bar")
+    pill.process_pointer_enter(0, 0)
+    if pill._hidden is not True:
+        problems.append("pointer enter revealed the bar under a fullscreen window")
+    win.fullscreen = False
+    pill._sync_fullscreen()
+    if pill._hidden is not False or pill._fullscreen_hidden is not False:
+        problems.append("leaving fullscreen did not restore the bar")
+    return problems
+
+
+def switcher_grab_release_problems(config_path=None):
+    """T73: the popup never swallows the release of an active Qtile drag grab."""
+    try:
+        cfg = _config_module(config_path)
+    except Exception as exc:
+        return [f"cannot import config.py offline: {exc}"]
+    sw_mod = getattr(cfg, "switcher", None)
+    if sw_mod is None or not hasattr(sw_mod, "Switcher"):
+        return ["config.py has no switcher module"]
+    problems = []
+    sw = sw_mod.Switcher()
+    sw.popup = SimpleNamespace(finalized=False, _killed=False)
+    sw.candidates = ["a", "b"]
+    sw.index = 0
+    sw._pressed_index = 0
+    sw.qtile = SimpleNamespace(_drag=(0, 0, 0, 0, []))
+    if sw.mouse_release(5, 5, 1) is not False:
+        problems.append("mouse_release consumed a Button1 release during a drag")
+    if sw._pressed_index is not None:
+        problems.append("mouse_release kept the pressed card during a drag")
+    sw.qtile = SimpleNamespace(_drag=None)
+    if sw.mouse_release(5, 5, 2) is not False:
+        problems.append("mouse_release consumed a non-left button")
     return problems
 
 
@@ -3337,8 +3398,12 @@ def show_desktop_problems(config_path=None):
         problems.append("show-desktop strip missing screen-edge placement in _resize")
     elif "edge_x" not in resize:
         problems.append("show-desktop strip edge placement does not reserve screen edge")
-    if 'Key(["mod4", "control"], "d", lazy.function(_toggle_show_desktop))' not in source:
+    if 'Key(["mod4"], "d", lazy.function(_toggle_show_desktop))' not in source:
         problems.append("Win+D key binding missing")
+    if 'Key(["mod4", "control"], "d", lazy.function(_toggle_show_desktop))' not in source:
+        problems.append("Win+Ctrl+D key binding missing")
+    if "was_fullscreen" not in toggle:
+        problems.append("Win+D does not save/restore fullscreen state")
     if "def _show_desktop_self_test(" not in source:
         problems.append("config self-test missing show-desktop coverage")
     skip = _source_function(source, "_skip_show_desktop")
@@ -3854,7 +3919,7 @@ def glazewm_rules_pause_problems(config_path=None):
     if source is None:
         return [f"cannot read config.py: {path}"]
     problems = []
-    titles = _literal_assignment(source, "_GLAZEWM_IGNORE_TITLES")
+    titles = _literal_assignment(source, "_WINDOW_RULE_IGNORE_TITLES")
     required_titles = {
         "Minecraft",
         "Roblox",
@@ -3864,48 +3929,52 @@ def glazewm_rules_pause_problems(config_path=None):
         "WhatsApp",
     }
     if not isinstance(titles, (tuple, list, set)):
-        problems.append("config.py missing _GLAZEWM_IGNORE_TITLES tuple")
+        problems.append("config.py missing _WINDOW_RULE_IGNORE_TITLES tuple")
     else:
         missing = sorted(required_titles - set(titles))
         if missing:
-            problems.append(f"_GLAZEWM_IGNORE_TITLES missing {missing}")
-    processes = _literal_assignment(source, "_GLAZEWM_IGNORE_PROCESSES")
-    required_processes = {"zebar", "cs2", "Spotify", "VirtualBox", "WhatsApp"}
+            problems.append(f"_WINDOW_RULE_IGNORE_TITLES missing {missing}")
+    processes = _literal_assignment(source, "_WINDOW_RULE_IGNORE_PROCESSES")
+    required_processes = {
+        "zebar", "cs2", "Spotify", "VirtualBox", "WhatsApp",
+        "sober", "org.vinegarhq.Sober",
+    }
     if not isinstance(processes, (tuple, list, set)):
-        problems.append("config.py missing _GLAZEWM_IGNORE_PROCESSES tuple")
+        problems.append("config.py missing _WINDOW_RULE_IGNORE_PROCESSES tuple")
     else:
         missing = sorted(required_processes - set(processes))
         if missing:
-            problems.append(f"_GLAZEWM_IGNORE_PROCESSES missing {missing}")
+            problems.append(f"_WINDOW_RULE_IGNORE_PROCESSES missing {missing}")
     for fn_name in (
         "_process_key",
         "_window_process_names",
-        "_glazewm_process_predicate",
+        "_window_process_predicate",
         "_wm_class_matches",
         "_title_matches",
-        "_glazewm_powertoys_accent",
-        "_glazewm_powertoys_peek",
-        "_glazewm_lively",
-        "_glazewm_ignore_float_rules",
+        "_window_rule_pip",
+        "_powertoys_accent",
+        "_powertoys_peek",
+        "_lively",
+        "_window_rule_ignore_float_rules",
+        "_on_window_rule_client_managed",
         "_wm_toggle_pause",
     ):
         if _source_function(source, fn_name) is None:
             problems.append(f"config.py missing {fn_name}()")
-    rules = _source_function(source, "_glazewm_ignore_float_rules")
+    rules = _source_function(source, "_window_rule_ignore_float_rules")
     if rules is not None:
         for needle, label in (
-            ("_GLAZEWM_IGNORE_TITLES", "ignore titles"),
-            ("_GLAZEWM_PROCESS_MATCH", "process predicate"),
-            ("_GLAZEWM_PIP_TITLE", "PiP title rule"),
-            ("_GLAZEWM_PIP_CLASS", "PiP class rule"),
-            ("_glazewm_powertoys_accent", "PowerToys accent rule"),
-            ("_glazewm_powertoys_peek", "PowerToys peek rule"),
-            ("_glazewm_lively", "Lively rule"),
+            ("_WINDOW_RULE_IGNORE_TITLES", "ignore titles"),
+            ("_WINDOW_RULE_PROCESS_MATCH", "process predicate"),
+            ("_window_rule_pip", "PiP rule"),
+            ("_powertoys_accent", "PowerToys accent rule"),
+            ("_powertoys_peek", "PowerToys peek rule"),
+            ("_lively", "Lively rule"),
         ):
             if needle not in rules:
-                problems.append(f"_glazewm_ignore_float_rules missing {label}")
-    if "*_glazewm_ignore_float_rules()" not in source:
-        problems.append("floating_layout float_rules do not include GlazeWM ignore rules")
+                problems.append(f"_window_rule_ignore_float_rules missing {label}")
+    if "*_window_rule_ignore_float_rules()" not in source:
+        problems.append("floating_layout float_rules do not include window ignore rules")
     if not re.search(r"(?m)^_WM_PAUSED\s*=\s*False\s*$", source):
         problems.append("config.py missing _WM_PAUSED state")
     if not re.search(
@@ -3932,6 +4001,81 @@ def glazewm_rules_pause_problems(config_path=None):
         source,
     ):
         problems.append('config.py missing Win+R -> lazy.spawn("rofi -show combi") unified launcher binding')
+
+    # T79: PiP floats, stays above and survives Win+D.
+    try:
+        tree = ast.parse(source)
+    except Exception:
+        tree = None
+    pip_pattern = None
+    popup_types = None
+    for node in (tree.body if tree else []):
+        if not isinstance(node, ast.Assign):
+            continue
+        names = {t.id for t in node.targets if isinstance(t, ast.Name)}
+        if "_WINDOW_RULE_PIP_TITLE" in names:
+            try:
+                pip_pattern = ast.literal_eval(node.value.args[0])
+            except Exception:
+                pip_pattern = None
+        elif "SHOW_DESKTOP_POPUP_TYPES" in names:
+            value = node.value
+            if isinstance(value, ast.Call) and value.args:
+                value = value.args[0]
+            if isinstance(value, (ast.Set, ast.Tuple, ast.List)):
+                popup_types = {ast.literal_eval(elt) for elt in value.elts}
+    if not pip_pattern:
+        problems.append("config.py missing _WINDOW_RULE_PIP_TITLE regex")
+    elif not (
+        re.search(pip_pattern, "Picture-in-Picture")
+        and re.search(pip_pattern, "picture in picture")
+        and re.search(pip_pattern, "PICTURE IN PICTURE")
+    ):
+        problems.append(
+            "_WINDOW_RULE_PIP_TITLE does not match PiP titles case-insensitively"
+        )
+    keep = _source_function(source, "_on_window_rule_client_managed")
+    if keep is None:
+        problems.append("config.py missing _on_window_rule_client_managed()")
+    else:
+        if "_window_rule_pip" not in keep:
+            problems.append("PiP keep-above hook does not use the PiP rule")
+        if "keep_above()" not in keep:
+            problems.append("PiP keep-above hook does not call keep_above()")
+    if not re.search(
+        r"@hook\.subscribe\.client_managed\s+def\s+_on_window_rule_client_managed",
+        source,
+    ):
+        problems.append("_on_window_rule_client_managed is not a client_managed hook")
+    show_titles = _literal_assignment(source, "SHOW_DESKTOP_IGNORE_TITLES")
+    if not isinstance(show_titles, (tuple, list, set)):
+        problems.append("config.py missing SHOW_DESKTOP_IGNORE_TITLES tuple")
+    else:
+        lowered = {str(entry).lower() for entry in show_titles}
+        for form in ("picture-in-picture", "picture in picture"):
+            if form not in lowered:
+                problems.append(f"SHOW_DESKTOP_IGNORE_TITLES missing {form}")
+    required_popup_types = {
+        "tooltip", "utility", "menu", "dropdown", "dialog", "splash",
+        "notification",
+    }
+    if popup_types is None:
+        problems.append("config.py missing SHOW_DESKTOP_POPUP_TYPES set")
+    else:
+        missing = sorted(required_popup_types - popup_types)
+        if missing:
+            problems.append(f"SHOW_DESKTOP_POPUP_TYPES missing {missing}")
+    try:
+        from libqtile.layout.floating import Floating as _Floating
+    except Exception:
+        _Floating = None
+    if _Floating is not None:
+        default_float_types = {
+            rule._rules.get("wm_type") for rule in _Floating.default_float_rules
+        }
+        for wm_type in sorted(required_popup_types - default_float_types):
+            if f'Match(wm_type="{wm_type}")' not in source:
+                problems.append(f"float_rules missing popup wm_type {wm_type}")
     return problems
 
 
@@ -4014,10 +4158,11 @@ def glazewm_keybind_parity_problems(config_path=None):
         ("[mod]", "Return", 'lazy.spawn("kitty")', "Alt+Enter terminal"),
         ("[mod]", "c", 'lazy.spawn("code")', "Alt+c code"),
         ("[mod]", "b", 'lazy.spawn("xdg-open " + BROWSER_HOME)', "Alt+b browser"),
-        ("[mod]", "e", 'lazy.spawn("pcmanfm-qt")', "Alt+e explorer"),
+        ("[mod]", "e", 'lazy.spawn("thunar")', "Alt+e explorer"),
         ("[mod]", "0", 'lazy.function(_switch_workspace, "parsec")', "Alt+0 parsec workspace"),
         ('[mod, "shift"]', "0", 'lazy.function(_win_togroup, "parsec")', "Alt+Shift+0 move to parsec"),
         ('["mod4", "control"]', "d", "lazy.function(_toggle_show_desktop)", "Super+Ctrl+d show desktop"),
+        ('["mod4"]', "d", "lazy.function(_toggle_show_desktop)", "Super+d show desktop"),
     ):
         require(mods, key, command, label)
 
@@ -4034,7 +4179,6 @@ def glazewm_keybind_parity_problems(config_path=None):
     # Old Super chords must not linger on GlazeWM-conflicting keys.
     for token, label in (
         ('Key(["mod4"], "w", lazy.function(_win_close))', "Super+w still closes"),
-        ('Key(["mod4"], "d", lazy.function(_toggle_show_desktop))', "Super+d still shows desktop"),
     ):
         if token in source:
             problems.append(f"config.py stale binding: {label}")
@@ -6521,6 +6665,48 @@ def network_flyout_problems(config_path=None, network_path=None, battery_path=No
     return problems
 
 
+def workspace_switch_independence_problems(config_path=None):
+    """T76: switching a workspace never moves another screen's group."""
+    path = Path(config_path) if config_path else REPO / "config.py"
+    source = _read_source(path)
+    if source is None:
+        return [f"cannot read config.py: {path}"]
+    switch = _source_function(source, "_switch_workspace")
+    if not switch:
+        return ["config.py missing _switch_workspace()"]
+    problems = []
+    if "owner.set_group" in switch:
+        problems.append("_switch_workspace() moves the other screen's group")
+    if "screen.set_group" not in switch:
+        problems.append("_switch_workspace() never switches its own screen")
+    return problems
+
+
+def fullscreen_layout_problems(config_path=None):
+    """T76: fullscreen frees its tiling slot and only focus hides the bar."""
+    path = Path(config_path) if config_path else REPO / "config.py"
+    source = _read_source(path)
+    if source is None:
+        return [f"cannot read config.py: {path}"]
+    problems = []
+    detach = _source_function(source, "_detach_fullscreen_from_layout")
+    if not detach:
+        problems.append("config.py missing _detach_fullscreen_from_layout()")
+    elif "tiled_windows" not in detach or "layout_all" not in detach:
+        problems.append("fullscreen detach does not free tiled_windows/layout")
+    hook_fn = _source_function(source, "_on_fullscreen_float_change")
+    if not hook_fn or "_detach_fullscreen_from_layout" not in hook_fn:
+        problems.append("float_change hook does not free the fullscreen layout slot")
+    active = _class_method_source(source, "FloatingPillBar", "_fullscreen_active")
+    if active is None:
+        problems.append("config.py missing FloatingPillBar._fullscreen_active()")
+    elif "current_window" not in active:
+        problems.append("_fullscreen_active() does not follow the focused window")
+    if "_sync_bars(qtile)" not in (_source_function(source, "_on_taskbar_focus_change") or ""):
+        problems.append("focus_change hook does not re-sync bars")
+    return problems
+
+
 def run_self_test():
     results = []
 
@@ -6985,6 +7171,11 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
     )
     expect("current event-driven bar auto-hide passes", bar_poll_problems() == [])
     expect("bar auto-hide behavior passes", bar_autohide_behavior_problems() == [])
+    expect("fullscreen bar hide passes", fullscreen_bar_problems() == [])
+    expect(
+        "switcher drag release invariant passes",
+        switcher_grab_release_problems() == [],
+    )
     expect("pill hidden draw wrap passes", pill_hidden_draw_problems() == [])
     with tempfile.TemporaryDirectory() as td:
         cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
@@ -8289,12 +8480,30 @@ exit 0
         )
         no_rules = Path(td) / "config-no-floats.py"
         no_rules.write_text(
-            cfg_src.replace("        *_glazewm_ignore_float_rules(),\n", "", 1),
+            cfg_src.replace("        *_window_rule_ignore_float_rules(),\n", "", 1),
             encoding="utf-8",
         )
         expect(
-            "missing GlazeWM ignore float_rules hook fails",
+            "missing window ignore float_rules hook fails",
             any("float_rules" in p for p in glazewm_rules_pause_problems(no_rules)),
+        )
+        no_pip = Path(td) / "config-no-pip.py"
+        no_pip.write_text(
+            cfg_src.replace("        Match(func=_window_rule_pip),\n", "", 1),
+            encoding="utf-8",
+        )
+        expect(
+            "missing PiP float rule fails",
+            any("PiP" in p for p in glazewm_rules_pause_problems(no_pip)),
+        )
+        no_pip_keep = Path(td) / "config-no-pip-keep.py"
+        no_pip_keep.write_text(
+            cfg_src.replace("        win.keep_above()\n", "        pass\n", 1),
+            encoding="utf-8",
+        )
+        expect(
+            "missing PiP keep-above fails",
+            any("keep-above" in p for p in glazewm_rules_pause_problems(no_pip_keep)),
         )
 
     expect(
@@ -8458,6 +8667,69 @@ exit 0
             "float toggle binding and close pruning are wired",
             'Key([mod], "t", lazy.function(_win_toggle_float))' in source
             and "@hook.subscribe.client_killed" in source,
+        )
+
+    expect(
+        "current workspace switch independence passes",
+        workspace_switch_independence_problems() == [],
+        workspace_switch_independence_problems(),
+    )
+    expect(
+        "current fullscreen layout/bar policy passes",
+        fullscreen_layout_problems() == [],
+        fullscreen_layout_problems(),
+    )
+    with tempfile.TemporaryDirectory() as td:
+        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        synced = Path(td) / "config-sync-pairs.py"
+        synced.write_text(
+            cfg_src.replace(
+                '    owner = getattr(group, "screen", None)\n'
+                "    if owner is not None:\n",
+                '    owner = getattr(group, "screen", None)\n'
+                "    if owner is not None:\n"
+                "        owner.set_group(group)\n",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        expect(
+            "workspace switch moving the other screen's group fails",
+            any(
+                "other screen" in p
+                for p in workspace_switch_independence_problems(synced)
+            ),
+        )
+        no_free = Path(td) / "config-no-fullscreen-free.py"
+        no_free.write_text(
+            cfg_src.replace(
+                '            if getattr(win, "fullscreen", False):\n'
+                "                _detach_fullscreen_from_layout(win)\n",
+                "",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        expect(
+            "float_change hook without layout free fails",
+            any("float_change" in p for p in fullscreen_layout_problems(no_free)),
+        )
+        any_win = Path(td) / "config-bar-any-fullscreen.py"
+        any_win.write_text(
+            cfg_src.replace(
+                '        win = getattr(group, "current_window", None)\n'
+                '        return bool(getattr(win, "fullscreen", False))',
+                "        return any(\n"
+                '            getattr(w, "fullscreen", False)\n'
+                '            for w in getattr(group, "windows", ()) or ()\n'
+                "        )",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        expect(
+            "bar hiding for any fullscreen window fails",
+            any("focused" in p for p in fullscreen_layout_problems(any_win)),
         )
 
     failed = results.count(False)
