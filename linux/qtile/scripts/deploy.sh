@@ -172,7 +172,7 @@ if command -v xdg-mime >/dev/null 2>&1; then
   if [ "$MODE" = "apply" ]; then
     xdg-settings set default-web-browser thorium-browser-avx2.desktop || \
       echo "warning: xdg-settings could not set the default browser" >&2
-    xdg-mime default text/html thorium-browser-avx2.desktop
+    xdg-mime default thorium-browser-avx2.desktop text/html
     xdg-mime default thunar.desktop inode/directory
     echo "mime: http/https/html -> thorium-browser-avx2.desktop, inode/directory -> thunar.desktop"
   else
