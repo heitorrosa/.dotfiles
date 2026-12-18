@@ -4,6 +4,10 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
 fi
 export XDG_SESSION_TYPE=x11
 export QT_QPA_PLATFORMTHEME=lxqt
+# Dark for every GTK3/GTK4 app even before xsettingsd/gsettings apply; the
+# gsettings color-scheme (prefer-dark) set by the Qtile startup hook is the
+# primary libadwaita switch (T88).
+export GTK_THEME=Adwaita-dark
 
 # Apply the monitor layout (HDMI-2 primary at 0x0, eDP-1 off) once per X
 # session. Login-time layout is owned here, not by saved monitor settings or

@@ -850,6 +850,19 @@ def _spawn(argv):
         logger.exception("autostart failed: %s", argv)
 
 
+def _apply_interface_scheme():
+    """T88: keep GTK4/libadwaita dark across reboots.
+
+    xsettingsd covers GTK3 theming; GTK4/libadwaita follow the gsettings
+    color-scheme ("default" means light). dconf persists the values, and this
+    hook re-asserts them in case the profile is reset.
+    """
+    if not shutil.which("gsettings"):
+        return
+    _spawn(["gsettings", "set", "org.gnome.desktop.interface", "color-scheme", "prefer-dark"])
+    _spawn(["gsettings", "set", "org.gnome.desktop.interface", "gtk-theme", "Adwaita-dark"])
+
+
 @hook.subscribe.startup_once
 def _autostart():
     # Heavy session daemons (picom, dunst) start from
@@ -857,6 +870,7 @@ def _autostart():
     if os.path.exists("/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1"):
         _spawn(["/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1"])
     _spawn(["xsettingsd"])
+    _apply_interface_scheme()
     if shutil.which("lxqt-config-input"):
         _spawn(["lxqt-config-input", "--load-touchpad"])
 
