@@ -1,0 +1,11 @@
+# Per-user X11 compose table (T106), deployed to ~/.XCompose.
+# First include the system table so every standard sequence (é, á, ã, ä, …)
+# keeps working, then override only the ones the user expects differently.
+# %S is the system locale directory (/usr/share/X11/locale). The directive is
+# written without '#': libX11 treats "#include" as a plain comment.
+include "%S/en_US.UTF-8/Compose"
+
+# Windows US-International habit: dead_acute + c gives ç (the system table
+# maps it to ć instead). dead_acute is on ' with the us(intl) variant.
+<dead_acute> <c> : "ç"
+<dead_acute> <C> : "Ç"

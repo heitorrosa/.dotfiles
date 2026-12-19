@@ -33,6 +33,7 @@ Mapping (repo -> $HOME):
   configs/lxqt/                -> ~/.config/lxqt/
   configs/fontconfig/          -> ~/.config/fontconfig/
   configs/xprofile             -> ~/.xprofile
+  configs/XCompose             -> ~/.XCompose
   configs/xsettingsd/          -> ~/.config/xsettingsd/
 
 After copying (or as a preview in --dry-run), scripts/desktop-shortcuts.sh
@@ -83,6 +84,7 @@ SOURCES=(
   "configs/lxqt"
   "configs/fontconfig"
   "configs/xprofile"
+  "configs/XCompose"
   "configs/xsettingsd"
 )
 TARGETS=(
@@ -105,6 +107,7 @@ TARGETS=(
   ".config/lxqt"
   ".config/fontconfig"
   ".xprofile"
+  ".XCompose"
   ".config/xsettingsd"
 )
 

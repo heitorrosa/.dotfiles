@@ -25,12 +25,11 @@ if [ -x "${HOME}/.config/qtile/scripts/session-xrandr.sh" ]; then
   "${HOME}/.config/qtile/scripts/session-xrandr.sh" || true
 fi
 
-# US International keyboard layout (T96/T98/T105): altgr-intl keeps ' a plain
-# apostrophe and puts the dead keys on AltGr. ç is already direct on AltGr+comma
-# (us(intl) AB08 = comma, less, ccedilla, Ccedilla; T105 verified live) and
-# AltGr+Shift+5 then c (dead_cedilla) still works; no extra XKB option needed.
+# US International keyboard layout (T96/T98/T106): ' is dead_acute and " is
+# dead_diaeresis, the Windows US-International habit; this keyboard has no
+# AltGr key. ~/.XCompose (configs/XCompose) overrides dead_acute + c to ç.
 # Applied once per X session because no display daemon manages the XKB layout.
-command -v setxkbmap >/dev/null && setxkbmap -layout us -variant altgr-intl
+command -v setxkbmap >/dev/null && setxkbmap -layout us -variant intl
 
 # Secret Service (T99): VSCode, Discord and every libsecret client read and
 # write passwords through org.freedesktop.secrets. gnome-keyring ships a
