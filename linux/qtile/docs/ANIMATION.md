@@ -219,6 +219,79 @@ content late, so its first captured frame is already at alpha 0.93, and the
 slide's early frames are only seen when the capture phase aligns (498→506 in
 one run, its tail in another).
 
+### 3.6 Animation quality and the geometry trigger (S9, 2026-12-19)
+
+What picom 13 (this build, d87a5ba) can animate, established from the
+installed binary first (`strings`/`--help`), then the parser (source:
+`parse_animation_trigger` in `src_config_libconfig.c`, trigger dispatch in
+`win_advance_animation`, `src_src_wm_win.c`), then a live parse of each
+trigger in a COPY of the config:
+
+| trigger | accepted | evidence |
+|---|---|---|
+| `open`, `close`, `show`, `hide` | yes | fires: log lines and pixels (§3.5, below) |
+| `geometry` | yes | alias of `size` + `position`; fires on a tiled sibling's reflow (below) |
+| `size`, `position` | yes | the engine behind `geometry` |
+| `increase-opacity`, `decrease-opacity`, `color` | yes | parsed, not used here |
+| `move`, `resize`, `focus-in`, `focus-out` | **no** | `Invalid trigger defined at line N` at parse time |
+
+`move` and `resize` are not trigger names in this build: geometry changes are
+spelled `geometry` (or `size`/`position`). A 3 s foreground run with only
+`geometry` exits on the timeout (124) with no parse error; the same run with
+`move` logs the invalid-trigger error. Note `picom -c <file>` is the shadow
+option in this build - copies are parsed with `--config <file>`.
+
+Shipped in `picom.conf` (all matching rules above unchanged):
+
+- Ordinary windows: `open` 220 ms opacity 0→1 (was 0.9→1) + 10 px slide
+  (was 8), bezier `(0.2, 0, 0, 1)`; `close` 130 ms 1→0 ease-in; hide/show
+  120 ms unchanged. `suppressions = ["geometry"]` on `open`: the window's
+  own post-map tiling configure is absorbed by the launch fade instead of
+  fighting it. Sibling reflow still animates (verified below). This is an S9
+  choice, not a picom default.
+- `geometry` 180 ms: `scale-x/y` from `window-{width,height}-before /
+  window-{width,height}`, `offset-x/y` from `window-{x,y}-before -
+  window-{x,y}`, all easing to the new geometry. So a reshaped window scales
+  from its old size and slides from its old origin rather than snapping.
+- Rofi: `open` 220 ms 0→1 + 10 px slide from above (was 180 ms, 8 px);
+  `close` 130 ms (was 120).
+- Popup menus/dialogs/tooltips: the same 220/130 ms fade+slide as ordinary
+  windows (was 200/120 opacity-only), so every surface moves with one style.
+
+Verification: 60 fps ffmpeg x11grab of the full 3840x1080 display;
+`alpha` = median of `(p - b) / (c - b)` over the window region (`b` background
+before, `c` settled window); `top` = first row differing from the background;
+dropped = timestamp gap > 1.5 frame periods; CPU = `(utime+stime)` of picom
+from `/proc/<pid>/stat` over the capture.
+
+| animation | window | per-frame numbers | dropped | CPU (before → after) |
+|---|---|---|---|---|
+| kitty open | `s9h` kitty | alpha 0.000 (65 frames) → 0.043…0.286 → 1.000; top 16 = y0+10 then 6 = y0: the slide runs | 0 | 17.45% → 22.95% |
+| rofi open | `rofi - run` | alpha 0.023 → 0.102 → 0.190 → 0.290 → 0.588 → 0.773 → 0.916 → 0.981 → 1.000 (monotonic, ~50 distinct values) | 0 | 7.53% → 10.42% |
+| sibling reflow | `s9-base` kitty, second kitty opened beside it | bottom edge 1073 (old) → 632 → 555 → 541 → 541 → 541 (new), i.e. the resize spans ~6 frames, not one | 0 | 21.0% |
+
+The reflow capture used a probe copy of the config that only appends one
+rule, `opacity = 0` for the second kitty, so the animating edge of the
+sibling is not covered by the window that caused the resize; every
+animation rule is the shipped one. Ground truth for the same run: the debug
+log shows `Starting animation size for window 0x0180000e (s9-base)`
+immediately after `Starting animation open ... (s9-red)`. With the
+suppression in place the opening window gets only `open`, no geometry
+animation on itself.
+
+CPU rises with the longer, richer open (the fade is 2x the painted range and
+geometry animates siblings too); idle CPU is unchanged (0.0% for picom when
+nothing moves) and no capture dropped a frame.
+
+Limits: clients paint their first content late, so for freshly mapped
+windows the early fade frames often show the pre-content background (the
+kitty trace only resolves the last third of the 0→1 ramp; rofi, which paints
+its own UI progressively, resolves most of it). Single-run CPU numbers are
+noisy and the desktop was not idle during the captures (other windows and
+group switches changed rects between runs), so CPU deltas are directional,
+not precise.
+
+
 ## 4. Widget spec (Qtile Python)
 
 ### 4.1 Shared tween helper: `ui/tween.py`
