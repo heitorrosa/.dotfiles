@@ -158,6 +158,67 @@ window is used instead. Menus and tooltips already have `blur-background = false
 rules, dialogs keep blur: the opacity animation does not reconfigure blur per frame (§5
 non-goal), and the numbers show no need to mute it.
 
+### 3.5 Real window and rofi animations (S8, 2026-12-19)
+
+Shipped in `picom.conf`:
+
+- New last rule (C1–C4) for ordinary managed windows
+  (`!fullscreen && !override_redirect && !window_type = 'menu' ... && class_i != 'rofi' && class_i != 'dunst'`):
+  `open` 200 ms opacity 0.9→1 + `offset-y` 8→0, `close` 150 ms opacity 1→0.9,
+  `hide` 120 ms opacity 1→0, `show` 120 ms opacity 0→1; same beziers as C5
+  (`cubic-bezier(0.16, 1, 0.3, 1)` / `cubic-bezier(0.4, 0, 1, 1)`).
+- Rofi rule (`class_i = 'rofi'`): `open` 180 ms opacity 0→1 + `offset-y` -8→0,
+  `close` 120 ms opacity 1→0. Rofi has no `_NET_WM_WINDOW_TYPE` (the §3.4 limit),
+  so the class rule animates it.
+
+Deviations from §3.1, per the S8 brief: C1/C2 are a 0.9→1 fade plus an 8 px
+slide, not 0→1 plus 0.97 scale (scale forces a full re-blur/resample per frame);
+kitty is no longer excluded (§3.2) since it is the brief's test window for
+ordinary windows - the measured cost below shows no penalty.
+
+Ground truth before (picom debug log): rofi and kitty open/close produced no
+animation lines. The tray overflow popup could not be opened normally (one
+tray icon, overflow cap 4); forced open via Qtile's `_tray_layout` it is
+override-redirect with no window type, so C5 cannot match it. The Win+Tab
+switcher popup is likewise unmatched. A probe window carrying a real
+`_NET_WM_WINDOW_TYPE_DIALOG` does match C5: the engine works, the gap is
+matching.
+
+Verification (30 fps ffmpeg x11grab, full screen; `alpha` = median of
+`(p - b) / (c - b)` over the window region, `b` = background before,
+`c` = settled window; `top` = first row differing from the background;
+dropped = pts gap > 1.5 frame periods):
+
+| animation | matched window | log fired | frames observed | dropped |
+|---|---|---|---|---|
+| rofi open | `rofi - run` (override-redirect) | yes | alpha 0.932→0.977→1.000; top edge 498→506 (full 8 px slide) | 0 |
+| rofi close | same | yes | alpha 1.000→0.140→0.000 in 2 frames | 0 |
+| kitty open | `s8-measure` | yes | alpha 0.954→0.981→0.995→1.000 over 4 frames | 0 |
+| kitty close | same | yes | alpha 1.0 until the window disappears (the 1→0.9 fade is 10% and lands between captured frames) | 0 |
+| hide / show | every window on the switched group | yes (`Super+2` / `Super+1`) | fade not isolated: the whole group swaps | 0 |
+
+Mid frames exist for every captured animation (values strictly between the
+end states), and the final frame equals the rest state (alpha settles at
+1.000 / 0.000: no drift).
+
+CPU (kitty spawn+kill / rofi open+Escape, 2 runs each, `(utime+stime)` from
+`/proc/<pid>/stat` over the capture):
+
+| config | kitty scenario | rofi scenario |
+|---|---|---|
+| before | 1.56%, 1.34% | 0.95%, 1.27% |
+| after | 1.31%, 1.62% | 1.27%, 2.21% |
+
+Kitty is flat (1.45% → 1.47% mean); rofi rose 1.11% → 1.74% mean - real but
+small, far inside the 10% budget, and no capture dropped a frame, so the
+durations stand.
+
+Limits: the grab is shared with a playing video, so single-frame alpha is
+noisy (±0.02) and the absolute CPU includes the video; rofi paints its
+content late, so its first captured frame is already at alpha 0.93, and the
+slide's early frames are only seen when the capture phase aligns (498→506 in
+one run, its tail in another).
+
 ## 4. Widget spec (Qtile Python)
 
 ### 4.1 Shared tween helper: `ui/tween.py`
@@ -266,5 +327,6 @@ Notes:
 | S5 | OSD pop/hold/fade | S1 | 140 ms + existing 1.5 s hold |
 | S6 | picom `animations` blocks, exclusions, measurement + fallback numbers | — | §3.3 numbers recorded; C1–C5 live |
 | S7 | Docs tune: fold measured numbers into this file + VISUAL_PARITY.md | S2–S6 | doc matches measured behavior |
+| S8 | Real window + rofi animations (C1–C4 last rule, rofi class rule), measured in §3.5 | S6 | captures show mid frames and a settled final frame; CPU inside budget |
 
 S1 blocks S2–S5; S6 is independent and can land first; S7 is last.
