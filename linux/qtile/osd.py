@@ -55,6 +55,7 @@ except Exception:  # pragma: no cover
     PopupRelativeLayout = None
     PopupText = None
 
+from ui import tween as ui_tween
 from ui.volume import (
     clamp_percent,
     parse_pactl_mute as _parse_pactl_mute,
@@ -105,12 +106,22 @@ FONTSIZE = 12
 OSD_WIDTH = 240
 OSD_HEIGHT = 76
 OSD_TIMEOUT = 1.5
+OSD_OPACITY = 0.96
+
+# Pop/hold/fade motion (ANIMATION.md §4.2): 140 ms decelerating pop-in of
+# opacity + a 0.98->1 scale around the popup centre, the existing hold, then a
+# 200 ms accelerating fade-out before the window is destroyed.
+OSD_ENTER_MS = 140
+OSD_EXIT_MS = 200
+OSD_ENTER_SCALE = 0.98
+OSD_FRAME_INTERVAL = 0.016
 
 CMD_TIMEOUT = 2.0
 BACKLIGHT_ROOT = "/sys/class/backlight"
 _PREFERRED_BACKLIGHT = ("intel_backlight", "amdgpu_bl0", "amdgpu_bl1", "acpi_video0")
 
 _active_popup = None
+_active_anim = None
 
 
 # ---------------------------------------------------------------------------
@@ -431,11 +442,192 @@ def apply_brightness_delta(delta, root=None, device=None):
 
 
 # ---------------------------------------------------------------------------
-# Popup rendering: qtile-extras popup
+# Popup rendering: qtile-extras popup with pop/hold/fade motion
+
+
+def _popup_dead(popup):
+    return popup is None or bool(
+        getattr(popup, "finalized", False) or getattr(popup, "_killed", False)
+    )
+
+
+class _OsdAnim:
+    """Pop-in, hold and fade-out for one OSD popup (ANIMATION.md §4.2).
+
+    The target only ever receives ``set_frame(opacity, scale)`` and ``kill()``;
+    timers come from injected schedule/cancel callables and time from
+    ``ui_tween.monotonic_ms``, so checks.py can drive it headless.
+    """
+
+    def __init__(self, target, hold_s=OSD_TIMEOUT, schedule=None, cancel=None):
+        self.target = target
+        self.hold_s = hold_s
+        self._schedule = schedule
+        self._cancel = cancel
+        self.phase = "idle"
+        self.opacity = 0.0
+        self.scale = OSD_ENTER_SCALE
+        self._tween = None
+        self._frame_timer = None
+        self._hold_timer = None
+
+    def _drop(self, handle):
+        if handle is not None and self._cancel is not None:
+            try:
+                self._cancel(handle)
+            except Exception:
+                logger.debug("osd: timer cancel failed", exc_info=True)
+        return None
+
+    def _arm_hold(self):
+        self._hold_timer = self._drop(self._hold_timer)
+        if self._schedule is not None:
+            self._hold_timer = self._schedule(self.hold_s, self._hold_fired)
+
+    def enter(self):
+        """Pop in from the current opacity/scale (a reversal starts here)."""
+        self._hold_timer = self._drop(self._hold_timer)
+        self.phase = "enter"
+        self._run(
+            OSD_ENTER_MS, ui_tween.ease_out_cubic,
+            self.opacity, 1.0, self.scale, 1.0, self._enter_done,
+        )
+
+    def retrigger(self):
+        """A new OSD while this one lives: extend the hold or reverse the fade."""
+        if self.phase == "hold":
+            self._arm_hold()
+        elif self.phase == "exit":
+            self.enter()
+        elif self.phase == "enter":
+            self._hold_timer = self._drop(self._hold_timer)
+        return self.phase
+
+    def exit(self):
+        """Fade out, then destroy the popup."""
+        self._hold_timer = self._drop(self._hold_timer)
+        self.phase = "exit"
+        self._run(
+            OSD_EXIT_MS, ui_tween.ease_in_quad,
+            self.opacity, 0.0, self.scale, 1.0, self._exit_done,
+        )
+
+    def cancel(self):
+        """Stop every timer and tween without destroying the popup."""
+        self._hold_timer = self._drop(self._hold_timer)
+        self._frame_timer = self._drop(self._frame_timer)
+        if self._tween is not None:
+            self._tween.cancel()
+            self._tween = None
+        self.phase = "done"
+
+    def _run(self, duration, easing, op0, op1, sc0, sc1, done):
+        if self._tween is not None:
+            self._tween.cancel()
+            self._tween = None
+        self._frame_timer = self._drop(self._frame_timer)
+        if ui_tween.ANIMATION_SCALE <= 0 or self._schedule is None:
+            self._apply(op1, sc1)
+            done()
+            return
+
+        def frame(eased):
+            self._apply(op0 + (op1 - op0) * eased, sc0 + (sc1 - sc0) * eased)
+
+        self._tween = ui_tween.Tween(duration, frame, done, easing=easing)
+        self._tween.start(ui_tween.monotonic_ms())
+        self._apply(op0, sc0)  # deliver the start state before the first tick
+        self._frame_timer = self._schedule(OSD_FRAME_INTERVAL, self._tick)
+
+    def _tick(self):
+        self._frame_timer = None
+        tween = self._tween
+        if tween is None:
+            return
+        if tween.step(ui_tween.monotonic_ms()):
+            self._frame_timer = self._schedule(OSD_FRAME_INTERVAL, self._tick)
+        else:
+            self._tween = None
+
+    def _apply(self, opacity, scale):
+        self.opacity = max(0.0, min(1.0, opacity))
+        self.scale = max(0.0, scale)
+        self.target.set_frame(self.opacity, self.scale)
+
+    def _enter_done(self):
+        self.phase = "hold"
+        self._arm_hold()
+
+    def _hold_fired(self):
+        self._hold_timer = None
+        self.exit()
+
+    def _exit_done(self):
+        self.phase = "done"
+        self.target.kill()
+
+
+if PopupRelativeLayout is not None:
+
+    class _OsdPopup(PopupRelativeLayout):
+        """OSD popup whose whole frame scales around the centre when drawn.
+
+        The scale is a cairo transform on the existing draw path: a frame only
+        changes the window opacity and the drawn rect, never the geometry.
+        """
+
+        _osd_scale = 1.0
+
+        def set_frame(self, opacity, scale):
+            self._osd_scale = max(0.0, float(scale))
+            win = getattr(getattr(self, "popup", None), "win", None)
+            if win is not None:
+                win.opacity = OSD_OPACITY * max(0.0, min(1.0, float(opacity)))
+            self.draw()
+
+        def draw(self):
+            if not self.configured or self.finalized:
+                return
+            scale = max(0.0, float(getattr(self, "_osd_scale", 1.0)))
+            ctx = self.popup.drawer.ctx
+            width = float(self.width)
+            height = float(self.height)
+            ctx.save()
+            if scale != 1.0:
+                ctx.translate(width / 2.0, height / 2.0)
+                ctx.scale(scale, scale)
+                ctx.translate(-width / 2.0, -height / 2.0)
+            try:
+                self.popup.clear()
+                for control in self.controls:
+                    control.draw()
+                self.popup.drawer.set_source_rgb(BORDER)
+                ctx.new_path()
+                ctx.set_line_width(1.0)
+                ctx.rectangle(0.5, 0.5, width - 1.0, height - 1.0)
+                ctx.stroke()
+            finally:
+                ctx.restore()
+            self.popup.draw()
+
+        def kill(self):
+            global _active_popup, _active_anim
+            if _active_popup is self:
+                _active_popup = None
+            if _active_anim is not None and _active_anim.target is self:
+                _active_anim = None
+            super().kill()
+
+else:  # pragma: no cover - qtile-extras is optional
+    _OsdPopup = None
 
 
 def _kill_active_popup():
-    global _active_popup
+    global _active_popup, _active_anim
+    anim = _active_anim
+    _active_anim = None
+    if anim is not None:
+        anim.cancel()
     popup = _active_popup
     _active_popup = None
     if popup is None:
@@ -496,37 +688,61 @@ def _build_popup_controls(label, percent):
     return controls
 
 
-def _show_qtile_popup(qtile, label, percent):
-    global _active_popup
-    _kill_active_popup()
+def _refresh_popup(popup, label, percent):
+    """Replace the controls of a live OSD so a retrigger shows the new value."""
     controls = _build_popup_controls(label, percent)
-    popup = PopupRelativeLayout(
+    for control in popup.controls:
+        with contextlib.suppress(Exception):
+            control.finalize()
+    popup.controls = controls
+    popup.place_controls()
+    popup.draw()
+
+
+def _show_qtile_popup(qtile, label, percent):
+    global _active_popup, _active_anim
+    popup = _active_popup
+    if _active_anim is not None and not _popup_dead(popup):
+        _refresh_popup(popup, label, percent)
+        _active_anim.retrigger()
+        return
+    _kill_active_popup()
+    call_later = getattr(qtile, "call_later", None)
+    animated = callable(call_later) and _OsdPopup is not None
+    popup = (_OsdPopup if animated else PopupRelativeLayout)(
         qtile,
         width=OSD_WIDTH,
         height=OSD_HEIGHT,
-        controls=controls,
+        controls=_build_popup_controls(label, percent),
         background=BG,
         border=BORDER,
-        border_width=1,
-        opacity=0.96,
+        border_width=0 if animated else 1,
+        opacity=0.0 if animated else OSD_OPACITY,
         close_on_click=True,
         keyboard_navigation=False,
         initial_focus=None,
         hide_on_mouse_leave=False,
-        hide_on_timeout=OSD_TIMEOUT,
+        hide_on_timeout=0 if animated else OSD_TIMEOUT,
     )
     _active_popup = popup
+    if animated:
+        popup._osd_scale = OSD_ENTER_SCALE
+        _active_anim = _OsdAnim(
+            popup, schedule=call_later, cancel=lambda handle: handle.cancel()
+        )
     try:
         popup.show(
             relative_to=8,
             x=0,
             y=-28,
             relative_to_bar=True,
-            hide_on_timeout=OSD_TIMEOUT,
+            hide_on_timeout=0 if animated else OSD_TIMEOUT,
         )
     except Exception:
         _kill_active_popup()
         raise
+    if animated:
+        _active_anim.enter()
 
 
 def _show_osd(label, percent, qtile=None):

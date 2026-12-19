@@ -9734,6 +9734,160 @@ exit 0
             flyout.ui_tween.ANIMATION_SCALE = popup_scale
             flyout.ui_tween.monotonic_ms = real_now
 
+    # osd.py: pop/hold/fade animation (ANIMATION.md §4.2)
+    osd_path = REPO / "osd.py"
+    if osd_path.is_file():
+        if str(REPO) not in sys.path:
+            sys.path.insert(0, str(REPO))
+        spec = importlib.util.spec_from_file_location("checks_osd_animation", osd_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        class _OsdTarget:
+            def __init__(self):
+                self.frames = []
+                self.killed = False
+
+            def set_frame(self, opacity, scale):
+                self.frames.append((opacity, scale))
+
+            def kill(self):
+                self.killed = True
+
+        class _OsdTimer:
+            def __init__(self, delay, callback):
+                self.delay = delay
+                self.callback = callback
+                self.cancelled = False
+                self.fired = False
+
+            def cancel(self):
+                self.cancelled = True
+
+        clock = [0.0]
+        timers = []
+
+        def schedule(delay, callback):
+            timer = _OsdTimer(delay, callback)
+            timers.append(timer)
+            return timer
+
+        def cancel(timer):
+            timer.cancel()
+
+        def pending():
+            return [t for t in timers if not t.cancelled and not t.fired]
+
+        def fire():
+            queue = pending()
+            if not queue:
+                return False
+            timer = queue[0]
+            timer.fired = True
+            clock[0] += timer.delay * 1000.0
+            timer.callback()
+            return True
+
+        def run_phase(anim, phase, limit=400):
+            for _ in range(limit):
+                if anim.phase != phase:
+                    return True
+                if not fire():
+                    return False
+            return False
+
+        real_ms = mod.ui_tween.monotonic_ms
+        real_scale = mod.ui_tween.ANIMATION_SCALE
+        mod.ui_tween.monotonic_ms = lambda: clock[0]
+        try:
+
+            def make_anim():
+                timers.clear()
+                clock[0] = 0.0
+                target = _OsdTarget()
+                return target, mod._OsdAnim(
+                    target, hold_s=1.5, schedule=schedule, cancel=cancel
+                )
+
+            target, anim = make_anim()
+            anim.enter()
+            finished = run_phase(anim, "enter")
+            opacities = [f[0] for f in target.frames]
+            scales = [f[1] for f in target.frames]
+            expect(
+                "osd enter is monotonic from transparent 0.98 to opaque 1.0",
+                finished
+                and len(target.frames) > 2
+                and opacities == sorted(opacities)
+                and scales == sorted(scales)
+                and target.frames[0] == (0.0, mod.OSD_ENTER_SCALE)
+                and target.frames[-1] == (1.0, 1.0),
+            )
+
+            holds = [t for t in pending() if t.delay == 1.5]
+            first_hold = holds[0] if len(holds) == 1 else None
+            anim.retrigger()
+            fresh_holds = [t for t in pending() if t.delay == 1.5]
+            expect(
+                "osd retrigger mid-hold extends the hold",
+                first_hold is not None
+                and first_hold.cancelled
+                and len(fresh_holds) == 1
+                and fresh_holds[0] is not first_hold,
+            )
+
+            exit_start = len(target.frames)
+            fire()  # the extended hold expires
+            mapped = []
+            while anim.phase == "exit":
+                mapped.append(not target.killed)
+                if not fire():
+                    break
+            exit_opacities = [f[0] for f in target.frames[exit_start:]]
+            expect(
+                "osd fade-out completes before the popup is destroyed",
+                len(mapped) > 1
+                and all(mapped)
+                and target.killed
+                and exit_opacities == sorted(exit_opacities, reverse=True)
+                and exit_opacities[-1] == 0.0,
+            )
+
+            target, anim = make_anim()
+            anim.enter()
+            run_phase(anim, "enter")
+            fire()  # hold -> exit
+            fire()  # one frame into the fade
+            before = anim.opacity
+            anim.retrigger()
+            reversed_ok = anim.phase == "enter"
+            fire()
+            no_jump = before <= anim.opacity <= 1.0
+            run_phase(anim, "enter")
+            expect(
+                "osd reversal mid-fade continues from the current opacity",
+                reversed_ok and no_jump and anim.phase == "hold"
+                and anim.opacity == 1.0,
+            )
+
+            mod.ui_tween.ANIMATION_SCALE = 0
+            target, anim = make_anim()
+            anim.enter()
+            snapped_in = target.frames == [(1.0, 1.0)] and anim.phase == "hold"
+            fire()  # hold
+            expect(
+                "osd snaps in one step with animation scale 0",
+                snapped_in and target.killed and anim.phase == "done",
+            )
+
+            expect(
+                "osd fallback without a Qtile instance returns False",
+                mod._show_osd("Volume 50%", 50, None) is False,
+            )
+        finally:
+            mod.ui_tween.ANIMATION_SCALE = real_scale
+            mod.ui_tween.monotonic_ms = real_ms
+
     failed = results.count(False)
     print(f"self-test: {len(results) - failed}/{len(results)} passed")
     return 1 if failed else 0
