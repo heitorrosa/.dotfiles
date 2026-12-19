@@ -9379,6 +9379,151 @@ exit 0
             and cfg.ui_tween.ANIMATION_SCALE == cfg.ANIMATION_SCALE,
         )
 
+    # ui/flyout.py: popup enter/exit tweens (ANIMATION.md §4)
+    flyout_path = REPO / "ui" / "flyout.py"
+    if flyout_path.is_file():
+        if str(REPO) not in sys.path:
+            sys.path.insert(0, str(REPO))
+        from ui import flyout as flyout
+
+        class _FakePopupWin:
+            def __init__(self):
+                self.opacity = 1.0
+
+        class _FakePopupBase:
+            def __init__(self, x=100, y=200, width=200, height=100):
+                self.x, self.y = float(x), float(y)
+                self.width, self.height = width, height
+                self.win = _FakePopupWin()
+                self.placed = []
+
+            def place(self):
+                self.placed.append((self.x, self.y))
+
+        class _FakePopupTimer:
+            def __init__(self, delay, callback):
+                self.delay, self.callback = delay, callback
+                self.cancelled = False
+                self.fired = False
+
+            def cancel(self):
+                self.cancelled = True
+
+        class _FakePopupQtile:
+            def __init__(self):
+                self.timers = []
+
+            def call_later(self, delay, callback):
+                timer = _FakePopupTimer(delay, callback)
+                self.timers.append(timer)
+                return timer
+
+        class _FakePopup:
+            def __init__(self):
+                self.popup = _FakePopupBase()
+                self.qtile = _FakePopupQtile()
+                self._killed = False
+                self.finalized = False
+
+            def show(self, x=None, y=None, relative_to=None):
+                if x is not None:
+                    self.popup.x, self.popup.y = float(x), float(y)
+
+            def kill(self):
+                self._killed = True
+
+        from types import SimpleNamespace
+
+        bar = SimpleNamespace(screen=SimpleNamespace(y=0), y=1042, height=44)
+        clock = [0.0]
+        real_now = flyout.ui_tween.monotonic_ms
+        flyout.ui_tween.monotonic_ms = lambda: clock[0]
+        popup_scale = flyout.ui_tween.ANIMATION_SCALE
+
+        def step_popup(popup, ms=16.0):
+            pending = [
+                t for t in popup.qtile.timers if not t.cancelled and not t.fired
+            ]
+            if not pending:
+                return False
+            timer = pending[-1]
+            timer.fired = True
+            clock[0] += ms
+            timer.callback()
+            return True
+
+        def frames_until_done(popup, limit=200):
+            ys, ops = [], []
+            for _ in range(limit):
+                if not step_popup(popup):
+                    break
+                ys.append(popup.popup.y)
+                ops.append(popup.popup.win.opacity)
+            return ys, ops
+
+        try:
+            popup = _FakePopup()
+            flyout.show_qtile_popup(popup, 120, 900, bar=bar)
+            expect(
+                "popup enter starts 8px toward the bar, fully transparent",
+                popup.popup.y == 908 and popup.popup.win.opacity == 0.0,
+            )
+            ys, ops = frames_until_done(popup)
+            expect(
+                "popup enter offset and opacity are monotonic",
+                len(ys) > 1
+                and all(a >= b for a, b in zip(ys, ys[1:]))
+                and all(a <= b for a, b in zip(ops, ops[1:])),
+            )
+            expect(
+                "popup enter ends at the final spot, opaque and mapped",
+                popup.popup.y == 900 and popup.popup.win.opacity == 1.0
+                and popup._killed is False,
+            )
+
+            flyout.close_qtile_popup(popup)
+            expect(
+                "popup exit keeps the popup mapped until the tween ends",
+                popup._killed is False and popup.popup.y >= 900,
+            )
+            ys, ops = frames_until_done(popup)
+            expect(
+                "popup exit moves back toward the bar and hides at the end",
+                popup._killed is True and popup.popup.y == 908
+                and popup.popup.win.opacity == 0.0
+                and all(a <= b for a, b in zip(ys, ys[1:])),
+            )
+
+            popup = _FakePopup()
+            flyout.show_qtile_popup(popup, 60, 400, bar=bar)
+            step_popup(popup)
+            step_popup(popup)
+            before_y = popup.popup.y
+            before_opacity = popup.popup.win.opacity
+            flyout.close_qtile_popup(popup)
+            step_popup(popup)
+            expect(
+                "popup reversal mid-flight continues from the current value",
+                popup._killed is False
+                and before_y <= popup.popup.y <= 408
+                and 0.0 < popup.popup.win.opacity <= before_opacity,
+            )
+            frames_until_done(popup)
+
+            flyout.ui_tween.ANIMATION_SCALE = 0
+            popup = _FakePopup()
+            flyout.show_qtile_popup(popup, 10, 300, bar=bar)
+            expect(
+                "popup enter snaps with animation scale 0",
+                popup.popup.y == 300 and popup.popup.win.opacity == 1.0
+                and popup.qtile.timers == [],
+            )
+            flyout.close_qtile_popup(popup)
+            expect("popup exit snaps with animation scale 0", popup._killed is True)
+        finally:
+            flyout.ui_tween.ANIMATION_SCALE = popup_scale
+            flyout.ui_tween.monotonic_ms = real_now
+
     failed = results.count(False)
     print(f"self-test: {len(results) - failed}/{len(results)} passed")
     return 1 if failed else 0

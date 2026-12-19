@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 
+from .flyout import close_qtile_popup, show_qtile_popup
 from .geometry import menu_position
 from .previews import _safe_getattr
 
@@ -67,13 +68,7 @@ class MenuMixin:
         try:
             old = self._menu
             self._menu = None
-            if old is not None:
-                fn = _safe_getattr(old, "kill", None) or _safe_getattr(old, "hide", None)
-                if callable(fn):
-                    try:
-                        fn()
-                    except Exception:
-                        pass
+            close_qtile_popup(old)
             entries = []
             if item.kind == "volume":
                 entries.append(("Mute" if not self._muted else "Unmute", self._toggle_mute))
@@ -134,12 +129,9 @@ class MenuMixin:
             )
             self._menu = menu
             try:
-                menu.show(x=menu_x, y=menu_y, relative_to=1)
-            except TypeError:
-                try:
-                    menu.show()
-                except Exception:
-                    logger.debug("DockWidget: menu show failed", exc_info=True)
+                show_qtile_popup(menu, menu_x, menu_y, bar=bar)
+            except Exception:
+                logger.debug("DockWidget: menu show failed", exc_info=True)
         except Exception:
             logger.exception("DockWidget: context menu failed")
             self._menu = None

@@ -7,6 +7,7 @@ try:
 except Exception:  # pragma: no cover - qtile-extras is optional
     PopupGridLayout = PopupSlider = PopupText = None
 
+from . import tween as ui_tween
 from .geometry import menu_position
 
 _active_flyout = None
@@ -32,13 +33,210 @@ def popup_is_active(popup):
     )
 
 
+# -- popup enter/exit tween (ANIMATION.md §4) ------------------------------
+# One popup animation at a time: a new popup finishes an old exit, and a close
+# during an enter reverses from the current offset/opacity (no jump).
+POPUP_ENTER_MS = 160
+POPUP_EXIT_MS = 90
+POPUP_OFFSET = 8
+POPUP_FRAME_INTERVAL = 0.016
+
+_popup_anim = None
+
+
+def _popup_base(popup):
+    """The toolkit's underlying popup (PopupGridLayout and PopupMenu wrap one)."""
+    base = getattr(popup, "popup", None)
+    return popup if base is None else base
+
+
+def _popup_now():
+    return ui_tween.monotonic_ms()
+
+
+def _popup_anchor_offset(grow):
+    """8 px on the bar side of the final spot: where the popup slides from/to."""
+    return -POPUP_OFFSET * grow
+
+
+def _popup_grow(bar, y, height, qtile=None):
+    """+1 when the popup grows downward from the bar, -1 when upward."""
+    if bar is None:
+        return -1
+    screen = getattr(bar, "screen", None)
+    origin = getattr(qtile, "current_screen", None) or screen
+    origin_y = float(getattr(origin, "y", 0) or 0) if origin is not None else 0.0
+    bar_y = float(getattr(bar, "y", 0) or 0) - origin_y
+    bar_h = float(getattr(bar, "height", 0) or 0)
+    above = float(y) + float(height) / 2.0 <= bar_y + bar_h / 2.0
+    return -1 if above else 1
+
+
+def _popup_apply(base, x, y, offset, opacity):
+    """Move the popup window and set its opacity; content is never redrawn."""
+    base.x = int(round(x))
+    base.y = int(round(y + offset))
+    place = getattr(base, "place", None)
+    if callable(place):
+        place()
+    win = getattr(base, "win", None)
+    if win is not None:
+        win.opacity = max(0.0, min(1.0, opacity))
+
+
+def _popup_stop(anim):
+    """Take an animation over: stop its clock without ending it."""
+    timer = anim.get("timer")
+    if timer is not None:
+        try:
+            timer.cancel()
+        except Exception:
+            pass
+        anim["timer"] = None
+    tween = anim.get("tween")
+    if tween is not None:
+        tween.cancel()
+
+
+def _popup_finish(anim):
+    """Jump an animation to its end state (an exit then kills the popup)."""
+    timer = anim.get("timer")
+    if timer is not None:
+        try:
+            timer.cancel()
+        except Exception:
+            pass
+        anim["timer"] = None
+    tween = anim.get("tween")
+    if tween is not None:
+        tween.step(_popup_now() + 1e9)
+
+
+def _popup_drive(popup, duration, easing, frame, done):
+    """Run one tween on qtile's event loop; None means it snapped immediately."""
+    if ui_tween.ANIMATION_SCALE <= 0:
+        frame(1.0)
+        done()
+        return None
+    base = _popup_base(popup)
+    qtile = getattr(popup, "qtile", None) or getattr(base, "qtile", None)
+    if not callable(getattr(qtile, "call_later", None)):
+        frame(1.0)
+        done()
+        return None
+    anim = {"popup": popup, "timer": None, "tween": None}
+
+    def tick():
+        anim["timer"] = None
+        if not popup_is_active(popup):
+            return
+        if tween.step(_popup_now()):
+            try:
+                anim["timer"] = qtile.call_later(POPUP_FRAME_INTERVAL, tick)
+            except Exception:
+                logger.debug("popup frame timer failed", exc_info=True)
+
+    tween = ui_tween.Tween(duration, frame, done, easing=easing)
+    anim["tween"] = tween
+    tween.start(_popup_now())
+    try:
+        anim["timer"] = qtile.call_later(POPUP_FRAME_INTERVAL, tick)
+    except Exception:
+        logger.debug("popup frame timer failed", exc_info=True)
+        tween.step(_popup_now() + 1e9)
+        return None
+    return anim
+
+
+def _popup_kill(popup):
+    try:
+        popup.kill()
+    except Exception:
+        logger.debug("popup kill failed", exc_info=True)
+
+
+def show_qtile_popup(popup, x=None, y=None, bar=None):
+    """Show a popup and slide/fade it in from the bar side (160 ms)."""
+    global _popup_anim
+    if popup is None:
+        return False
+    if _popup_anim is not None:
+        _popup_finish(_popup_anim)
+        _popup_anim = None
+    if x is not None and y is not None:
+        try:
+            popup.show(x=x, y=y, relative_to=1)
+        except TypeError:
+            popup.show()
+    else:
+        popup.show()
+    popup._flyout_shown = True
+    base = _popup_base(popup)
+    final_x = float(getattr(base, "x", 0) or 0)
+    final_y = float(getattr(base, "y", 0) or 0)
+    growth = _popup_grow(
+        bar, final_y, float(getattr(base, "height", 0) or 0),
+        getattr(popup, "qtile", None),
+    )
+    popup._flyout_xy = (final_x, final_y)
+    popup._flyout_grow = growth
+    start = _popup_anchor_offset(growth)
+    _popup_apply(base, final_x, final_y, start, 0.0)
+
+    def frame(eased):
+        _popup_apply(base, final_x, final_y, start * (1.0 - eased), eased)
+
+    anim = _popup_drive(popup, POPUP_ENTER_MS, ui_tween.ease_out_cubic, frame, lambda: None)
+    if anim is not None:
+        anim["kind"] = "enter"
+    _popup_anim = anim
+    return True
+
+
 def close_qtile_popup(popup):
-    """Kill a popup if it is still alive; never raises."""
+    """Close a live popup: exit tween first (90 ms), then kill; never raises."""
+    global _popup_anim
     if popup is None:
         return
     try:
-        if popup_is_active(popup):
-            popup.kill()
+        if not popup_is_active(popup):
+            return
+        anim = _popup_anim
+        if anim is not None and anim.get("popup") is popup and anim.get("kind") == "enter":
+            _popup_stop(anim)
+            _popup_anim = None
+        elif anim is not None:
+            _popup_finish(anim)
+            _popup_anim = None
+        if not popup_is_active(popup):
+            return
+        if not getattr(popup, "_flyout_shown", False):
+            _popup_kill(popup)
+            return
+        base = _popup_base(popup)
+        final_x, final_y = getattr(popup, "_flyout_xy", (None, None))
+        if final_x is None:
+            final_x = float(getattr(base, "x", 0) or 0)
+            final_y = float(getattr(base, "y", 0) or 0)
+        growth = int(getattr(popup, "_flyout_grow", -1) or -1)
+        win = getattr(base, "win", None)
+        start_offset = float(getattr(base, "y", final_y) or final_y) - final_y
+        start_opacity = (
+            float(getattr(win, "opacity", 1.0) or 0.0) if win is not None else 1.0
+        )
+        end_offset = _popup_anchor_offset(growth)
+
+        def frame(eased):
+            offset = start_offset + (end_offset - start_offset) * eased
+            _popup_apply(base, final_x, final_y, offset, start_opacity * (1.0 - eased))
+
+        def done():
+            _popup_kill(popup)
+
+        anim = _popup_drive(popup, POPUP_EXIT_MS, ui_tween.ease_in_quad, frame, done)
+        if anim is not None:
+            anim["kind"] = "exit"
+        _popup_anim = anim
     except Exception:
         logger.debug("popup close failed", exc_info=True)
 
@@ -176,10 +374,7 @@ class Flyout:
             popup_x, popup_y = menu_position(
                 self.bar, self.qtile, self.anchor_x(self.bar), width, height
             )
-            try:
-                popup.show(x=popup_x, y=popup_y, relative_to=1)
-            except TypeError:
-                popup.show()
+            show_qtile_popup(popup, popup_x, popup_y, bar=self.bar)
             _active_flyout = self
             self.schedule_poll(self.qtile)
             return True

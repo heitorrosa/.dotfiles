@@ -29,6 +29,7 @@ from pathlib import Path
 
 from libqtile.log_utils import logger
 
+from .flyout import close_qtile_popup, show_qtile_popup
 from .geometry import menu_position
 
 try:  # pragma: no cover - qtile-extras is optional
@@ -599,10 +600,7 @@ class TrayStatusNotifier(TrayStatusNotifierBase):
         popup, self._tray_popup = self._tray_popup, None
         if popup is None or getattr(popup, "_killed", False) or getattr(popup, "finalized", False):
             return False
-        try:
-            popup.kill()
-        except Exception:
-            logger.debug("tray overflow close failed", exc_info=True)
+        close_qtile_popup(popup)
         return True
 
     def _tray_popup_closed(self, popup):
@@ -681,7 +679,7 @@ class TrayStatusNotifier(TrayStatusNotifierBase):
             popup_x, popup_y = menu_position(
                 bar, qtile, right - width / 2.0, width, height
             )
-            popup.show(x=popup_x, y=popup_y, relative_to=1)
+            show_qtile_popup(popup, popup_x, popup_y, bar=bar)
         except Exception:
             logger.debug("tray overflow popup failed", exc_info=True)
             return False
