@@ -6,8 +6,10 @@ timings/easing, the tween API, acceptance checks and the implementation split. I
 values; it does not edit configs or code. Related: [VISUAL_SPEC.md](./VISUAL_SPEC.md) (look),
 [VISUAL_PARITY.md](./VISUAL_PARITY.md) (measured acceptance), [REFERENCE.md](./REFERENCE.md).
 
-Status: design. Implementation is split S1–S7 (§7). Compositor frame-time numbers for S6
-are measured and recorded in §3.4; the fallback ladder stays for future regressions.
+Status: implemented (S1–S6 done, S7 verified live, 2026-12-18): pill slide, popup enter/exit,
+switcher cards, OSD pop/hold/fade and picom C1–C5 are deployed and running. Implementation
+split is in §7. Compositor frame-time numbers for S6 are measured and recorded in §3.4; the
+fallback ladder stays for future regressions.
 
 ## 1. Intent
 
