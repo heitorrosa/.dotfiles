@@ -1,0 +1,244 @@
+# ANIMATION.md — motion design for the Qtile X11 rice
+
+Scope: animation design for the Qtile X11 stack (Qtile 0.37.1 + qtile-extras + picom 13) on
+dual 1080p outputs driven by an Intel HD 520 (T470s). This document fixes intent, ownership,
+timings/easing, the tween API, acceptance checks and the implementation split. It proposes
+values; it does not edit configs or code. Related: [VISUAL_SPEC.md](./VISUAL_SPEC.md) (look),
+[VISUAL_PARITY.md](./VISUAL_PARITY.md) (measured acceptance), [REFERENCE.md](./REFERENCE.md).
+
+Status: design. Implementation is split S1–S7 (§7). Compositor frame-time numbers are
+pending S6; this document records the measurement procedure and the fallback ladder.
+
+## 1. Intent
+
+Heavy, deliberate motion, consistent with the warm espresso/cream aesthetic: motion should
+feel like the UI settling into place, not like it is racing.
+
+- **Heavy, not slow.** Entry uses decelerate easing (fast start, long settle) at 120–180 ms;
+  exit uses accelerate easing (long start, quick leave) at 80–120 ms. Motion is visible but
+  never blocks the next action.
+- **Motion explains a state change.** Every animation is tied to one event: window open/
+  close, workspace switch, popup open/close, OSD appear/dismiss. No idle or decorative
+  loops (the dock hover bounce that already exists stays as-is).
+- **Never in the way of typing or video.** No animation on keystroke echo, terminal content,
+  video surfaces or fullscreen windows. Animated windows are chrome and transient UI only.
+- **One warm language.** Opacity fades and small scale/offset moves only; no rotation, no
+  bounce, no spring overshoot (except the existing dock hover). Everything reads as the same
+  material as the pill: `#1a1714` fill, `#d2b48c` accent.
+- **Cheap by construction.** Only composite-friendly properties: offset, opacity, color.
+  No relayout, no font/metric changes, no per-frame blur reconfiguration. Target 60 Hz on the
+  HD 520 with the T103-measured dual_kawase blur (4/4) still enabled.
+- **Scalable and skippable.** One global `ANIMATION_SCALE` (config.py) multiplies every
+  duration; `0` jumps to the end state. Every tween is cancellable and reversal-safe.
+
+## 2. Layering
+
+Three layers can move pixels in this stack; each owns exactly one kind of motion.
+
+| Layer | Owner | Animates | Why this owner |
+|---|---|---|---|
+| Whole-window motion (map/unmap, workspace hide/show, popup menus) | picom 13 (`configs/picom/picom.conf`) | opacity, scale, offset of an X window | The compositor is the only place that sees every window map/unmap and can animate a window's rendered result without the client or WM relayouting. |
+| Qtile layouts | none | nothing | Qtile layouts compute geometry synchronously on every event; there is no layout animation hook, and wrapping layouts to interpolate geometry would fight `_NET_WM` restacking, borders and the 12 px gaps (§5). |
+| Widget-drawn motion (pill bar, popups drawn by Qtile, switcher, OSD) | Qtile Python via `ui/tween.py` | offset, opacity, color inside an already-mapped window | These are pixels drawn by Qtile into one X window (bar or popup); a tween changes only what is drawn, never the window tree, so it is relayout-free by definition. |
+
+Verified facts this split relies on:
+
+- The installed picom is v13 (`picom --version` → `v13 (/srcdest/picom revision d87a5ba)`) and
+  its binary contains the animation engine: `animations`, `triggers`, `preset`, presets
+  `slide-in`/`slide-out`/`fly-in`/`fly-out`, parser strings
+  `animations = { triggers = [%s]; }` and `Using animation preset: %s`.
+- The current `picom.conf` has `fading = false` (`configs/picom/picom.conf:28`) and no
+  `animations` block; the animation engine is additive to the existing blur/opacity rules.
+- Qtile widgets already run a 16 ms animation poll when animating
+  (`dock.py` `self._animating` → `delay = 0.016`), which the shared tween helper reuses.
+
+Consequence: picom never animates the bar window (it is excluded, §3), and Qtile never tries
+to animate app windows. The two layers never touch the same pixels.
+
+## 3. Compositor spec (picom)
+
+### 3.1 Animation blocks
+
+Semantics are fixed here; exact key spelling is pinned against the installed v13 parser in
+S6 (the parser is a small animation script language: `animations = ( { triggers = [...];
+... } )`, presets `slide-in`/`slide-out`/`fly-in`/`fly-out` plus property expressions such as
+`opacity = { duration = ...; start = ...; end = ...; }`).
+
+| # | Trigger | Effect | Duration | Easing | Notes |
+|---|---|---|---|---|---|
+| C1 | `open` | appear: opacity 0→1 **and** scale 0.97→1 (center origin) | 150 ms | decelerate (ease-out cubic) | Normal windows only. |
+| C2 | `close` (reverse of open) | disappear: opacity 1→0, scale 1→0.97 | 100 ms | accelerate (ease-in quad) | Faster than open: leaving should not linger. |
+| C3 | `hide` (workspace leave) | opacity 1→0, **no scale, no offset** | 120 ms | accelerate | Opacity only: scaling a full window forces a full re-blur/resample each frame. |
+| C4 | `show` (workspace enter) | opacity 0→1, no scale, no offset | 120 ms | decelerate | Pairs with C3 so a switch is a cross-fade, not a slide. |
+| C5 | popup menu `open`/`close` | opacity 0→1 / 1→0 | 80 ms | linear-ish (short) | Menus must feel instant; no scale (text shimmer). |
+
+Sketch (values are the spec; key names validated in S6):
+
+```
+# picom.conf additions
+animations = (
+  # C1/C2 normal app windows
+  { triggers = [ "open" ];   match = "!fullscreen && !window_type = 'menu' ...";
+    duration = 0.150; preset = "slide-in"; scale = { start = 0.97; end = 1.0; };
+    opacity = { start = 0.0; end = 1.0; }; easing = "decelerate"; },
+  { triggers = [ "close" ];  duration = 0.100; easing = "accelerate"; ... },
+  # C3/C4 workspace switch (hide/show), opacity only
+  { triggers = [ "hide" ];   duration = 0.120; opacity = { start = 1.0; end = 0.0; }; },
+  { triggers = [ "show" ];   duration = 0.120; opacity = { start = 0.0; end = 1.0; }; },
+  # C5 popup menus
+  { triggers = [ "open" ];   match = "window_type = 'menu' || ..."; duration = 0.080; ... },
+);
+```
+
+`fading` stays `false`: the animation blocks own opacity. S6 verifies that the engine does
+not depend on the legacy fading path; if it does, enable `fading` only together with an
+exclude list covering the same windows as the animation exclusions.
+
+### 3.2 Exclusions
+
+Animation exclusions (match expressions, in addition to the existing rule order in
+`picom.conf`):
+
+- `fullscreen` — no motion on a fullscreen window; a scale/fade would break video edges and
+  cost a full-screen re-blur.
+- `class_i = 'mpv' || class_i = 'vlc'` — video surfaces stay opaque and still (already
+  `blur-background = false` for them).
+- `override_redirect && bounding_shaped` — the Qtile bar window (44 px transparent window,
+  42 px pill, radius 18 px). The bar animates through Qtile tweens (§4); picom must not also
+  fade it, or the two layers would double-animate.
+- `class_i = 'kitty'` — terminals: zero added latency on map, and kitty keeps its own
+  background opacity.
+
+Blur stays on (`blur-background = true`, dual_kawase 4/4 per T103). The exclusions above
+protect the heavy windows; animated normal windows keep their existing rules
+(focused 0.94 / unfocused 0.88, radius 12).
+
+### 3.3 Measurement and fallback
+
+Measure before tuning, once per change (S6), with the session idle otherwise:
+
+1. Baseline paint cost: `picom --benchmark` (and `--benchmark-wid` on a normal window) for a
+   raw number without window churn.
+2. Workspace switch: script 10 switches (Qtile IPC `group next`/`prev` or `Super+1..0`),
+   sampling `pidstat -p $(pgrep -o picom) 1` and `ps -o %cpu= -p $(pgrep -o picom)`; read
+   `~/.cache/picom.log` (debug log) for frame/animation lines.
+3. Bar toggle: 10 show/hide cycles at the bottom edge with the same sampling.
+4. Derive frame interval from paint count / wall time; report p50 and p95 interval and the
+   dropped-frame count (interval > 16.7 ms) for both scenarios.
+
+Fallback ladder if frames drop (p95 > 16.7 ms or visible stutter), in order:
+(1) drop C2 (close) animation; (2) C1 opacity-only, no scale; (3) shorten C1 to 120 ms;
+(4) blur 3/3; (5) `blur-background = false` or the xrender fallback
+(`configs/picom/picom-xrender.conf`). Each step is documented with before/after numbers in
+VISUAL_PARITY.md §3 and this file.
+
+## 4. Widget spec (Qtile Python)
+
+### 4.1 Shared tween helper: `ui/tween.py`
+
+One module, no Qtile imports, unit-testable under `checks.py --self-test`:
+
+```python
+# ui/tween.py (API)
+ANIMATION_SCALE = 1.0          # set from config.py at import/reconfigure
+
+def ease_out_cubic(t): ...    # 1-(1-t)^3
+def ease_in_quad(t): ...      # t*t
+
+class Tween:
+    def __init__(self, duration_ms, on_frame, on_done=None, delay_ms=0.0,
+                 easing=ease_out_cubic, clock=time.monotonic): ...
+    def start(self): ...            # idempotent; delay honored on the monotonic clock
+    def cancel(self, finish=False): ...  # finish=True snaps to 1.0 and calls on_done
+    @property
+    def running(self): ...
+    def tick(self, now=None): ...   # True while running; calls on_frame(eased 0..1)
+```
+
+Rules:
+
+- **Monotonic clock only** (`time.monotonic`), never wall time; progress is
+  `(now - start - delay) / duration`, clamped.
+- `duration_ms` is multiplied by `ANIMATION_SCALE`; `0` means `tick()` immediately delivers
+  1.0 once and completes.
+- **Reversal-safe**: starting a new tween on the same property cancels the previous one and
+  starts from the current value (no jump). `cancel()` never calls `on_done`; `cancel(finish=True)`
+  does.
+- `on_frame` receives the eased progress and must only set offset/opacity/color; an exception
+  cancels the tween and logs. No relayout, no allocation per frame beyond what the widget
+  already does.
+- The owning widget drives `tick()` from its existing poll loop (the dock's 16 ms
+  `_animating` timer; popup/OSD use Qtile's timer or the popup's own timeout).
+
+`ANIMATION_SCALE` lives in `config.py` next to the other tunables, default `1.0`.
+
+### 4.2 Per-widget spec
+
+| Widget | File / class | Animation | Duration | Property |
+|---|---|---|---|---|
+| Pill bar show | `dock.py` `DockWidget._show_bar` | slide in | 180 ms | pill y-offset only (from +8 px to 0) |
+| Pill bar hide | `dock.py` `DockWidget._hide_bar` | slide out | 120 ms | pill y-offset only (0 to +8 px) |
+| Popups enter | `ui/menus.py` `MenuMixin`, `ui/flyout.py` `Flyout`, workspaces/volume menus | fade in | 160 ms | opacity |
+| Popups exit | same | fade out, window stays mapped until the exit ends | 90 ms | opacity |
+| Switcher cards | `switcher.py` `SwitcherPopup` (`PopupGridLayout`) | fade + scale 0.96→1 | 150 ms | per-card opacity/scale |
+| OSD | `osd.py` `_show_qtile_popup` (240×76, `OSD_TIMEOUT = 1.5`) | pop in, existing hold, fade out | 140 ms | opacity + scale 0.98→1 |
+
+Notes:
+
+- Pill bar: the pill is drawn by `DockWidget` inside the 44 px bar window; the tween moves
+  only the drawn pill offset, never the bar window geometry. Auto-hide timing (0.55 s) is
+  unchanged; the hide tween finishes inside that window.
+- Popups: `map → tween → hold → exit tween → kill`. The popup is not unmapped/relaid out
+  during the exit; `close_qtile_popup()` in `ui/flyout.py` stays the single close path and
+  the exit tween is cancelled-to-end if a new popup opens.
+- Switcher: cards animate on first paint and on selection change; thumbnails are already
+  rendered asynchronously (`ui/previews.py`), the tween only affects the card's drawn
+  opacity/scale.
+- OSD: the pop replaces the current instant show; the hold is the existing
+  `hide_on_timeout=OSD_TIMEOUT`, and the fade runs on the kill path so the OSD never stays
+  mapped.
+
+## 5. Non-goals
+
+- **No Wayland-only mechanisms** (no wlr-layer-shell, no `wlr` compositor effects, no
+  Hyprland-style bezier window animations): this is an X11 session; anything that needs a
+  Wayland protocol is out.
+- **No layout animations**: no interpolation of tiled window geometry, no animated gaps or
+  borders; Qtile layouts recompute synchronously and animating them would fight the WM.
+- **No eww/AGS**: no external widget daemon; motion stays inside Qtile's own widgets and
+  picom.
+- **No per-frame blur on animated windows**: no blur radius/strength animation, no animated
+  blur behind a moving window; blur is static per window and exclusions protect heavy ones.
+
+## 6. Acceptance
+
+- **Unit self-tests in `scripts/checks.py` (`--self-test`)**:
+  - tween math: `ease_out_cubic(0) == 0`, `(1) == 1`, monotonically increasing, midpoint
+    above linear; `ease_in_quad` mirror; clamping outside 0..1;
+  - `Tween`: delay honored, `ANIMATION_SCALE = 0` delivers exactly one 1.0 frame, cancel
+    without finish never calls `on_done`, `cancel(finish=True)` does, reversal starts from
+    the current value, exception in `on_frame` cancels;
+  - per-widget frame calls: fake draw target counting offset/opacity writes per `tick()`
+    for the pill bar, one popup, the switcher card and the OSD (no relayout calls; only the
+    allowed properties change).
+  - a new `behavior.animations` entry in `BEHAVIOR_CHECKS` when a live check is feasible.
+- **Visual A/B**: `scripts/capture.sh` / `scripts/visual-smoke.sh` screenshots at rest,
+  mid-animation and after: the final frame must be pixel-identical to the pre-animation
+  rest frame (no drift), and the mid frame must differ (the animation actually ran).
+- **Frame-time measurement** (§3.3): report p50/p95 frame interval, dropped frames and
+  picom CPU for a workspace switch and a bar toggle. Pass: p95 ≤ 16.7 ms and ≤ 2 dropped
+  frames per 10 operations on the HD 520 with T103 blur still at 4/4.
+
+## 7. Task split (proposed)
+
+| Task | Scope | Depends on | Done when |
+|---|---|---|---|
+| S1 | `ui/tween.py` + tween/math self-tests in `checks.py` | — | self-tests pass; API frozen |
+| S2 | Bar pill slide (show/hide) via the dock poll loop | S1 | 180/120 ms offset-only; A/B screenshots |
+| S3 | Popup enter/exit tweens (`ui/menus.py`, `ui/flyout.py`, workspaces/volume menus) | S1 | 160/90 ms; mapped until exit ends |
+| S4 | Switcher card fade+scale | S1 | 150 ms; thumbnails unaffected |
+| S5 | OSD pop/hold/fade | S1 | 140 ms + existing 1.5 s hold |
+| S6 | picom `animations` blocks, exclusions, measurement + fallback numbers | — | §3.3 numbers recorded; C1–C5 live |
+| S7 | Docs tune: fold measured numbers into this file + VISUAL_PARITY.md | S2–S6 | doc matches measured behavior |
+
+S1 blocks S2–S5; S6 is independent and can land first; S7 is last.
