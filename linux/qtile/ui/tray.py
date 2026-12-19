@@ -17,8 +17,10 @@ T87 caps the tray at ``max_visible`` slots with a chevron overflow popup above
 the bar, and persists the icon order by SNI Id. The bar forwards ButtonPress and
 ButtonRelease to widgets but MotionNotify only as enter/leave, so reordering is
 press-to-pick then release-to-place (a release on the picked icon is a normal
-click) instead of a live drag. Right click prefers the app's qtile-extras
-DBusMenu and only falls back to the SNI ContextMenu when that path fails.
+click) instead of a live drag. Leaving the tray or releasing on dead space
+cancels the pick, and the order file is shared and re-read so both bars agree.
+Right click prefers the app's qtile-extras DBusMenu and only falls back to the
+SNI ContextMenu when that path fails.
 """
 
 import asyncio
@@ -155,13 +157,19 @@ def _tray_prune_order(order, items):
 
 
 def _tray_move_order(order, source, target):
-    """Id order with source moved into target's slot; others shift."""
+    """Id order with source moved into target's slot; others shift.
+
+    The target index is taken before the removal, so moving onto the next
+    icon (source right before target) still swaps them instead of re-inserting
+    source at its old position.
+    """
     order = [str(item_id) for item_id in order or ()]
     source, target = str(source), str(target)
     if source == target or source not in order or target not in order:
         return order
+    index = order.index(target)
     order.remove(source)
-    order.insert(order.index(target), source)
+    order.insert(min(index, len(order)), source)
     return order
 
 
@@ -537,7 +545,15 @@ class TrayStatusNotifier(TrayStatusNotifierBase):
             return []
 
     def _tray_ordered(self):
-        """SNI items in persisted order; unknown ids keep arrival order."""
+        """SNI items in persisted order; unknown ids keep arrival order.
+
+        The order file is shared by every bar's tray, so it is re-read instead
+        of trusting the copy loaded at init: a reorder on one screen shows on
+        the other and a stale tray cannot overwrite it on its next place.
+        """
+        saved = _tray_load_order(self.order_path)
+        if saved:
+            self._tray_order = saved
         return _tray_apply_order(self._tray_items(), self._tray_order)
 
     def _tray_layout(self):
@@ -564,6 +580,13 @@ class TrayStatusNotifier(TrayStatusNotifierBase):
         self._tray_order = _tray_prune_order(self._tray_order, self._tray_items())
         self._tray_picked = None
         _tray_save_order(self.order_path, self._tray_order)
+        self.draw()
+
+    def _tray_cancel_pick(self):
+        """Drop a pick without moving anything (release outside, pointer left)."""
+        if self._tray_picked is None:
+            return
+        self._tray_picked = None
         self.draw()
 
     def _tray_close_overflow(self):
@@ -824,7 +847,11 @@ class TrayStatusNotifier(TrayStatusNotifierBase):
             callback()
 
     def button_release(self, x, y, button):
-        """Release over another icon commits a pick; over the pick it is a click."""
+        """Release over another icon commits a pick; over the pick it is a click.
+
+        A release on dead space (padding, chevron, outside the widget after a
+        drag) drops the pick instead of leaving it armed for the next click.
+        """
         if int(button) != 1 or self._tray_picked is None:
             return
         picked = self._tray_picked
@@ -838,6 +865,17 @@ class TrayStatusNotifier(TrayStatusNotifierBase):
             if self._tray_click_global(icon, 1, x, y):
                 _tray_focus_app(self, icon)
             self.draw()
+            return
+        self._tray_cancel_pick()
+
+    def mouse_leave(self, x, y):
+        """Leaving the tray while an icon is picked cancels the pick.
+
+        The bar forwards the release to the widget under the pointer, so a
+        drag that ends outside this widget would never reach button_release
+        and the pick would stay armed.
+        """
+        self._tray_cancel_pick()
 
     async def _config_async(self):
         await super()._config_async()

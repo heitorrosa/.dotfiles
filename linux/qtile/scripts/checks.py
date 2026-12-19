@@ -1984,6 +1984,15 @@ def tray_overflow_problems(config_path=None, tray_path=None):
     for method in ("_tray_show_overflow", "_tray_close_overflow", "button_release"):
         if _class_method_source(source, "TrayStatusNotifier", method) is None:
             problems.append(f"TrayStatusNotifier missing {method}()")
+    release_src = _class_method_source(source, "TrayStatusNotifier", "button_release") or ""
+    if "_tray_cancel_pick(" not in release_src:
+        problems.append("button_release does not cancel a pick on dead space")
+    leave_src = _class_method_source(source, "TrayStatusNotifier", "mouse_leave") or ""
+    if "_tray_cancel_pick(" not in leave_src:
+        problems.append("mouse_leave does not cancel a pick")
+    ordered_src = _class_method_source(source, "TrayStatusNotifier", "_tray_ordered") or ""
+    if "_tray_load_order(" not in ordered_src:
+        problems.append("_tray_ordered does not re-read the shared order file")
     press_src = _class_method_source(source, "TrayStatusNotifier", "button_press") or ""
     if "_tray_slot(" not in press_src or "_tray_show_overflow(" not in press_src:
         problems.append("button_press does not hit-test slots or open the overflow")
@@ -2065,6 +2074,10 @@ def tray_overflow_problems(config_path=None, tray_path=None):
             problems.append("tray order prune keeps stale or drops new ids")
         if ns["_tray_move_order"](["a", "b", "c"], "c", "a") != ["c", "a", "b"]:
             problems.append("tray move does not shift the order")
+        if ns["_tray_move_order"](["a", "b", "c"], "a", "b") != ["b", "a", "c"]:
+            problems.append("tray move onto the next icon does not take its slot")
+        if ns["_tray_move_order"](["a", "b", "c"], "b", "c") != ["a", "c", "b"]:
+            problems.append("tray move onto the last icon does not take its slot")
         slot = ns["_tray_slot_at"]
         if slot(3, 3, 16, 3) != 0 or slot(22, 3, 16, 3) != 1:
             problems.append("tray slot hit-test misses icons")
