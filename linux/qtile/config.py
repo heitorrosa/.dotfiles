@@ -2322,6 +2322,18 @@ class FloatingPillBar(bar.Bar):
         ("hot_zone", 8, "Bottom edge reveal zone in pixels."),
     ]
 
+    # ANIMATION.md §4.2: show decelerates in over 180 ms, hide accelerates out
+    # over 120 ms; frames come from the bar's own 16 ms timer.
+    SLIDE_SHOW_MS = 180.0
+    SLIDE_HIDE_MS = 120.0
+    SLIDE_FRAME_INTERVAL = 0.016
+
+    # Slide state; class defaults keep bare object.__new__ harnesses working.
+    _slide = None
+    _slide_handle = None
+    _slide_target_hidden = False
+    _slide_showing = True
+
     def __init__(self, widgets, size, **config):
         super().__init__(widgets, size, **config)
         self.add_defaults(self.EXTRA_DEFAULTS)
@@ -2347,6 +2359,7 @@ class FloatingPillBar(bar.Bar):
     def finalize(self):
         self._finalized = True
         self._cancel_hide()
+        self._cancel_slide()
         super().finalize()
 
     # -------------------------------------------------------------- pill drawing
@@ -2530,6 +2543,98 @@ class FloatingPillBar(bar.Bar):
         self._apply_pill_shape(hidden)
         return hot
 
+    # -------------------------------------------------------------- slide
+    def _slide_span(self):
+        """Distance between the shown y and the hidden hot-strip offset."""
+        height = int(self.height)
+        hot = max(1, min(height - 1, int(self.hot_zone)))
+        return height - hot
+
+    def _cancel_slide(self):
+        handle = getattr(self, "_slide_handle", None)
+        self._slide_handle = None
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Exception:
+                pass
+        self._slide = None
+
+    def _schedule_slide_tick(self):
+        qtile = getattr(self, "qtile", None)
+        if self._finalized or qtile is None:
+            return
+        try:
+            self._slide_handle = qtile.call_later(
+                self.SLIDE_FRAME_INTERVAL, self._slide_tick
+            )
+        except Exception:
+            self._slide_handle = None
+            logger.debug("FloatingPillBar: slide timer failed", exc_info=True)
+
+    def _slide_tick(self):
+        self._slide_handle = None
+        slide = self._slide
+        if slide is None or self._finalized:
+            return
+        if slide.step(ui_tween.monotonic_ms()):
+            self._schedule_slide_tick()
+
+    def _slide_frame(self, eased):
+        """Move only the window's y offset: no layout, pill or shape work."""
+        window = getattr(self, "window", None)
+        if window is None:
+            return
+        fraction = (1.0 - eased) if self._slide_showing else eased
+        offset = int(round(self._slide_span() * fraction))
+        window.place(
+            int(self.x), int(self.y) + offset, int(self.width), int(self.height), 0, None
+        )
+
+    def _start_slide(self, target_hidden):
+        """Slide between the shown and hidden offsets (ANIMATION.md §4.2)."""
+        self._cancel_slide()
+        self._slide_target_hidden = bool(target_hidden)
+        self._slide_showing = not target_hidden
+        easing = ui_tween.ease_in_quad if target_hidden else ui_tween.ease_out_cubic
+        duration = self.SLIDE_HIDE_MS if target_hidden else self.SLIDE_SHOW_MS
+        self._slide = ui_tween.Tween(
+            duration, self._slide_frame, self._slide_done, easing=easing
+        )
+        if ui_tween.ANIMATION_SCALE <= 0:
+            # Scale 0 snaps to the end state exactly like the pre-animation code.
+            self._slide = None
+            self._slide_done()
+            return
+        self._slide.start(ui_tween.monotonic_ms())
+        self._schedule_slide_tick()
+
+    def _slide_done(self):
+        """Settle on the exact final offset, then commit the hidden state."""
+        target = self._slide_target_hidden
+        self._slide = None
+        try:
+            hot = self._place_window(hidden=target)
+        except Exception:
+            logger.debug("FloatingPillBar: slide settle failed", exc_info=True)
+            hot = max(1, min(int(self.height) - 1, int(self.hot_zone)))
+        self._hidden = target
+        if target:
+            try:
+                self._clear_reveal_strip(hot)
+            except Exception:
+                logger.debug("FloatingPillBar: reveal strip clear failed", exc_info=True)
+            return
+        try:
+            self.set_layer()
+        except Exception:
+            logger.debug("FloatingPillBar: reveal layer failed", exc_info=True)
+        self._refresh_poll_widgets()
+        try:
+            self.draw()
+        except Exception:
+            logger.debug("FloatingPillBar: reveal draw failed", exc_info=True)
+
     # -------------------------------------------------------------- pill shape
     def _pill_shape_rects(self, hidden=None):
         """XShape bounding rects: only the pill rows, so nothing outside blurs.
@@ -2629,7 +2734,9 @@ class FloatingPillBar(bar.Bar):
     def process_pointer_enter(self, x, y):
         super().process_pointer_enter(x, y)
         self._cancel_hide()
-        if self._hidden and not self._fullscreen_active():
+        if self._fullscreen_active():
+            return
+        if self._hidden or (self._slide is not None and self._slide_target_hidden):
             self._reveal_bar()
 
     def process_pointer_leave(self, x, y):
@@ -2638,6 +2745,8 @@ class FloatingPillBar(bar.Bar):
 
     def _schedule_hide(self):
         if self._finalized or self._hidden or not self.auto_hide:
+            return
+        if self._slide is not None and self._slide_target_hidden:
             return
         qtile = getattr(self, "qtile", None)
         if qtile is None or self.window is None:
@@ -2654,16 +2763,13 @@ class FloatingPillBar(bar.Bar):
         self._hide_handle = None
         if self._hidden or self._finalized or not self.auto_hide or self.window is None:
             return
-        try:
-            hot = self._place_window(hidden=True)
-        except Exception:
-            logger.debug("FloatingPillBar: hide failed", exc_info=True)
+        if self._slide is not None:
+            if not self._slide_target_hidden:
+                # A show is in flight: retrace it instead of jumping.
+                self._slide_target_hidden = True
+                self._slide.reverse()
             return
-        self._hidden = True
-        try:
-            self._clear_reveal_strip(hot)
-        except Exception:
-            logger.debug("FloatingPillBar: reveal strip clear failed", exc_info=True)
+        self._start_slide(True)
 
     def _refresh_poll_widgets(self):
         for child in getattr(self, "widgets", ()) or ():
@@ -2676,19 +2782,16 @@ class FloatingPillBar(bar.Bar):
 
     def _reveal_bar(self):
         self._cancel_hide()
+        if self._slide is not None:
+            if self._slide_target_hidden:
+                # A hide is in flight: retrace it instead of jumping.
+                self._slide_target_hidden = False
+                self._slide.reverse()
+            return
         if not self._hidden:
             return
         self._hidden = False
-        try:
-            self._place_window(hidden=False)
-            self.set_layer()
-        except Exception:
-            logger.debug("FloatingPillBar: reveal failed", exc_info=True)
-        self._refresh_poll_widgets()
-        try:
-            self.draw()
-        except Exception:
-            logger.debug("FloatingPillBar: redraw after reveal failed", exc_info=True)
+        self._start_slide(False)
 
     # ------------------------------------------------------------ fullscreen
     def _fullscreen_active(self):
@@ -2724,7 +2827,9 @@ class FloatingPillBar(bar.Bar):
             if not self._hidden:
                 self._cancel_hide()
                 self._hide_bar()
-            self._fullscreen_hidden = self._hidden
+            self._fullscreen_hidden = self._hidden or (
+                self._slide is not None and self._slide_target_hidden
+            )
         elif self._fullscreen_hidden:
             self._fullscreen_hidden = False
             if self._pointer_on_screen():
@@ -5439,19 +5544,33 @@ def _battery_flyout_self_test():
 
 
 def _auto_hide_self_test():
-    """Offline assertions for event-driven FloatingPillBar auto-hide."""
+    """Offline assertions for event-driven FloatingPillBar auto-hide + slide."""
     defaults = {name: value for name, value, _desc in FloatingPillBar.EXTRA_DEFAULTS}
     assert defaults["auto_hide"] is True
     for removed in ("poll_interval", "idle_poll_interval", "approach_zone"):
         assert removed not in defaults
 
     handles = []
+    clock = [0.0]
 
     def call_later(delay, callback):
-        handle = SimpleNamespace(delay=float(delay), callback=callback, cancelled=False)
+        handle = SimpleNamespace(
+            delay=float(delay), callback=callback, cancelled=False, fired=False
+        )
         handle.cancel = lambda: setattr(handle, "cancelled", True)
         handles.append(handle)
         return handle
+
+    def frames():
+        return [
+            h for h in handles
+            if not h.cancelled and not h.fired
+            and h.delay == FloatingPillBar.SLIDE_FRAME_INTERVAL
+        ]
+
+    def fire(handle):
+        handle.fired = True
+        handle.callback()
 
     calls = []
     pill = object.__new__(FloatingPillBar)
@@ -5472,33 +5591,88 @@ def _auto_hide_self_test():
     pill._refresh_poll_widgets = lambda: calls.append(("refresh",))
     pill._hidden, pill._hide_handle, pill._finalized = False, None, False
 
-    pill.process_pointer_leave(0, 0)
-    assert len(handles) == 1 and handles[0].delay == defaults["hide_delay"]
-    pill.process_pointer_enter(0, 0)
-    assert handles[0].cancelled and pill._hide_handle is None
+    def run_frames(limit=200):
+        placed = []
+        for _ in range(limit):
+            pending = frames()
+            if not pending:
+                break
+            clock[0] += FloatingPillBar.SLIDE_FRAME_INTERVAL * 1000.0
+            before = len(calls)
+            fire(pending[-1])
+            placed.extend(entry[2] for entry in calls[before:] if entry[0] == "place")
+        return placed
 
-    pill.process_pointer_leave(0, 0)
-    handles[-1].callback()
     height, hot = 44, defaults["hot_zone"]
-    assert pill._hidden is True
-    hidden_y = 1042 + height - hot
-    assert ("place", 0, hidden_y, 1920, height, 0, None) in calls
-    # The hidden offset leaves only the reveal strip on screen: the window
-    # never extends above the bottom hot zone, and the strip is erased
-    # (clear + flush) so no dock pixels leak while idle.
-    assert hidden_y == pill.y + height - hot
-    assert (pill.y + height) - hidden_y == hot
-    assert ("clear", 0, 0, 1920, hot) in calls
-    assert ("flush", 0, 0, 1920, hot) in calls
-    handled = len(handles)
-    pill.process_pointer_leave(0, 0)
-    assert len(handles) == handled  # a hidden bar does not reschedule
+    span = height - hot
+    shown_y, hidden_y = pill.y, pill.y + span
+    real_clock = ui_tween.monotonic_ms
+    ui_tween.monotonic_ms = lambda: clock[0]
+    try:
+        pill.process_pointer_leave(0, 0)
+        assert len(handles) == 1 and handles[0].delay == defaults["hide_delay"]
+        pill.process_pointer_enter(0, 0)
+        assert handles[0].cancelled and pill._hide_handle is None
 
-    calls.clear()
-    pill.process_pointer_enter(0, 0)
-    assert pill._hidden is False
-    assert ("place", 0, 1042, 1920, height, 0, None) in calls
-    assert all(entry in calls for entry in (("layer",), ("refresh",), ("draw",)))
+        # Hide slides down; _hidden flips only when the tween ends exactly at
+        # the hot-zone offset.
+        pill.process_pointer_leave(0, 0)
+        fire(handles[-1])
+        assert pill._hidden is False
+        ys = run_frames()
+        assert ys == sorted(ys) and any(shown_y < y < hidden_y for y in ys)
+        assert ys[-1] == hidden_y and pill._hidden is True
+        assert ("place", 0, hidden_y, 1920, height, 0, None) in calls
+        # The hidden offset leaves only the reveal strip on screen: the window
+        # never extends above the bottom hot zone, and the strip is erased
+        # (clear + flush) so no dock pixels leak while idle.
+        assert hidden_y == pill.y + height - hot
+        assert (pill.y + height) - hidden_y == hot
+        assert ("clear", 0, 0, 1920, hot) in calls
+        assert ("flush", 0, 0, 1920, hot) in calls
+        handled = len(handles)
+        pill.process_pointer_leave(0, 0)
+        assert len(handles) == handled  # a hidden bar does not reschedule
+
+        # Reveal slides up; a mid-flight hide request reverses the same tween
+        # from its current value instead of jumping.
+        calls.clear()
+        pill.process_pointer_enter(0, 0)
+        assert pill._hidden is False
+        clock[0] += FloatingPillBar.SLIDE_FRAME_INTERVAL * 1000.0
+        fire(frames()[-1])
+        slide = pill._slide
+        before_y = [entry[2] for entry in calls if entry[0] == "place"][-1]
+        pill.process_pointer_leave(0, 0)
+        fire(handles[-1])
+        assert pill._slide is slide and pill._slide_target_hidden
+        clock[0] += FloatingPillBar.SLIDE_FRAME_INTERVAL * 1000.0
+        fire(frames()[-1])
+        after_y = [entry[2] for entry in calls if entry[0] == "place"][-1]
+        assert before_y <= after_y <= hidden_y
+        run_frames()
+        assert pill._hidden is True
+        assert ("clear", 0, 0, 1920, hot) in calls
+
+        # ANIMATION_SCALE=0 snaps in one step, exactly like the instant path.
+        ui_tween.ANIMATION_SCALE = 0
+        try:
+            calls.clear()
+            pill.process_pointer_enter(0, 0)
+            assert pill._hidden is False
+            placed = [entry[2] for entry in calls if entry[0] == "place"]
+            assert placed == [shown_y]
+            calls.clear()
+            pill.process_pointer_leave(0, 0)
+            fire(handles[-1])
+            assert pill._hidden is True
+            placed = [entry[2] for entry in calls if entry[0] == "place"]
+            assert placed == [hidden_y]
+            assert frames() == []
+        finally:
+            ui_tween.ANIMATION_SCALE = 1.0
+    finally:
+        ui_tween.monotonic_ms = real_clock
 
     reached = []
     del pill.draw  # drop the instance stub so the real override runs

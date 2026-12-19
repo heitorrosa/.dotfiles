@@ -1331,7 +1331,9 @@ def _pill_harness(cfg):
     pill._hidden, pill._hide_handle, pill._finalized = False, None, False
 
     def call_later(delay, callback):
-        handle = SimpleNamespace(delay=float(delay), callback=callback, cancelled=False)
+        handle = SimpleNamespace(
+            delay=float(delay), callback=callback, cancelled=False, fired=False
+        )
         handle.cancel = lambda: setattr(handle, "cancelled", True)
         handles.append(handle)
         return handle
@@ -1348,6 +1350,27 @@ def _pill_harness(cfg):
     return pill, handles, calls
 
 
+def _run_pill_slide(pill, handles, calls, clock, limit=200):
+    """Drive FloatingPillBar slide frames on a fake clock; returns placed y values."""
+    placed = []
+    for _ in range(limit):
+        pending = [
+            h
+            for h in handles
+            if not h.cancelled
+            and not getattr(h, "fired", False)
+            and h.delay == pill.SLIDE_FRAME_INTERVAL
+        ]
+        if not pending:
+            break
+        clock[0] += pill.SLIDE_FRAME_INTERVAL * 1000.0
+        before = len(calls)
+        pending[-1].fired = True
+        pending[-1].callback()
+        placed.extend(entry[2] for entry in calls[before:] if entry[0] == "place")
+    return placed
+
+
 def bar_autohide_behavior_problems(config_path=None):
     """T10: exercise FloatingPillBar hide/reveal offline instead of regex-pinning it."""
     try:
@@ -1361,23 +1384,41 @@ def bar_autohide_behavior_problems(config_path=None):
     for removed in ("poll_interval", "idle_poll_interval", "approach_zone"):
         if removed in defaults:
             problems.append(f"FloatingPillBar still defines {removed}")
+    clock = [0.0]
+    real_clock = cfg.ui_tween.monotonic_ms
+    cfg.ui_tween.monotonic_ms = lambda: clock[0]
     try:
         pill, handles, calls = _pill_harness(cfg)
         height, hot = pill.height, int(pill.hot_zone)
+        span = height - hot
+        shown_y, hidden_y = pill.y, pill.y + span
+
+        # pointer leave schedules exactly one hide; enter cancels it
         pill.process_pointer_leave(0, 0)
         if len(handles) != 1 or handles[0].delay != defaults["hide_delay"]:
             problems.append("pointer leave does not schedule exactly one hide")
         pill.process_pointer_enter(0, 0)
         if not handles[0].cancelled or pill._hide_handle is not None:
             problems.append("pointer enter does not cancel the pending hide")
+
+        # hide slides down: monotonic y, intermediate offsets, exact end
         pill.process_pointer_leave(0, 0)
+        handles[-1].fired = True
         handles[-1].callback()
+        if pill._hidden:
+            problems.append("hide marked the bar hidden before the slide finished")
+        ys = _run_pill_slide(pill, handles, calls, clock)
+        if not ys or ys != sorted(ys):
+            problems.append(f"hide slide y is not monotonic: {ys[:6]}")
+        if not any(shown_y < y < hidden_y for y in ys):
+            problems.append(f"hide slide never placed an intermediate y: {ys[:6]}")
+        if not ys or ys[-1] != hidden_y:
+            problems.append(f"hide slide ended at {ys[-1:] or None} != {hidden_y}")
         if pill._hidden is not True:
             problems.append("hide callback did not hide the bar")
-        hidden_y = 1042 + height - hot
         if ("place", 0, hidden_y, 1920, height, 0, None) not in calls:
             problems.append("hide did not shift the window down by height-hot_zone")
-        if (1042 + height) - hidden_y != hot:
+        if (pill.y + height) - hidden_y != hot:
             problems.append("hidden offset leaves dock pixels above the hot zone")
         if ("clear", 0, 0, 1920, hot) not in calls:
             problems.append("hide did not clear the visible hot strip")
@@ -1387,17 +1428,96 @@ def bar_autohide_behavior_problems(config_path=None):
         pill.process_pointer_leave(0, 0)
         if len(handles) != scheduled:
             problems.append("hidden bar rescheduled a hide")
+
+        # reveal slides up to the exact shown y, then applies its side effects
         calls.clear()
         pill.process_pointer_enter(0, 0)
         if pill._hidden is not False:
             problems.append("pointer enter did not reveal the bar")
-        if ("place", 0, 1042, 1920, height, 0, None) not in calls:
-            problems.append("reveal did not place the window back")
+        ys = _run_pill_slide(pill, handles, calls, clock)
+        if not ys or ys != sorted(ys, reverse=True) or ys[-1] != shown_y:
+            problems.append(f"reveal slide y is not descending to {shown_y}: {ys[:6]}")
+        if not any(shown_y < y < hidden_y for y in ys):
+            problems.append(f"reveal slide never placed an intermediate y: {ys[:6]}")
         for entry in (("layer",), ("refresh",), ("draw",)):
             if entry not in calls:
                 problems.append(f"reveal missing {entry[0]}")
+
+        # a pointer enter mid-hide reverses the same tween instead of jumping
+        pill.process_pointer_leave(0, 0)
+        handles[-1].fired = True
+        handles[-1].callback()
+        clock[0] += pill.SLIDE_FRAME_INTERVAL * 1000.0
+        pending = [
+            h for h in handles
+            if not h.cancelled and not h.fired and h.delay == pill.SLIDE_FRAME_INTERVAL
+        ]
+        pending[-1].fired = True
+        pending[-1].callback()
+        slide = pill._slide
+        before_y = [entry[2] for entry in calls if entry[0] == "place"][-1]
+        pill.process_pointer_enter(0, 0)
+        if pill._slide is not slide or pill._slide_target_hidden:
+            problems.append("pointer enter did not reverse the running hide tween")
+        clock[0] += pill.SLIDE_FRAME_INTERVAL * 1000.0
+        pending = [
+            h for h in handles
+            if not h.cancelled and not h.fired and h.delay == pill.SLIDE_FRAME_INTERVAL
+        ]
+        pending[-1].fired = True
+        pending[-1].callback()
+        after_y = [entry[2] for entry in calls if entry[0] == "place"][-1]
+        if not shown_y <= after_y <= before_y:
+            problems.append(f"reversed hide jumped: {before_y} -> {after_y}")
+        _run_pill_slide(pill, handles, calls, clock)
+        if pill._hidden is not False:
+            problems.append("reversed hide did not end shown")
+
+        # pointer leaves during a show: the hide request reverses the show
+        pill.process_pointer_leave(0, 0)
+        handles[-1].fired = True
+        handles[-1].callback()
+        _run_pill_slide(pill, handles, calls, clock)
+        pill.process_pointer_enter(0, 0)
+        clock[0] += pill.SLIDE_FRAME_INTERVAL * 1000.0
+        pending = [
+            h for h in handles
+            if not h.cancelled and not h.fired and h.delay == pill.SLIDE_FRAME_INTERVAL
+        ]
+        pending[-1].fired = True
+        pending[-1].callback()
+        slide = pill._slide
+        pill.process_pointer_leave(0, 0)
+        handles[-1].fired = True
+        handles[-1].callback()
+        if pill._slide is not slide or not pill._slide_target_hidden:
+            problems.append("hide request did not reverse the running show tween")
+        ys = _run_pill_slide(pill, handles, calls, clock)
+        if pill._hidden is not True or not ys or ys[-1] != hidden_y:
+            problems.append("reversed show did not end hidden at the hot-zone offset")
+
+        # ANIMATION_SCALE=0 snaps in one step, exactly like the instant path
+        scale = cfg.ui_tween.ANIMATION_SCALE
+        cfg.ui_tween.ANIMATION_SCALE = 0
+        try:
+            pill.process_pointer_enter(0, 0)
+            if pill._hidden is not False:
+                problems.append("scale 0 reveal did not snap shown")
+            calls.clear()
+            pill.process_pointer_leave(0, 0)
+            handles[-1].fired = True
+            handles[-1].callback()
+            if pill._hidden is not True:
+                problems.append("scale 0 hide did not snap hidden")
+            placed = [entry[2] for entry in calls if entry[0] == "place"]
+            if placed != [hidden_y]:
+                problems.append(f"scale 0 hide placed {placed} != [{hidden_y}] in one step")
+        finally:
+            cfg.ui_tween.ANIMATION_SCALE = scale
     except Exception as exc:
         problems.append(f"auto-hide behavior raised: {exc!r}")
+    finally:
+        cfg.ui_tween.monotonic_ms = real_clock
     return problems
 
 
@@ -1408,31 +1528,40 @@ def fullscreen_bar_problems(config_path=None):
     except Exception as exc:
         return [f"cannot import config.py offline: {exc}"]
     problems = []
-    pill, _handles, _calls = _pill_harness(cfg)
+    pill, handles, calls = _pill_harness(cfg)
+    clock = [0.0]
+    real_clock = cfg.ui_tween.monotonic_ms
+    cfg.ui_tween.monotonic_ms = lambda: clock[0]
     win = SimpleNamespace(fullscreen=False)
     other = SimpleNamespace(fullscreen=False)
     group = SimpleNamespace(windows=[win, other], current_window=win)
     pill.screen = SimpleNamespace(group=group)
     pill._fullscreen_hidden = False
-    if pill._fullscreen_active():
-        problems.append("fullscreen predicate true without a fullscreen window")
-    win.fullscreen = True
-    if not pill._fullscreen_active():
-        problems.append("fullscreen predicate misses a fullscreen window")
-    group.current_window = other
-    if pill._fullscreen_active():
-        problems.append("fullscreen predicate follows an unfocused window")
-    group.current_window = win
-    pill._sync_fullscreen()
-    if pill._hidden is not True or pill._fullscreen_hidden is not True:
-        problems.append("fullscreen did not hide the bar")
-    pill.process_pointer_enter(0, 0)
-    if pill._hidden is not True:
-        problems.append("pointer enter revealed the bar under a fullscreen window")
-    win.fullscreen = False
-    pill._sync_fullscreen()
-    if pill._hidden is not False or pill._fullscreen_hidden is not False:
-        problems.append("leaving fullscreen did not restore the bar")
+    try:
+        if pill._fullscreen_active():
+            problems.append("fullscreen predicate true without a fullscreen window")
+        win.fullscreen = True
+        if not pill._fullscreen_active():
+            problems.append("fullscreen predicate misses a fullscreen window")
+        group.current_window = other
+        if pill._fullscreen_active():
+            problems.append("fullscreen predicate follows an unfocused window")
+        group.current_window = win
+        pill._sync_fullscreen()
+        _run_pill_slide(pill, handles, calls, clock)
+        if pill._hidden is not True or pill._fullscreen_hidden is not True:
+            problems.append("fullscreen did not hide the bar")
+        pill.process_pointer_enter(0, 0)
+        _run_pill_slide(pill, handles, calls, clock)
+        if pill._hidden is not True:
+            problems.append("pointer enter revealed the bar under a fullscreen window")
+        win.fullscreen = False
+        pill._sync_fullscreen()
+        _run_pill_slide(pill, handles, calls, clock)
+        if pill._hidden is not False or pill._fullscreen_hidden is not False:
+            problems.append("leaving fullscreen did not restore the bar")
+    finally:
+        cfg.ui_tween.monotonic_ms = real_clock
     return problems
 
 
