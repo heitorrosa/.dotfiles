@@ -16,9 +16,10 @@ if [ -x "${HOME}/.config/qtile/scripts/session-xrandr.sh" ]; then
   "${HOME}/.config/qtile/scripts/session-xrandr.sh" || true
 fi
 
-# US International keyboard layout (T96): dead keys for accents. Applied here
+# US International keyboard layout (T96/T98): altgr-intl keeps ' a plain
+# apostrophe and puts the dead keys on AltGr (ç = AltGr+Shift+5 then c). Applied
 # once per X session because no display daemon manages the XKB layout.
-command -v setxkbmap >/dev/null && setxkbmap -layout us -variant intl
+command -v setxkbmap >/dev/null && setxkbmap -layout us -variant altgr-intl
 
 # Heavy session daemons (T17): long-running autostarts live here instead of
 # the Qtile startup hook. Each is guarded and detached so a missing binary
