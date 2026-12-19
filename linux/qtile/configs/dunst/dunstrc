@@ -111,7 +111,8 @@
     appname = "^([Ss]potify|vlc|mpv|[Rr]hythmbox|[Cc]lementine|[Ll]ollypop|[Aa]udacious|[Ee]lisa)$"
     set_stack_tag = "music"
     new_icon = "audio-x-generic"
-    format = "♪ %a\n<b>%s</b>\n<i>%b</i>"
+    # U+F001 (nf-fa-music) instead of U+266A ♪: JetBrainsMono Nerd Font has the former, not the latter.
+    format = " %a\n<b>%s</b>\n<i>%b</i>"
     timeout = 5
 
 # Volume/brightness OSDs from media keys: short-lived, stacked, progress bar
