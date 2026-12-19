@@ -3,6 +3,15 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
   export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
 fi
 export XDG_SESSION_TYPE=x11
+# Electron/Chromium picks its password store from XDG_CURRENT_DESKTOP and only
+# knows a few desktops: with Qtile alone it falls back to basic_text (hardcoded
+# key), so VSCode and Discord report no keyring even while gnome-keyring runs.
+# Keep qtile first for everything that reads the real session and append the
+# GNOME token the libsecret backend needs (T99).
+case ":${XDG_CURRENT_DESKTOP:-}:" in
+  *:GNOME:*) ;;
+  *) export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-qtile}:GNOME" ;;
+esac
 export QT_QPA_PLATFORMTHEME=lxqt
 # Dark for every GTK3/GTK4 app even before xsettingsd/gsettings apply; the
 # gsettings color-scheme (prefer-dark) set by the Qtile startup hook is the
@@ -20,6 +29,17 @@ fi
 # apostrophe and puts the dead keys on AltGr (ç = AltGr+Shift+5 then c). Applied
 # once per X session because no display daemon manages the XKB layout.
 command -v setxkbmap >/dev/null && setxkbmap -layout us -variant altgr-intl
+
+# Secret Service (T99): VSCode, Discord and every libsecret client read and
+# write passwords through org.freedesktop.secrets. gnome-keyring ships a
+# systemd user socket, so start the daemon here only when neither a daemon nor
+# its control socket exists, and export the daemon environment to children.
+if command -v gnome-keyring-daemon >/dev/null 2>&1 &&
+   ! pgrep -u "$USER" -f '^/usr/bin/gnome-keyring-daemon' >/dev/null &&
+   [ ! -S "${XDG_RUNTIME_DIR}/keyring/control" ]; then
+  eval "$(gnome-keyring-daemon --start --components=secrets 2>/dev/null)" || true
+fi
+export GNOME_KEYRING_CONTROL="${GNOME_KEYRING_CONTROL:-${XDG_RUNTIME_DIR}/keyring}"
 
 # Heavy session daemons (T17): long-running autostarts live here instead of
 # the Qtile startup hook. Each is guarded and detached so a missing binary
