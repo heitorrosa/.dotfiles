@@ -6,8 +6,8 @@ timings/easing, the tween API, acceptance checks and the implementation split. I
 values; it does not edit configs or code. Related: [VISUAL_SPEC.md](./VISUAL_SPEC.md) (look),
 [VISUAL_PARITY.md](./VISUAL_PARITY.md) (measured acceptance), [REFERENCE.md](./REFERENCE.md).
 
-Status: design. Implementation is split S1–S7 (§7). Compositor frame-time numbers are
-pending S6; this document records the measurement procedure and the fallback ladder.
+Status: design. Implementation is split S1–S7 (§7). Compositor frame-time numbers for S6
+are measured and recorded in §3.4; the fallback ladder stays for future regressions.
 
 ## 1. Intent
 
@@ -131,6 +131,30 @@ Fallback ladder if frames drop (p95 > 16.7 ms or visible stutter), in order:
 (4) blur 3/3; (5) `blur-background = false` or the xrender fallback
 (`configs/picom/picom-xrender.conf`). Each step is documented with before/after numbers in
 VISUAL_PARITY.md §3 and this file.
+
+### 3.4 Measured frame time (S6, 2026-12-18)
+
+Method: picom 13 restarted with its live arguments
+(`picom --config ~/.config/picom/picom.conf --daemon`); 2 s of interaction captured with
+ffmpeg x11grab at 30 fps (3840x1080, passthrough timestamps); interaction = one
+dialog-typed probe window mapped for 500 ms and destroyed while mapped, twice, so the
+open and close scripts each run twice inside the capture. Dropped frames = timestamp
+gaps of more than 1.5 frame periods (50 ms); picom CPU = (utime+stime) from
+`/proc/<pid>/stat` over the capture window. Three runs per configuration.
+
+| config | dropped frames (3 runs) | p50 / p95 interval | picom CPU |
+|---|---|---|---|
+| before (no animations) | 0, 0, 0 | 33.3 / 33.4–33.5 ms | 3.67% avg (3.0–4.5) |
+| after (C5 open/close 200/120 ms) | 0, 0, 0 | 33.3 / 33.4–38.7 ms | 3.83% avg (3.5–4.0) |
+
+C5 costs +0.17 pp mean CPU (≈ +4% relative, inside the baseline's own 3.0–4.5% spread) and
+adds no dropped frames on the HD 520 with blur at 4/4, well inside the 10% budget, so the
+200/120 ms values stand. Limits: the 30 fps capture resolves stalls coarser than the
+60 Hz paint interval (§6's p95 ≤ 16.7 ms target is not resolvable by this method); rofi's
+window carries no `_NET_WM_WINDOW_TYPE`, so the C5 rule cannot match it and the probe
+window is used instead. Menus and tooltips already have `blur-background = false` in the
+rules, dialogs keep blur: the opacity animation does not reconfigure blur per frame (§5
+non-goal), and the numbers show no need to mute it.
 
 ## 4. Widget spec (Qtile Python)
 
