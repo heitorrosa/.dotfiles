@@ -88,6 +88,8 @@ from workspaces import (
     _screen_at_xy,
 )
 
+from ui import tween as ui_tween
+
 # ---------------------------------------------------------------------------
 # Configurable look and geometry (edit here or override on Switcher config)
 
@@ -120,6 +122,14 @@ ICON_GLYPH = "\uf2d0"  # Nerd Font window-maximize fallback
 
 POLL_INTERVAL = 0.05
 FALLBACK_COMMIT_SECONDS = 0.6
+
+# Enter/exit/highlight animation (ANIMATION.md section 4, task S4). The card
+# group fades and scales around the popup centre; ANIMATION_SCALE=0 snaps.
+SWITCHER_ENTER_MS = 150
+SWITCHER_EXIT_MS = 90
+SWITCHER_HIGHLIGHT_MS = 80
+SWITCHER_ENTER_SCALE = 0.96
+SWITCHER_FRAME_INTERVAL = 0.016
 _EXCLUDED_WM_TYPES = {
     "desktop",
     "dock",
@@ -212,6 +222,61 @@ def hit_test(rects, x, y):
         if rx <= px < rx + rw and ry <= py < ry + rh:
             return index
     return None
+
+
+def scaled_rect(rect, scale, width, height):
+    """Scale one popup-local rect about the popup centre.
+
+    ``layout_geometry`` stays pure and unscaled: the scale is applied only on
+    the draw path, and ``Switcher.card_rects`` hands the same scaled rects to
+    ``hit_test``, so the click map always matches the frame on screen.
+    """
+    try:
+        factor = max(0.0, float(scale))
+    except (TypeError, ValueError):
+        factor = 1.0
+    cx, cy = float(width) / 2.0, float(height) / 2.0
+    x, y, w, h = rect
+    return (cx + (x - cx) * factor, cy + (y - cy) * factor, w * factor, h * factor)
+
+
+def lerp_rect(start, end, t):
+    """Interpolate between two rects; t is clamped to 0..1."""
+    if t <= 0.0:
+        return tuple(start)
+    if t >= 1.0:
+        return tuple(end)
+    return tuple(a + (b - a) * t for a, b in zip(start, end))
+
+
+def place_control(control, rect):
+    """Place a popup control on a rect, bypassing its one-shot placed flag."""
+    if control is None:
+        return
+    control.offsetx = int(round(rect[0]))
+    control.offsety = int(round(rect[1]))
+    control.width = max(1, int(round(rect[2])))
+    control.height = max(1, int(round(rect[3])))
+    control.placed = True
+
+
+def _stroke_round_rect(drawer, rect, radius, border, colour):
+    """Stroke a rounded rectangle on a popup drawer (the accent highlight)."""
+    x, y, w, h = rect
+    r = max(0.0, min(float(radius), w / 2.0, h / 2.0))
+    delta = r + border / 2.0 - 1
+    ctx = drawer.ctx
+    ctx.save()
+    drawer.set_source_rgb(colour)
+    ctx.new_sub_path()
+    ctx.arc(x + w - delta, y + delta, r, -math.pi / 2, 0)
+    ctx.arc(x + w - delta, y + h - delta, r, 0, math.pi / 2)
+    ctx.arc(x + delta, y + h - delta, r, math.pi / 2, math.pi)
+    ctx.arc(x + delta, y + delta, r, math.pi, 3 * math.pi / 2)
+    ctx.close_path()
+    ctx.set_line_width(border)
+    ctx.stroke()
+    ctx.restore()
 
 
 def card_parts(rect):
@@ -566,6 +631,22 @@ if PopupGridLayout is not None:
                 self._switcher.hover_at(x, y)
             super().process_pointer_motion(x, y)
 
+        def draw(self):
+            """Draw controls at the current frame, then the moving highlight."""
+            if not self.configured or self.finalized:
+                return
+            switcher = self._switcher
+            if switcher is not None:
+                switcher._place_cards()
+            self.popup.clear()
+            for control in self.controls:
+                control.draw()
+            if switcher is not None:
+                switcher._draw_highlight(self.popup.drawer)
+            self.popup.draw()
+
+        process_window_expose = draw
+
 else:  # pragma: no cover - offline environments without qtile_extras
     SwitcherPopup = None
 
@@ -576,6 +657,19 @@ else:  # pragma: no cover - offline environments without qtile_extras
 
 class Switcher:
     _auto_commit_on_alt_release = True
+    # Animation state defaults: checks build bare instances via object.__new__.
+    _closing = False
+    _anim_scale = 1.0
+    _anim_opacity = 1.0
+    _anim_timer = None
+    _anim_tweens = ()
+    _enter_tween = None
+    _highlight_tween = None
+    _highlight_index = None
+    _highlight_rect = None
+    _highlight_from = None
+    _highlight_to = None
+    _highlight_active = False
 
     def __init__(self, mru=None):
         self._external_mru = mru
@@ -594,11 +688,23 @@ class Switcher:
         self._keymap_alt = []
         self._keymap_esc = []
         self._generation = 0
+        self._closing = False
+        self._anim_scale = 1.0
+        self._anim_opacity = 1.0
+        self._anim_timer = None
+        self._anim_tweens = []
+        self._enter_tween = None
+        self._highlight_tween = None
+        self._highlight_index = None
+        self._highlight_rect = None
+        self._highlight_from = None
+        self._highlight_to = None
+        self._highlight_active = False
 
     @property
     def is_open(self):
         popup = self.popup
-        if popup is None:
+        if popup is None or self._closing:
             return False
         return not (
             getattr(popup, "finalized", False)
@@ -678,7 +784,7 @@ class Switcher:
             else None
         )
         q = qtile or self.qtile
-        self._cleanup()
+        self._begin_exit()
         if win is not None:
             _remember(_MRU, win)
             if self._external_mru is not None and self._external_mru is not _MRU:
@@ -690,7 +796,7 @@ class Switcher:
     def cancel(self, qtile=None):
         if not self.is_open:
             return False
-        self._cleanup()
+        self._begin_exit()
         return True
 
     def reset(self):
@@ -707,22 +813,214 @@ class Switcher:
             self._schedule_fallback()
         return True
 
-    def _commit_to(self, win):
-        q = self.qtile
-        self._cleanup()
+    # -- animation ----------------------------------------------------------
+
+    def _can_animate(self):
+        return (
+            ui_tween.ANIMATION_SCALE > 0
+            and self.popup is not None
+            and callable(getattr(getattr(self, "qtile", None), "call_later", None))
+        )
+
+    def _start_tween(self, duration, easing, frame, done=None):
+        tween = ui_tween.Tween(duration, frame, done, easing=easing)
+        self._anim_tweens = list(self._anim_tweens) + [tween]
+        tween.start(ui_tween.monotonic_ms())
+        self._schedule_anim_tick()
+        return tween
+
+    def _schedule_anim_tick(self):
+        if self._anim_timer is not None or not self._anim_tweens:
+            return
+        try:
+            self._anim_timer = self.qtile.call_later(
+                SWITCHER_FRAME_INTERVAL, self._anim_tick
+            )
+        except Exception:
+            logger.debug("switcher frame timer failed", exc_info=True)
+            self._anim_timer = None
+            self._finish_anim()
+
+    def _anim_tick(self):
+        self._anim_timer = None
+        now = ui_tween.monotonic_ms()
+        for tween in list(self._anim_tweens):
+            tween.step(now)
+        self._anim_tweens = [t for t in self._anim_tweens if t.running]
+        if self._anim_tweens:
+            self._schedule_anim_tick()
+
+    def _finish_anim(self):
+        """Jump every running tween to its end state now."""
+        now = ui_tween.monotonic_ms()
+        for tween in list(self._anim_tweens):
+            if tween.running:
+                tween.step(now + 1e9)
+        self._anim_tweens = []
+
+    def _cancel_anim(self):
+        """Stop the frame timer and every tween without running end states."""
+        timer = self._anim_timer
+        self._anim_timer = None
+        if timer is not None:
+            with contextlib.suppress(Exception):
+                timer.cancel()
+        for tween in list(self._anim_tweens):
+            tween.cancel()
+        self._anim_tweens = []
+        self._enter_tween = None
+        self._highlight_tween = None
+
+    def _start_enter(self):
+        """Fade and scale the card group in (150 ms ease-out cubic)."""
+        if not self._can_animate():
+            self._anim_scale = 1.0
+            self._anim_opacity = 1.0
+            return None
+        self._anim_scale = SWITCHER_ENTER_SCALE
+        self._anim_opacity = 0.0
+
+        def frame(eased):
+            self._anim_scale = SWITCHER_ENTER_SCALE + (
+                1.0 - SWITCHER_ENTER_SCALE
+            ) * eased
+            self._anim_opacity = eased
+            self._draw_cards()
+
+        def done():
+            self._enter_tween = None
+            self._anim_scale = 1.0
+            self._anim_opacity = 1.0
+            self._draw_cards()
+
+        self._enter_tween = self._start_tween(
+            SWITCHER_ENTER_MS, ui_tween.ease_out_cubic, frame, done
+        )
+        return self._enter_tween
+
+    def _begin_exit(self):
+        """Fade the popup out (90 ms ease-in) and unmap it only at the end."""
+        if not self.is_open:
+            return False
+        if not self._can_animate():
+            self._cleanup()
+            return True
+        self._closing = True
+        self._cancel_poll_timer()
+        self._cancel_fallback_timer()
+        if self._enter_tween is not None:
+            self._enter_tween.cancel()
+            self._enter_tween = None
+        if self._highlight_tween is not None:
+            self._highlight_tween.cancel()
+            self._highlight_tween = None
+        start_scale = self._anim_scale
+        start_opacity = self._anim_opacity
+
+        def frame(eased):
+            self._anim_scale = start_scale + (
+                SWITCHER_ENTER_SCALE - start_scale
+            ) * eased
+            self._anim_opacity = start_opacity * (1.0 - eased)
+            self._draw_cards()
+
+        self._start_tween(
+            SWITCHER_EXIT_MS, ui_tween.ease_in_quad, frame, self._cleanup
+        )
+        return True
+
+    def _draw_highlight(self, drawer):
+        """Stroke the selection highlight at its current (tweened) rect."""
+        if not self._highlight_active or self._highlight_rect is None:
+            return
+        geometry = self._geometry
+        if not geometry:
+            return
+        rect = scaled_rect(
+            self._highlight_rect,
+            self._anim_scale,
+            geometry["width"],
+            geometry["height"],
+        )
+        try:
+            _stroke_round_rect(drawer, rect, CARD_RADIUS, 2, ACCENT)
+        except Exception:
+            logger.debug("switcher highlight draw failed", exc_info=True)
+
+    def _draw_cards(self):
+        """Place the current frame and flush it to the popup."""
+        popup = self.popup
+        if popup is None:
+            return
+        self._place_cards()
+        win = getattr(getattr(popup, "popup", None), "win", None)
         if win is not None:
-            _remember(_MRU, win)
-            if self._external_mru is not None and self._external_mru is not _MRU:
-                _remember(self._external_mru, win)
-            if q is not None:
-                focus_window(q, win)
+            try:
+                win.opacity = max(0.0, min(1.0, self._anim_opacity))
+            except Exception:
+                logger.debug("switcher opacity failed", exc_info=True)
+        try:
+            popup.draw()
+        except Exception:
+            logger.exception("Alt+Tab redraw failed")
+
+    def _place_cards(self):
+        """Place every control on the current frame's (possibly scaled) rects."""
+        items = self._items
+        if not items or not self._geometry:
+            return
+        for item, rect in zip(items, self.card_rects()):
+            parts = card_parts(rect)
+            place_control(item.get("surface"), rect)
+            place_control(item.get("thumb"), parts["thumb"])
+            place_control(item.get("icon"), parts["icon"])
+            place_control(item.get("title"), parts["label"])
+
+    def _begin_highlight(self):
+        """Tween the highlight rect from the old card to the new one (80 ms)."""
+        if not self._can_animate():
+            return None
+        previous = self._highlight_from
+        target = self._highlight_to
+        if previous is None or target is None or previous == target:
+            return None
+
+        def frame(eased):
+            self._highlight_rect = lerp_rect(previous, target, eased)
+            self._draw_cards()
+
+        def done():
+            self._highlight_tween = None
+            self._highlight_rect = target
+            self._apply_selection()
+
+        self._highlight_tween = self._start_tween(
+            SWITCHER_HIGHLIGHT_MS, ui_tween.ease_out_cubic, frame, done
+        )
+        return self._highlight_tween
 
     # -- mouse ---------------------------------------------------------------
 
     def card_rects(self):
-        """Current card rectangles in popup-local coordinates."""
+        """Current card rectangles in popup-local coordinates.
+
+        These are the rects as drawn: while the enter/exit tween scales the
+        card group they are scaled about the popup centre, so ``hit_test``
+        always agrees with the frame on screen. At rest the scale is 1.0 and
+        this is exactly ``layout_geometry``'s pure output.
+        """
         n = len(self.candidates)
-        return card_rects(n, self._geometry) if n else []
+        if not n:
+            return []
+        rects = card_rects(n, self._geometry)
+        scale = self._anim_scale
+        if scale == 1.0:
+            return rects
+        geometry = self._geometry
+        return [
+            scaled_rect(rect, scale, geometry["width"], geometry["height"])
+            for rect in rects
+        ]
 
     def hover_at(self, x, y):
         """Move the selection to the card under the pointer; True if moved."""
@@ -901,6 +1199,8 @@ class Switcher:
                 {
                     "win": win,
                     "surface": surface,
+                    "thumb": thumb,
+                    "icon": icon,
                     "title": title,
                     "controls": [surface, thumb, icon, title],
                 }
@@ -935,6 +1235,7 @@ class Switcher:
             popup.show(x=anchor[0], y=anchor[1], relative_to=1)
         else:
             popup.show(centered=True)
+        self._start_enter()
         self._apply_selection()
         self._start_keymap_poll()
 
@@ -954,10 +1255,33 @@ class Switcher:
             title = item.get("title")
             if title is not None:
                 title.foreground = FG if selected else FG_DIM
-        try:
-            self.popup.draw()
-        except Exception:
-            logger.exception("Alt+Tab redraw failed")
+        rects = card_rects(len(self._items), self._geometry)
+        target = rects[self.index] if 0 <= self.index < len(rects) else None
+        previous_rect = self._highlight_rect
+        previous_index = self._highlight_index
+        self._highlight_index = self.index
+        self._highlight_active = target is not None
+        self._highlight_from = previous_rect
+        self._highlight_to = target
+        if (
+            previous_index is not None
+            and previous_index != self.index
+            and previous_rect is not None
+            and target is not None
+        ):
+            if self._highlight_tween is not None:
+                self._highlight_tween.cancel()
+                self._highlight_tween = None
+            self._highlight_tween = self._begin_highlight()
+        if self._highlight_tween is not None and self._highlight_tween.running:
+            # The moving border stands in for the target's static border until
+            # it lands, so the selection change never jumps.
+            surface = self._items[self.index].get("surface")
+            if surface is not None:
+                surface._highlight = False
+        if self._highlight_tween is None or not self._highlight_tween.running:
+            self._highlight_rect = target
+        self._draw_cards()
 
     def _start_keymap_poll(self):
         if self._display is not None:
@@ -1052,7 +1376,16 @@ class Switcher:
         self._generation += 1
         self._cancel_poll_timer()
         self._cancel_fallback_timer()
+        self._cancel_anim()
         self._fallback_active = False
+        self._closing = False
+        self._anim_scale = 1.0
+        self._anim_opacity = 1.0
+        self._highlight_index = None
+        self._highlight_rect = None
+        self._highlight_from = None
+        self._highlight_to = None
+        self._highlight_active = False
         popup = self.popup
         self.popup = None
         if popup is not None and not (
@@ -1363,6 +1696,17 @@ def render_preview(path, n=7, selected=2, screen=(1920, 1080), labels=None):
 
 
 def _self_test():
+    # Animation frames are exercised in scripts/checks.py; this test asserts
+    # end states, so every tween snaps.
+    scale = ui_tween.ANIMATION_SCALE
+    ui_tween.ANIMATION_SCALE = 0
+    try:
+        _self_test_body()
+    finally:
+        ui_tween.ANIMATION_SCALE = scale
+
+
+def _self_test_body():
     _thumbnails._self_test()
     class FakeGroup:
         def __init__(self, name):

@@ -825,6 +825,212 @@ def switcher_layout_problems(switcher_path=None):
     return problems
 
 
+def switcher_animation_problems(switcher_path=None):
+    """Exercise S4 enter/exit/highlight tweens on fake frames and a fake clock."""
+    problems = []
+    path = Path(switcher_path) if switcher_path else REPO / "switcher.py"
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "checks_switcher_animation", path
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except Exception as exc:
+        return [f"cannot import switcher.py: {exc}"]
+
+    class _Ctl:
+        def __init__(self):
+            self.offsetx = self.offsety = 0
+            self.width = self.height = 0
+            self.placed = False
+            self._highlight = False
+
+    class _PopupWin:
+        opacity = 1.0
+
+    class _Popup:
+        finalized = False
+        _killed = False
+
+        def __init__(self):
+            self.popup = type("Base", (), {"win": _PopupWin()})()
+            self.draws = 0
+
+        def draw(self):
+            self.draws += 1
+
+        def kill(self):
+            self._killed = True
+
+    class _Handle:
+        def __init__(self, delay, callback):
+            self.delay = delay
+            self.callback = callback
+            self.cancelled = False
+            self.fired = False
+
+        def cancel(self):
+            self.cancelled = True
+
+    class _Qtile:
+        def __init__(self):
+            self.timers = []
+
+        def call_later(self, delay, callback):
+            handle = _Handle(delay, callback)
+            self.timers.append(handle)
+            return handle
+
+    clock = [0.0]
+    real_ms = mod.ui_tween.monotonic_ms
+    real_scale = mod.ui_tween.ANIMATION_SCALE
+    mod.ui_tween.monotonic_ms = lambda: clock[0]
+    try:
+        def make():
+            qtile = _Qtile()
+            popup = _Popup()
+            s = mod.Switcher()
+            s.qtile = qtile
+            s.popup = popup
+            s.candidates = [object(), object(), object()]
+            s._geometry = mod.layout_geometry(3)
+            s._items = []
+            for _ in range(3):
+                controls = [_Ctl(), _Ctl(), _Ctl(), _Ctl()]
+                s._items.append(
+                    {
+                        "win": object(),
+                        "surface": controls[0],
+                        "thumb": controls[1],
+                        "icon": controls[2],
+                        "title": controls[3],
+                        "controls": controls,
+                    }
+                )
+            return s, qtile, popup
+
+        def fire(qtile):
+            pending = [t for t in qtile.timers if not t.cancelled and not t.fired]
+            if not pending:
+                return False
+            handle = pending[-1]
+            handle.fired = True
+            clock[0] += handle.delay * 1000.0
+            handle.callback()
+            return True
+
+        # Enter: 150 ms fade+scale from 0.96/0 to 1/1, monotonic, then at rest.
+        s, qtile, popup = make()
+        s._start_enter()
+        s._apply_selection()
+        enter = [(s._anim_scale, s._anim_opacity)]
+        while fire(qtile):
+            enter.append((s._anim_scale, s._anim_opacity))
+        scales = [frame[0] for frame in enter]
+        opacities = [frame[1] for frame in enter]
+        if not (
+            len(enter) > 2
+            and enter[0] == (mod.SWITCHER_ENTER_SCALE, 0.0)
+            and scales == sorted(scales)
+            and opacities == sorted(opacities)
+            and enter[-1] == (1.0, 1.0)
+        ):
+            problems.append(f"enter not monotonic 0.96/0 -> 1/1: {enter}")
+        rects = mod.card_rects(3, s._geometry)
+        if s.card_rects() != rects:
+            problems.append("at rest card_rects differs from layout_geometry")
+        for i, rect in enumerate(rects):
+            if mod.hit_test(s.card_rects(), rect[0] + 2, rect[1] + 2) != i:
+                problems.append(f"hit_test misses final card {i}")
+            surface = s._items[i]["surface"]
+            if (surface.offsetx, surface.offsety) != (
+                int(round(rect[0])),
+                int(round(rect[1])),
+            ):
+                problems.append(f"surface {i} not placed on its hit rect")
+
+        # Mid-enter: hit_test must agree with the scaled frame that is drawn.
+        s, qtile, popup = make()
+        s._start_enter()
+        s._apply_selection()
+        fire(qtile)
+        drawn = s.card_rects()
+        if drawn == rects:
+            problems.append("enter frame did not scale the card rects")
+        for i, rect in enumerate(drawn):
+            cx, cy = rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0
+            if mod.hit_test(drawn, cx, cy) != i:
+                problems.append(f"hit_test disagrees with enter frame for card {i}")
+            surface = s._items[i]["surface"]
+            if (surface.offsetx, surface.offsety) != (
+                int(round(rect[0])),
+                int(round(rect[1])),
+            ):
+                problems.append(f"surface {i} not placed on the scaled frame")
+
+        # Highlight: 80 ms tween of the border rect from card 0 to card 2.
+        s, qtile, popup = make()
+        s._apply_selection()
+        s.index = 2
+        s._apply_selection()
+        highlight = [tuple(s._highlight_rect)]
+        while fire(qtile):
+            highlight.append(tuple(s._highlight_rect))
+        if not (
+            len(highlight) > 2
+            and highlight[0] == tuple(rects[0])
+            and highlight[-1] == tuple(rects[2])
+            and all(a[0] <= b[0] for a, b in zip(highlight, highlight[1:]))
+            and s._items[2]["surface"]._highlight is True
+            and s._items[0]["surface"]._highlight is False
+        ):
+            problems.append(
+                f"highlight tween 0->2 not monotonic: {highlight[:2]}..{highlight[-1]}"
+            )
+
+        # Exit: 90 ms fade out, popup stays mapped until the last frame.
+        s, qtile, popup = make()
+        s._apply_selection()
+        s._begin_exit()
+        if popup._killed or s.is_open:
+            problems.append("exit did not start as a still-mapped, closing popup")
+        exit_frames = []
+        mapped = []
+        while fire(qtile):
+            mapped.append(not popup._killed)
+            if not popup._killed:
+                exit_frames.append((s._anim_scale, s._anim_opacity))
+        if not exit_frames or not all(mapped[:-1]) or mapped[-1]:
+            problems.append("exit did not keep the popup mapped until the end")
+        if not popup._killed or s.popup is not None:
+            problems.append("exit did not unmap the popup at the end")
+        if [f[0] for f in exit_frames] != sorted(
+            [f[0] for f in exit_frames], reverse=True
+        ) or [f[1] for f in exit_frames] != sorted(
+            [f[1] for f in exit_frames], reverse=True
+        ):
+            problems.append(f"exit not monotonic: {exit_frames}")
+
+        # ANIMATION_SCALE=0: enter and exit snap in one step, no timers.
+        mod.ui_tween.ANIMATION_SCALE = 0
+        s, qtile, popup = make()
+        s._apply_selection()
+        s._start_enter()
+        if (s._anim_scale, s._anim_opacity) != (1.0, 1.0) or qtile.timers:
+            problems.append("scale 0 enter did not snap in one step")
+        s._begin_exit()
+        if not popup._killed or s.popup is not None:
+            problems.append("scale 0 exit did not snap to unmapped")
+    except Exception as exc:
+        problems.append(f"animation check raised: {exc}")
+    finally:
+        mod.ui_tween.monotonic_ms = real_ms
+        mod.ui_tween.ANIMATION_SCALE = real_scale
+    return problems
+
+
 PARITY_GTK_TOKENS = {
     "bg_base": "#1a1714",
     "surface_window": "#1c1916",
@@ -7449,6 +7655,10 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
     expect(
         "switcher card layout/hit-test/mouse selection passes",
         switcher_layout_problems() == [],
+    )
+    expect(
+        "switcher enter/exit/highlight animation passes",
+        switcher_animation_problems() == [],
     )
 
     class FakeClient:
