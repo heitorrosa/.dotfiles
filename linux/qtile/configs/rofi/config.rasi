@@ -15,7 +15,10 @@ configuration {
     kb-move-front: "Control+a";
     show-icons: true;
     icon-theme: "Adwaita";
-    font: "JetBrainsMono Nerd Font 11";
+    /* UI font (T-*: UI stack rebuilt around Inter, configs/fontconfig/fonts.conf).
+       Inter has no Nerd Font glyphs; fontconfig appends the symbol fallback chain
+       to Inter requests, so drun/icon glyphs still resolve. */
+    font: "Inter 11";
     drun-display-format: "{name}";
     matching: "fuzzy";
 }
