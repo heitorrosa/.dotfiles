@@ -93,6 +93,7 @@ import ui.battery as ui_battery
 import ui.flyout as ui_flyout
 import ui.network as ui_network
 import ui.tray as ui_tray
+import ui.tween as ui_tween
 from ui.flyout import Flyout
 from ui.flyout import popup_is_active as _popup_is_active
 from ui.geometry import menu_position
@@ -214,6 +215,11 @@ HOVER = "#2f2822"
 HAIR = "#3b332b"
 BORDER = "#4a4035"
 FONT = "JetBrainsMono Nerd Font"
+
+# Motion: global multiplier for every widget tween duration; 0 jumps to the
+# end state (ANIMATION.md §1 "Scalable and skippable").
+ANIMATION_SCALE = 1.0
+ui_tween.ANIMATION_SCALE = ANIMATION_SCALE
 
 # Flyout popup styling; the shared row builder lives in ui/flyout.py.
 Flyout.STYLE = {

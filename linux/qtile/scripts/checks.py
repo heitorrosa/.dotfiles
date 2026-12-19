@@ -9122,6 +9122,134 @@ exit 0
             any("focused" in p for p in fullscreen_layout_problems(any_win)),
         )
 
+    # ui/tween.py: easing math and the frame-driven Tween state machine
+    tween_path = REPO / "ui" / "tween.py"
+    if not tween_path.is_file():
+        expect("ui/tween.py exists", False, str(tween_path))
+    else:
+        spec = importlib.util.spec_from_file_location("checks_ui_tween", tween_path)
+        tween = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tween)
+
+        def linear(t):
+            return t
+
+        def new_tween(duration, delay=0.0, easing=linear):
+            frames, done = [], []
+            tw = tween.Tween(
+                duration, frames.append, lambda: done.append(1),
+                delay_ms=delay, easing=easing,
+            )
+            return tw, frames, done
+
+        out = [tween.ease_out_cubic(i / 20.0) for i in range(21)]
+        quad = [tween.ease_in_quad(i / 20.0) for i in range(21)]
+        expect(
+            "tween easing endpoints 0->0 and 1->1",
+            out[0] == 0 and out[-1] == 1 and quad[0] == 0 and quad[-1] == 1,
+        )
+        expect(
+            "tween easing is monotonic, ease_out above linear at midpoint",
+            all(a <= b for a, b in zip(out, out[1:]))
+            and all(a <= b for a, b in zip(quad, quad[1:]))
+            and out[10] > 0.5 > quad[10],
+        )
+        expect(
+            "tween easing clamps outside 0..1",
+            tween.ease_out_cubic(-1) == 0 and tween.ease_out_cubic(2) == 1
+            and tween.ease_in_quad(-0.5) == 0 and tween.ease_in_quad(1.5) == 1,
+        )
+
+        tw, frames, done = new_tween(100, delay=50)
+        tw.start(1000)
+        expect(
+            "tween delay is honored on the monotonic clock",
+            tw.step(1025) is True and frames[-1] == 0.0
+            and tw.step(1075) is True and abs(frames[-1] - 0.25) < 1e-9
+            and tw.step(1150) is False and frames[-1] == 1.0,
+        )
+
+        tw, frames, done = new_tween(100)
+        tw.start(0)
+        lifecycle = (
+            tw.running is True
+            and tw.step(0) is True and frames[-1] == 0.0
+            and tw.step(50) is True and abs(frames[-1] - 0.5) < 1e-9
+            and tw.step(99) is True
+            and tw.step(100) is False and frames[-1] == 1.0
+            and len(done) == 1 and tw.running is False
+            and tw.step(150) is False and len(done) == 1 and len(frames) == 4
+        )
+        expect("tween step returns True until the end, on_done exactly once", lifecycle)
+
+        tw, frames, done = new_tween(100)
+        tw.start(0)
+        tw.step(30)
+        tw.cancel()
+        expect(
+            "tween cancel runs no on_done",
+            tw.running is False and tw.step(60) is False
+            and done == [] and len(frames) == 1,
+        )
+
+        tw, frames, done = new_tween(100)
+        tw.start(0)
+        tw.step(50)
+        reversed_at_half = tw.reverse()
+        tw.step(75)
+        tw.step(100)
+        expect(
+            "tween reverse retraces from t=0.5 without a jump",
+            reversed_at_half is True
+            and abs(frames[0] - 0.5) < 1e-9
+            and abs(frames[1] - 0.25) < 1e-9
+            and frames[2] == 0.0 and len(done) == 1 and tw.running is False,
+        )
+
+        scale = tween.ANIMATION_SCALE
+        try:
+            tween.ANIMATION_SCALE = 0
+            tw, frames, done = new_tween(250)
+            tw.start(0)
+            zero = tw.step(0) is False and frames == [1.0] and len(done) == 1
+            tween.ANIMATION_SCALE = 0.5
+            tw, frames, done = new_tween(100)
+            tw.start(0)
+            half = (
+                tw.step(25) is True and abs(frames[-1] - 0.5) < 1e-9
+                and tw.step(50) is False and frames[-1] == 1.0
+            )
+        finally:
+            tween.ANIMATION_SCALE = scale
+        expect("tween ANIMATION_SCALE=0 finishes in one step with t=1", zero)
+        expect("tween ANIMATION_SCALE multiplies duration at start", half)
+
+        import logging
+
+        done = []
+
+        def boom(_t):
+            raise RuntimeError("boom")
+
+        tw = tween.Tween(100, boom, lambda: done.append(1))
+        tw.start(0)
+        logging.disable(logging.CRITICAL)
+        try:
+            result = tw.step(10)
+        finally:
+            logging.disable(logging.NOTSET)
+        expect(
+            "tween frame exception cancels without on_done",
+            result is False and tw.running is False and done == [],
+        )
+
+        cfg = _config_module()
+        expect(
+            "config exports ANIMATION_SCALE to the tween helper",
+            cfg.ANIMATION_SCALE == 1.0
+            and cfg.ui_tween.ANIMATION_SCALE == cfg.ANIMATION_SCALE,
+        )
+
     failed = results.count(False)
     print(f"self-test: {len(results) - failed}/{len(results)} passed")
     return 1 if failed else 0
