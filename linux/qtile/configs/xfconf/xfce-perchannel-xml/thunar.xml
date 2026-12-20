@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Managed Thunar preferences, deployed by scripts/deploy.sh (see
+     docs/THUNAR.md for the target path and live-check commands).
+     Only preferences are kept here; window geometry, column widths and
+     per-window history are left for Thunar to manage itself.
+     Restart Thunar after a change: thunar -q; thunar -->
+<channel name="thunar" version="1.0">
+  <!-- Default view: details list (name, size, type, modified). -->
+  <property name="last-view" type="string" value="ThunarDetailsView"/>
+  <!-- Smaller than the 100% default so more rows fit, still readable. -->
+  <property name="last-details-view-zoom-level" type="string" value="THUNAR_ZOOM_LEVEL_75_PERCENT"/>
+  <!-- Sort by name, ascending, like Explorer's default Name column. -->
+  <property name="last-sort-column" type="string" value="THUNAR_COLUMN_NAME"/>
+  <property name="last-sort-order" type="string" value="GTK_SORT_ASCENDING"/>
+  <!-- Breadcrumb path buttons instead of a text location entry. -->
+  <property name="last-location-bar" type="string" value="ThunarLocationButtons"/>
+  <!-- Keep hidden files visible (existing behavior, stays true). -->
+  <property name="last-show-hidden" type="bool" value="true"/>
+  <!-- ISO 8601 dates (YYYY-MM-DD) in the modified column. -->
+  <property name="misc-date-style" type="string" value="THUNAR_DATE_STYLE_ISO"/>
+  <!-- Directories listed before files. -->
+  <property name="misc-folders-first" type="bool" value="true"/>
+  <!-- Always request thumbnails (a thumbnailer daemon is still required). -->
+  <property name="misc-thumbnail-mode" type="string" value="THUNAR_THUMBNAIL_MODE_ALWAYS"/>
+</channel>
