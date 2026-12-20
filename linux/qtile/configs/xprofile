@@ -30,6 +30,14 @@ fi
 # sessions keep the script's layout untouched.
 command -v xrandr >/dev/null 2>&1 && xrandr --query | grep -q '^HDMI-2 connected' && xrandr --output HDMI-2 --mode 1920x1080 --pos 0x0 --primary --output eDP-1 --mode 1920x1080 --pos 1920x0 --right-of HDMI-2
 
+# Wallpaper via feh (T57): paint strictly AFTER the layout above and in the
+# foreground. feh sizes the root pixmap to the screen it finds at paint time,
+# so a paint that runs before (or during) a layout change leaves the new area
+# bare root (black) on the monitor added later (measured: the added half stays
+# at mean RGB 040005 until repainted). thunar owns the file manager role
+# (Super+e) and does not draw the desktop.
+command -v feh >/dev/null 2>&1 && feh --no-fehbg --bg-fill "/home/h/.dotfiles/wallpapers/kaworu.png"
+
 # US International keyboard layout (T96/T98/T106): ' is dead_acute and " is
 # dead_diaeresis, the Windows US-International habit; this keyboard has no
 # AltGr key. ~/.XCompose (configs/XCompose) overrides dead_acute + c to ç.
@@ -55,11 +63,6 @@ if command -v picom >/dev/null 2>&1; then
 fi
 if command -v dunst >/dev/null 2>&1; then
   dunst &
-fi
-# Wallpaper via feh (T57): thunar owns the file manager role (Super+e);
-# it does not draw the desktop.
-if command -v feh >/dev/null 2>&1; then
-  feh --no-fehbg --bg-fill "/home/h/.dotfiles/wallpapers/kaworu.png" &
 fi
 # Discord Phoenix (T55): its autostart .desktop never runs because
 # graphical-session.target is inactive under LightDM+Qtile, so launch it here.
