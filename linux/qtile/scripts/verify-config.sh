@@ -47,7 +47,7 @@ fi
 if command -v bash >/dev/null 2>&1; then
   for rel in scripts/visual-smoke.sh scripts/desktop-shortcuts.sh \
              scripts/deploy.sh scripts/deploy-reload.sh scripts/verify-config.sh \
-             scripts/session-xrandr.sh scripts/apply-layout.sh \
+             scripts/session-xrandr.sh \
              configs/rofi/scripts/quick-actions.sh configs/rofi/scripts/files.sh \
              configs/rofi/scripts/powertoys-run.sh; do
     f="$REPO_ROOT/$rel"

@@ -1,0 +1,9 @@
+# Disabled: touchpad settings load once from the Qtile startup hook
+# (lxqt-config-input --load-touchpad); the LXQt autostart would reapply them.
+# Re-enable by deleting Hidden and restoring the Exec line. Deployed by
+# linux/qtile/scripts/deploy.sh.
+[Desktop Entry]
+Type=Application
+Name=Mouse and Touchpad Settings
+# Exec=lxqt-config-input --load-touchpad
+Hidden=true
