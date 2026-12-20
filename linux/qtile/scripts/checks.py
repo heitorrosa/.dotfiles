@@ -2805,6 +2805,47 @@ def gtk_theme_problems(css_path=None, settings_path=None, lxqt_path=None):
     return problems
 
 
+ICON_THEME = "Papirus-Dark"
+# Every consumer that names an icon theme, and the line that names it.
+ICON_THEME_CONSUMERS = (
+    ("configs/gtk-3.0/settings.ini", r"(?m)^\s*gtk-icon-theme-name\s*=\s*(\S+)\s*$"),
+    ("configs/gtk-4.0/settings.ini", r"(?m)^\s*gtk-icon-theme-name\s*=\s*(\S+)\s*$"),
+    ("config.py", r"\"icon-theme\",\s*\"([^\"]+)\""),
+    ("configs/rofi/config.rasi", r"(?m)^\s*icon-theme:\s*\"([^\"]+)\""),
+    ("configs/dunst/dunstrc", r"(?m)^\s*icon_theme\s*=\s*\"?([^\"\s]+)\"?"),
+    ("configs/xsettingsd/xsettingsd.conf", r"(?m)^\s*Net/IconThemeName\s+\"([^\"]+)\""),
+    ("configs/lxqt/lxqt.conf", r"(?m)^\s*icon_theme\s*=\s*(\S+)\s*$"),
+)
+
+
+def icon_theme_consistency_problems(repo=None):
+    """One icon theme (Papirus-Dark) in every consumer; no elementary fallback.
+
+    The theme package is not installed yet (``scripts/install-optional.sh``
+    reports the pacman command), so GTK falls back to Adwaita at runtime, but
+    no config may name a different theme.
+    """
+    root = Path(repo) if repo else REPO
+    problems = []
+    for rel, pattern in ICON_THEME_CONSUMERS:
+        path = root / rel
+        source = _read_source(path)
+        if source is None:
+            problems.append(f"cannot read icon theme consumer: {rel}")
+            continue
+        match = re.search(pattern, source)
+        if not match:
+            problems.append(f"{rel} is missing an icon theme setting")
+        elif match.group(1) != ICON_THEME:
+            problems.append(
+                f"{rel} icon theme is {match.group(1)!r}, expected {ICON_THEME!r}"
+            )
+        for lineno, line in enumerate(source.splitlines(), 1):
+            if "elementary" in line.lower() and not line.lstrip().startswith(("#", ";")):
+                problems.append(f"{rel}:{lineno} still references elementary")
+    return problems
+
+
 def browser_dark_mode_problems(
     dock_path=None,
     config_path=None,
@@ -3474,6 +3515,8 @@ def config_hover_scale_problems(config_path=None, dock_path=None):
         return problems
     hover_scale = None
     animation_ms = None
+    icon_size = None
+    item_width = None
     try:
         tree = ast.parse(cfg_src)
     except Exception as exc:
@@ -3504,6 +3547,20 @@ def config_hover_scale_problems(config_path=None, dock_path=None):
                             problems.append(
                                 "config _dock_widget animation_ms is not a static literal"
                             )
+                    elif kw.arg == "icon_size":
+                        try:
+                            icon_size = ast.literal_eval(kw.value)
+                        except Exception:
+                            problems.append(
+                                "config _dock_widget icon_size is not a static literal"
+                            )
+                    elif kw.arg == "item_width":
+                        try:
+                            item_width = ast.literal_eval(kw.value)
+                        except Exception:
+                            problems.append(
+                                "config _dock_widget item_width is not a static literal"
+                            )
     if hover_scale is None:
         if not any("hover_scale" in p for p in problems):
             problems.append("config _dock_widget missing hover_scale")
@@ -3520,6 +3577,23 @@ def config_hover_scale_problems(config_path=None, dock_path=None):
                 )
         except (TypeError, ValueError) as exc:
             problems.append(f"config _dock_widget hover_scale invalid: {exc}")
+    # Reference-matched dock scale (Windows/Windhawk ~18-20 px glyphs, MaxScale
+    # 145): icon_size 20, hover_scale 1.45, and a slot that fits the fully
+    # magnified icon (dock.py _slot_width: max(item_width, icon*scale + 2)).
+    if icon_size != 20:
+        problems.append(
+            f"config _dock_widget icon_size={icon_size!r}, expected 20"
+        )
+    if hover_scale is not None and icon_size is not None:
+        try:
+            expected_width = int(math.ceil(float(icon_size) * float(hover_scale))) + 2
+        except (TypeError, ValueError):
+            expected_width = None
+        if expected_width is not None and item_width != expected_width:
+            problems.append(
+                f"config _dock_widget item_width={item_width!r}, expected "
+                f"{expected_width} (icon_size * hover_scale + 2)"
+            )
     return problems
 
 
@@ -8214,7 +8288,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         bad_hover_cfg = Path(td) / "config.py"
         bad_hover_cfg.write_text(
             cfg_src.replace(
-                "            hover_scale=1.30,\n",
+                "            hover_scale=1.45,\n",
                 "            hover_scale=0.0,\n",
                 1,
             ),
@@ -8224,6 +8298,16 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         expect(
             "bad config hover_scale=0 fails configured-scale check",
             any("does not honor" in p for p in prob),
+        )
+        bad_size_cfg = Path(td) / "config_size.py"
+        bad_size_cfg.write_text(
+            cfg_src.replace("            icon_size=20,\n", "            icon_size=30,\n", 1),
+            encoding="utf-8",
+        )
+        prob = config_hover_scale_problems(bad_size_cfg)
+        expect(
+            "bad config dock icon_size=30 fails pinned-metrics check",
+            any("icon_size" in p for p in prob),
         )
         dock_src = (REPO / "dock.py").read_text(encoding="utf-8")
         bad_hover_dock = Path(td) / "dock.py"
@@ -8290,6 +8374,42 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         expect(
             "gtk settings.ini with Adwaita icons fails",
             any("Papirus-Dark" in p for p in prob),
+        )
+
+    expect(
+        "current icon theme consumers all select Papirus-Dark",
+        icon_theme_consistency_problems() == [],
+    )
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for rel, _pattern in ICON_THEME_CONSUMERS:
+            src = (REPO / rel).read_text(encoding="utf-8")
+            dest = root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(src, encoding="utf-8")
+        rofi = root / "configs/rofi/config.rasi"
+        rofi.write_text(
+            rofi.read_text(encoding="utf-8").replace(
+                'icon-theme: "Papirus-Dark"', 'icon-theme: "Adwaita"', 1
+            ),
+            encoding="utf-8",
+        )
+        prob = icon_theme_consistency_problems(root)
+        expect(
+            "rofi back on Adwaita icons fails the all-consumers check",
+            any("rofi/config.rasi" in p for p in prob),
+        )
+        xset = root / "configs/xsettingsd/xsettingsd.conf"
+        xset.write_text(
+            xset.read_text(encoding="utf-8").replace(
+                'Net/IconThemeName "Papirus-Dark"', 'Net/IconThemeName "elementary"', 1
+            ),
+            encoding="utf-8",
+        )
+        prob = icon_theme_consistency_problems(root)
+        expect(
+            "xsettingsd back on elementary icons fails the all-consumers check",
+            any("elementary" in p for p in prob),
         )
 
     expect(

@@ -134,6 +134,35 @@
   box-shadow: inset 2px 0 @accent;
 }
 
+/* Contrast guard: the home/Recent rows measured 1.12:1 and 1.10:1 because
+   GTK dims treeview icons and labels in :backdrop and on dim rows. The
+   palette tokens already clear WCAG AA against the row background:
+     @text_secondary on @surface  = 7.37:1  (normal)
+     @text_secondary on @hover    = 6.39:1  (hover)
+     @text_secondary on @selected = 5.66:1  (selected)
+     @text           on @selected = 11.12:1 (selected, strong)
+   so this guard pins the foreground and removes the opacity dimming rather
+   than inventing new colours. Keep every state >= 4.5:1. */
+.thunar .sidebar treeview.view image,
+.thunar .sidebar treeview.view label {
+  color: inherit;
+  opacity: 1;
+}
+
+.thunar .sidebar treeview.view:backdrop {
+  color: @text_secondary;
+}
+
+.thunar .sidebar treeview.view:selected,
+.thunar .sidebar treeview.view:selected:backdrop {
+  color: @text;
+}
+
+.thunar .sidebar treeview.view:selected image,
+.thunar .sidebar treeview.view:selected label {
+  color: @text;
+}
+
 /* sidebar group headers (Places / Devices / Network) carry no style class,
    so they only inherit the treeview colors above - no dedicated rule. */
 
