@@ -134,3 +134,33 @@ Open items: live keymap (`display_kb`) verification; V1–V14 measurements are r
 | `' space` | ' | system table |
 | `" a` | ä | system table |
 | AltGr+comma | ç | XKB `us(intl)` AB08 level 3 (T105; only where an AltGr exists) |
+
+## 8. Icon theme and bar icon scale (2026-12-20)
+
+One icon theme, `Papirus-Dark`, in every consumer:
+
+| Consumer | File |
+|---|---|
+| GTK3 / GTK4 | `configs/gtk-3.0/settings.ini`, `configs/gtk-4.0/settings.ini` (`gtk-icon-theme-name`) |
+| gsettings (Qtile startup hook) | `config.py` `_apply_interface_scheme()` |
+| Rofi | `configs/rofi/config.rasi` |
+| Dunst | `configs/dunst/dunstrc` |
+| XSETTINGS bridge | `configs/xsettingsd/xsettingsd.conf` |
+| Qt (LXQt) | `configs/lxqt/lxqt.conf` |
+
+`elementary` is gone from all of them. `papirus-icon-theme` is optional
+(listed by `scripts/install-optional.sh`); without it GTK falls back to
+Adwaita, so this is a config-only unification until the package is installed.
+`scripts/checks.py` `icon_theme_consistency_problems()` enforces the literal in
+every consumer and rejects any non-comment `elementary` line.
+
+Bar icon scale: 16 px for status icons - the tray slot is fixed at 16
+(`ui/tray.py TRAY_ICON_SIZE`), the volume widget draws its glyph at 16
+(`item_width=22`), and the battery/network text glyphs draw at 16 px
+(`fontsize=10`). The dock is the interactive exception: `icon_size=20`,
+`hover_scale=1.45`, `item_width=31 = ceil(20*1.45)+2` (`dock.py _slot_width`
+adds the 2 px underline room); `ui/dock_draw.py icon_size()` clamps the hover
+box to `item_width-4`, so the enlarged icon cannot overlap its neighbours.
+
+Thunar's contrast guard lives in `configs/gtk-3.0/thunar.css`; see
+[THUNAR.md](THUNAR.md).

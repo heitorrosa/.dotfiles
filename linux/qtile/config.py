@@ -3237,10 +3237,12 @@ def _dock_widget():
             pill_border_width=0,
             pill_margin=0,
             pill_padding=0,
-            item_width=46,
-            icon_size=30,
+            # item_width = ceil(icon_size * hover_scale) + 2 = 31: the slot
+            # always fits the fully magnified icon (dock.py _slot_width).
+            item_width=31,
+            icon_size=20,
             item_gap=5,
-            hover_scale=1.30,
+            hover_scale=1.45,
             hover_background=HOVER + "b0",
             active_background=SEL,
             menu_background=BAR_BG + "f2",
@@ -3392,8 +3394,10 @@ def _volume_widget():
             pill_border_width=0,
             pill_margin=0,
             pill_padding=0,
-            item_width=36,
-            icon_size=22,
+            item_width=22,
+            # One bar status-icon scale: 16 px, the fixed tray slot size
+            # (ui/tray.py TRAY_ICON_SIZE); the battery text glyph draws at 16 too.
+            icon_size=16,
             item_gap=0,
             hover_scale=1.0,
             animation_ms=0,

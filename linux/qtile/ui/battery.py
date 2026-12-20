@@ -157,6 +157,8 @@ class SysBattery(widget_base.InLoopPollText):
         colour = PALETTE["ACCENT"] if charging else self.foreground
         layout = None
         try:
+            # One bar status scale: 16 px matches the tray slot and the volume
+            # icon (config.py), so all three status glyphs read the same size.
             size = 16
             layout = self.drawer.textlayout(glyph, colour, self.font, size, None, wrap=False)
             cx = float(self.width) / 2.0
