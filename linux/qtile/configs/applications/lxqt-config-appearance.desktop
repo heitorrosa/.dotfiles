@@ -1,0 +1,8 @@
+# Local override: same as the system file but without OnlyShowIn=LXQt.
+[Desktop Entry]
+Type=Application
+Name=Appearance
+Comment=Configure theme, colors, font, icons and more
+Exec=lxqt-config-appearance
+Icon=preferences-desktop-theme
+Categories=Settings;DesktopSettings;Qt;LXQt;

@@ -1,0 +1,8 @@
+# Local override: same as the system file but without OnlyShowIn=LXQt.
+[Desktop Entry]
+Type=Application
+Name=File Associations
+Comment=Configure applications associated with known file types
+Exec=lxqt-config-file-associations
+Icon=preferences-desktop-filetype-association
+Categories=Settings;DesktopSettings;Qt;LXQt;

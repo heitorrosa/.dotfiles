@@ -1,0 +1,11 @@
+# Local entry (no system counterpart): OnlyShowIn=LXQt removed so rofi drun lists it under qtile.
+[Desktop Entry]
+Type=Application
+Exec=nm-connection-editor
+Icon=preferences-system-network
+Categories=Settings;DesktopSettings;Qt;LXQt;
+
+Name=Network
+GenericName=Network Settings
+Comment=Manage network connections (NetworkManager) with nm-connection-editor
+Keywords=wifi;wireless;ethernet;vpn;networkmanager;

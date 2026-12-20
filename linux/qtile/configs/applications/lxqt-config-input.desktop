@@ -1,0 +1,8 @@
+# Local override: same as the system file but without OnlyShowIn=LXQt.
+[Desktop Entry]
+Type=Application
+Name=Keyboard and Mouse
+Comment=Configure keyboard, mouse, and other input devices
+Exec=lxqt-config-input
+Icon=preferences-desktop-peripherals
+Categories=Qt;Settings;HardwareSettings;DesktopSettings;LXQt;

@@ -1,0 +1,8 @@
+# Local override: same as the system file but without OnlyShowIn=LXQt.
+[Desktop Entry]
+Type=Application
+Name=Power Management
+Comment=Various settings regarding Power Management like battery or idleness watcher
+Exec=lxqt-config-powermanagement
+Icon=preferences-system-power-management
+Categories=Settings;DesktopSettings;Qt;LXQt;

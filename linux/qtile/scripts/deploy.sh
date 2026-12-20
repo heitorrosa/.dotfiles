@@ -35,6 +35,7 @@ Mapping (repo -> $HOME):
   configs/xprofile             -> ~/.xprofile
   configs/XCompose             -> ~/.XCompose
   configs/xsettingsd/          -> ~/.config/xsettingsd/
+  configs/applications/        -> ~/.local/share/applications/
 
 After copying (or as a preview in --dry-run), scripts/desktop-shortcuts.sh
 creates the standard desktop shortcuts (file-manager, terminal, app-launcher,
@@ -86,6 +87,7 @@ SOURCES=(
   "configs/xprofile"
   "configs/XCompose"
   "configs/xsettingsd"
+  "configs/applications"
 )
 TARGETS=(
   ".config/qtile/config.py"
@@ -109,6 +111,7 @@ TARGETS=(
   ".xprofile"
   ".XCompose"
   ".config/xsettingsd"
+  ".local/share/applications"
 )
 
 planned=0

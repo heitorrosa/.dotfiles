@@ -1,0 +1,8 @@
+# Local override: same as the system file but without OnlyShowIn=LXQt.
+[Desktop Entry]
+Type=Application
+Name=Shortcut Keys
+Comment=Configure global shortcut keys (X11)
+Exec=lxqt-config-globalkeyshortcuts
+Icon=preferences-desktop-keyboard
+Categories=Settings;DesktopSettings;Qt;LXQt;

@@ -1,0 +1,9 @@
+# Local override: same as the system file but without OnlyShowIn=LXQt.
+[Desktop Entry]
+Type=Application
+Name=Brightness
+Comment=Adjust backlight and brightness
+Exec=lxqt-config-brightness
+Terminal=false
+Icon=brightnesssettings
+Categories=Settings;DesktopSettings;Qt;LXQt;HardwareSettings;

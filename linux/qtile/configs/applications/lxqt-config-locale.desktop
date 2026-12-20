@@ -1,0 +1,8 @@
+# Local override: same as the system file but without OnlyShowIn=LXQt.
+[Desktop Entry]
+Type=Application
+Name=Locale
+Comment=Configure language, time format and other language related settings
+Exec=lxqt-config-locale
+Icon=preferences-desktop-locale
+Categories=Settings;DesktopSettings;Qt;LXQt;

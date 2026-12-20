@@ -1,0 +1,8 @@
+# Local override: same as the system file but without OnlyShowIn=LXQt.
+[Desktop Entry]
+Type=Application
+Name=Monitor
+Comment=Configure monitors
+Exec=lxqt-config-monitor
+Icon=preferences-desktop-display
+Categories=Settings;DesktopSettings;Qt;LXQt;HardwareSettings;
