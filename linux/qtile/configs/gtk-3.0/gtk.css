@@ -495,3 +495,7 @@ window#gsimplecal {
   background-color: @selected;
   color: @text;
 }
+
+/* Thunar file manager: scoped skin in its own file, imported last so its
+   rules win the cascade over the generic widget rules above. */
+@import url("thunar.css");
