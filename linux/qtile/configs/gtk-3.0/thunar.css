@@ -1,0 +1,282 @@
+/* Thunar file manager skin - warm dark, same palette as the rest of the rice.
+   Imported from gtk.css; every rule is scoped under .thunar so other GTK apps
+   are untouched. Selectors confirmed against thunar 4.20.11 (GTK3). */
+
+/* ---- window shell ------------------------------------------------------ */
+.thunar {
+  background-color: @bg_base;
+  color: @text;
+}
+
+/* ---- menubar ----------------------------------------------------------- */
+.thunar menubar {
+  background-color: @surface_window;
+  color: @text_secondary;
+  border-bottom: 1px solid @border_hairline;
+  padding: 2px 4px;
+}
+
+.thunar menubar menuitem {
+  color: @text_secondary;
+  padding: 4px 8px;
+  border-radius: 6px;
+}
+
+.thunar menubar menuitem:hover {
+  background-color: @selected;
+  color: @text;
+}
+
+/* ---- toolbar and location bar ------------------------------------------ */
+.thunar toolbar {
+  background-color: @surface_window;
+  border-bottom: 1px solid @border_hairline;
+  padding: 4px 6px;
+}
+
+.thunar toolbar button {
+  background-color: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  border-radius: 6px;
+  color: @text_secondary;
+  padding: 4px;
+}
+
+.thunar toolbar button:hover {
+  background-color: @hover;
+  color: @text;
+}
+
+.thunar toolbar button:active,
+.thunar toolbar button:checked {
+  background-color: @selected;
+  color: @text;
+}
+
+.thunar toolbar button:disabled {
+  color: @muted;
+}
+
+.thunar toolbar separator {
+  background-color: @border_hairline;
+}
+
+/* the whole location bar is one .location-button; breadcrumbs nest inside */
+.thunar .location-button {
+  background-color: @surface;
+  border: 1px solid @border_hairline;
+  border-radius: 6px;
+  color: @text_secondary;
+}
+
+.thunar .location-button:hover {
+  background-color: @hover;
+  border-color: @border_strong;
+  color: @text;
+}
+
+.thunar .location-button:active,
+.thunar .location-button:checked {
+  background-color: @selected;
+  border-color: @accent;
+  color: @text;
+}
+
+.thunar .location-button button {
+  background-color: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  border-radius: 4px;
+  color: @text_secondary;
+  padding: 2px 6px;
+}
+
+.thunar .location-button button:hover {
+  background-color: @hover;
+  color: @text;
+}
+
+.thunar .location-button button:active {
+  background-color: @selected;
+  color: @text;
+}
+
+.thunar .location-button entry {
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+  color: @text;
+}
+
+/* ---- sidebar (places / devices / network) ------------------------------ */
+.thunar .sidebar {
+  background-color: @surface;
+  border-right: 1px solid @border_hairline;
+  border-top: none;
+  padding: 6px 0;
+}
+
+.thunar .sidebar treeview.view {
+  background-color: transparent;
+  color: @text_secondary;
+  padding: 4px 8px;
+}
+
+.thunar .sidebar treeview.view:hover {
+  background-color: @hover;
+  color: @text;
+}
+
+.thunar .sidebar treeview.view:selected {
+  background-color: @selected;
+  color: @text;
+  box-shadow: inset 2px 0 @accent;
+}
+
+/* sidebar group headers (Places / Devices / Network) carry no style class,
+   so they only inherit the treeview colors above - no dedicated rule. */
+
+/* ---- file pane --------------------------------------------------------- */
+.thunar .standard-view {
+  background-color: @surface_window;
+}
+
+.thunar .standard-view .view {
+  background-color: @surface_window;
+  color: @text;
+}
+
+.thunar .standard-view treeview.view {
+  background-color: @surface_window;
+  color: @text;
+}
+
+.thunar .standard-view treeview.view:hover {
+  background-color: @hover;
+}
+
+.thunar .standard-view treeview.view:selected {
+  background-color: @selected;
+  color: @text;
+}
+
+/* column headers (details and compact views) */
+.thunar .standard-view treeview.view header button {
+  background-color: @surface_alt;
+  color: @text_secondary;
+  border: none;
+  border-right: 1px solid @border_hairline;
+  border-bottom: 1px solid @border_hairline;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 4px 8px;
+  min-height: 18px;
+}
+
+.thunar .standard-view treeview.view header button:hover {
+  background-color: @hover;
+  color: @text;
+}
+
+.thunar .standard-view treeview.view header button:active {
+  background-color: @selected;
+  color: @text;
+}
+
+/* icon view: keep the pane flat and let the labels breathe */
+.thunar .standard-view .view:selected {
+  background-color: @selected;
+  color: @text;
+}
+
+/* alternate rows: GtkTreeView paints all rows from one CSS node, so zebra
+   striping is not targetable in GTK3 - hover/selected carry the contrast. */
+
+/* ---- notebook tabs ----------------------------------------------------- */
+.thunar notebook {
+  background-color: @surface_window;
+}
+
+.thunar notebook .reorderable-page {
+  background-color: @surface;
+  color: @text_secondary;
+  border: 1px solid @border_hairline;
+  border-bottom: none;
+  border-radius: 6px 6px 0 0;
+  padding: 4px 10px;
+  min-height: 22px;
+}
+
+.thunar notebook .reorderable-page:hover {
+  background-color: @hover;
+  color: @text;
+}
+
+.thunar notebook .reorderable-page:checked {
+  background-color: @selected;
+  color: @text;
+  box-shadow: inset 0 -2px @accent;
+}
+
+.thunar notebook .reorderable-page button {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: @muted;
+}
+
+.thunar notebook .reorderable-page button:hover {
+  background-color: @hover;
+  color: @text;
+}
+
+/* ---- preview pane and split view ---------------------------------------- */
+.thunar .preview-pane {
+  background-color: @surface;
+  color: @text_secondary;
+  border-left: 1px solid @border_hairline;
+}
+
+.thunar .preview-pane label {
+  color: @text_secondary;
+}
+
+/* dim the pane that does not hold focus in a split window */
+.thunar .split-view-inactive-pane .view {
+  background-color: @bg_base;
+  color: @muted;
+}
+
+.thunar .split-view-inactive-pane treeview.view {
+  color: @muted;
+}
+
+.thunar .split-view-inactive-pane treeview.view:selected {
+  background-color: shade(@selected, 0.85);
+  color: @text_secondary;
+}
+
+/* ---- rubberband selection ---------------------------------------------- */
+.thunar .rubberband {
+  background-color: alpha(@accent, 0.18);
+  border: 1px solid @accent;
+}
+
+/* ---- statusbar --------------------------------------------------------- */
+.thunar statusbar {
+  background-color: @surface_window;
+  color: @text_secondary;
+  border-top: 1px solid @border_hairline;
+  padding: 4px 8px;
+}
+
+.thunar statusbar label {
+  color: @text_secondary;
+}
+
+/* ---- icon view spacing (official Thunar custom properties) -------------- */
+.thunar * {
+  -ThunarAbstractIconView-row-spacing: 8;
+  -ThunarAbstractIconView-column-spacing: 8;
+}
