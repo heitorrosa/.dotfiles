@@ -881,6 +881,27 @@ def _autostart():
         _spawn(["lxqt-config-input", "--load-touchpad"])
 
 
+# Same image and command as ~/.xprofile. feh sizes the root pixmap to the
+# layout it finds at paint time, so after a RandR change (monitor hotplug,
+# xrandr toggle, an LXQt layout apply) the area added later stays bare root
+# (black) until repainted.
+WALLPAPER = "/home/h/.dotfiles/wallpapers/kaworu.png"
+
+
+def _repaint_wallpaper():
+    """Repaint the root wallpaper; fire-and-forget like the xprofile paint."""
+    if shutil.which("feh") is None:
+        return
+    _spawn(["feh", "--no-fehbg", "--bg-fill", WALLPAPER])
+
+
+@hook.subscribe.screens_reconfigured
+def _on_screens_reconfigured_repaint():
+    # reconfigure_screens has applied the new geometry when this fires, so
+    # feh reads the settled layout; _spawn keeps it off the WM's thread.
+    _repaint_wallpaper()
+
+
 def _bsp_adjust_split(current, delta, horizontal):
     node = getattr(current, "current", None)
     parent = getattr(node, "parent", None)

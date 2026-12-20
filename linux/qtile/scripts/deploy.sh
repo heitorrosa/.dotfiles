@@ -31,6 +31,7 @@ Mapping (repo -> $HOME):
   configs/gtk-3.0/             -> ~/.config/gtk-3.0/
   configs/gtk-4.0/             -> ~/.config/gtk-4.0/
   configs/lxqt/                -> ~/.config/lxqt/
+  configs/autostart/           -> ~/.config/autostart/
   configs/fontconfig/          -> ~/.config/fontconfig/
   configs/xprofile             -> ~/.xprofile
   configs/XCompose             -> ~/.XCompose
@@ -83,6 +84,7 @@ SOURCES=(
   "configs/gtk-3.0"
   "configs/gtk-4.0"
   "configs/lxqt"
+  "configs/autostart"
   "configs/fontconfig"
   "configs/xprofile"
   "configs/XCompose"
@@ -107,6 +109,7 @@ TARGETS=(
   ".config/gtk-3.0"
   ".config/gtk-4.0"
   ".config/lxqt"
+  ".config/autostart"
   ".config/fontconfig"
   ".xprofile"
   ".XCompose"
