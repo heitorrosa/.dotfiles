@@ -2869,8 +2869,10 @@ def browser_dark_mode_problems(
     else:
         if re.search(r"spawn\([^)\n]*firefox", cfg):
             problems.append("config.py spawns firefox")
-        if not re.search(r'spawn\("xdg-open ', cfg):
-            problems.append("Alt+b must keep launching via xdg-open")
+        if not re.search(r'spawn\("thorium-browser-avx2"\)', cfg):
+            problems.append("Alt+b must launch Thorium directly")
+        if "duckduckgo" in cfg.lower():
+            problems.append("Alt+b must not open DuckDuckGo")
         for needle in ("gsettings", "color-scheme", "prefer-dark", "gtk-theme", "Adwaita-dark"):
             if needle not in cfg:
                 problems.append(f"config.py startup hook missing {needle}")
@@ -4783,7 +4785,7 @@ def glazewm_keybind_parity_problems(config_path=None):
         ('["mod4"]', "w", 'lazy.function(_focus_direction, "up")', "Super+w focus up"),
         ("[mod]", "Return", 'lazy.spawn("kitty")', "Alt+Enter terminal"),
         ("[mod]", "c", 'lazy.spawn("code")', "Alt+c code"),
-        ("[mod]", "b", 'lazy.spawn("xdg-open " + BROWSER_HOME)', "Alt+b browser"),
+        ("[mod]", "b", 'lazy.spawn("thorium-browser-avx2")', "Alt+b browser"),
         ("[mod]", "e", 'lazy.spawn("thunar")', "Alt+e explorer"),
         ("[mod]", "0", 'lazy.function(_switch_workspace, "parsec")', "Alt+0 parsec workspace"),
         ('[mod, "shift"]', "0", 'lazy.function(_win_togroup, "parsec")', "Alt+Shift+0 move to parsec"),

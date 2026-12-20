@@ -247,7 +247,6 @@ ui_network.PALETTE.update(
 )
 
 HOME = os.path.expanduser("~")
-BROWSER_HOME = "https://duckduckgo.com"
 
 def _resolve_launch_icon():
     candidates = (
@@ -3911,7 +3910,7 @@ keys = [
     Key([mod], "Return", lazy.spawn("kitty")),
     Key([mod], "e", lazy.spawn("thunar")),
     Key([mod], "c", lazy.spawn("code")),
-    Key([mod], "b", lazy.spawn("xdg-open " + BROWSER_HOME)),
+    Key([mod], "b", lazy.spawn("thorium-browser-avx2")),
 
     # Groups 1-9, plus the extra parsec group.
     *[Key([mod], str(i),
