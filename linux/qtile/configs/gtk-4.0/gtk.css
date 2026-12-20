@@ -1,0 +1,25 @@
+/* GTK4 / libadwaita user CSS, loaded at PRIORITY_USER (800) after the theme.
+   Dark comes from prefers-color-scheme: gsettings color-scheme=prefer-dark is
+   set by the Qtile startup hook _apply_interface_scheme(), and libadwaita's
+   stylesheet keeps its dark colors behind @media (prefers-color-scheme: dark).
+   The imported resource is registered by libadwaita itself, so plain GTK4
+   processes without libadwaita log one "Failed to import" warning and keep
+   the GTK Default theme; every libadwaita app gets the full style.
+   Accent family from the Qtile bar palette (configs/gtk-3.0/gtk.css):
+     accent        #d2b48c  (tan)
+     accent_bright #e2c59a
+     on_accent     #1a1714
+   Both the named colors and libadwaita's :root variables are overridden:
+   libadwaita resolves its variables from the named colors at parse time, so
+   redefining only the names would leave already-resolved rules unchanged. */
+@import url("resource:///org/gnome/Adwaita/styles/gtk.css");
+
+@define-color accent_bg_color #d2b48c;
+@define-color accent_fg_color #1a1714;
+@define-color accent_color #e2c59a;
+
+:root {
+  --accent-bg-color: #d2b48c;
+  --accent-fg-color: #1a1714;
+  --accent-color: #e2c59a;
+}
