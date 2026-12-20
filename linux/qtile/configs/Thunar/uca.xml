@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE actions [
+<!ELEMENT actions (action)+>
+<!ELEMENT action (icon | patterns | name | unique-id | command | description | range | startup-notify | directories | audio-files | image-files | other-files | text-files | video-files)*>
+<!ELEMENT icon (#PCDATA)>
+<!ELEMENT command (#PCDATA)>
+<!ELEMENT patterns (#PCDATA)>
+<!ELEMENT name (#PCDATA)>
+<!ATTLIST name xml:lang CDATA #IMPLIED>
+<!ELEMENT unique-id (#PCDATA)>
+<!ELEMENT description (#PCDATA)>
+<!ATTLIST description xml:lang CDATA #IMPLIED>
+<!ELEMENT range (#PCDATA)>
+<!ELEMENT startup-notify EMPTY>
+<!ELEMENT directories EMPTY>
+<!ELEMENT audio-files EMPTY>
+<!ELEMENT image-files EMPTY>
+<!ELEMENT other-files EMPTY>
+<!ELEMENT text-files EMPTY>
+<!ELEMENT video-files EMPTY>
+]>
+<!-- Managed Thunar custom actions, deployed to ~/.config/Thunar/uca.xml.
+     unique-id values are <epoch-ms>-<n>; accels.scm must reference the same id.
+     %F is expanded shell-quoted, so commands pass it to sh -c as "$@". -->
+<actions>
+  <action>
+    <icon>utilities-terminal</icon>
+    <name>Open Terminal Here</name>
+    <unique-id>1797441891414669-1</unique-id>
+    <command>exo-open --working-directory %f --launch TerminalEmulator</command>
+    <description>Open the default terminal emulator in the selected folder.</description>
+    <range></range>
+    <patterns>*</patterns>
+    <startup-notify/>
+    <directories/>
+  </action>
+  <action>
+    <icon>utilities-terminal</icon>
+    <name>Open Terminal Here (Kitty)</name>
+    <unique-id>1797724800001-1</unique-id>
+    <command>kitty --directory %f</command>
+    <description>Open kitty in the selected folder (F4).</description>
+    <range></range>
+    <patterns>*</patterns>
+    <startup-notify/>
+    <directories/>
+  </action>
+  <action>
+    <icon>edit-copy</icon>
+    <name>Copy Path</name>
+    <unique-id>1797724800002-1</unique-id>
+    <command>sh -c 'printf "%s\n" "$@" | xclip -selection clipboard -i' sh %F</command>
+    <description>Copy the selected paths to the clipboard. Requires the xclip package.</description>
+    <range></range>
+    <patterns>*</patterns>
+    <directories/>
+    <audio-files/>
+    <image-files/>
+    <other-files/>
+    <text-files/>
+    <video-files/>
+  </action>
+  <action>
+    <icon>package-x-generic</icon>
+    <name>Extract Here</name>
+    <unique-id>1797724800003-1</unique-id>
+    <command>xarchiver --extract-to=%d %f</command>
+    <description>Extract the selected archive into its own folder with xarchiver.</description>
+    <range></range>
+    <patterns>*.zip;*.7z;*.rar;*.tar;*.tar.gz;*.tgz;*.tar.bz2;*.tbz2;*.tar.xz;*.txz;*.gz;*.bz2;*.xz</patterns>
+    <startup-notify/>
+    <other-files/>
+  </action>
+  <action>
+    <icon>dialog-password</icon>
+    <name>Edit as Root</name>
+    <unique-id>1797724800004-1</unique-id>
+    <command>sh -c 'pkexec env DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY thunar "$@"' sh %F</command>
+    <description>Open the selection in Thunar as root via pkexec, keeping DISPLAY and XAUTHORITY.</description>
+    <range></range>
+    <patterns>*</patterns>
+    <startup-notify/>
+    <directories/>
+    <audio-files/>
+    <image-files/>
+    <other-files/>
+    <text-files/>
+    <video-files/>
+  </action>
+  <action>
+    <icon>preferences-desktop-wallpaper</icon>
+    <name>Set as Wallpaper</name>
+    <unique-id>1797724800005-1</unique-id>
+    <command>feh --bg-fill %f</command>
+    <description>Set the selected image as the wallpaper with feh.</description>
+    <range></range>
+    <patterns>*</patterns>
+    <image-files/>
+  </action>
+  <action>
+    <icon>folder</icon>
+    <name>Folder Size</name>
+    <unique-id>1797724800006-1</unique-id>
+    <command>sh -c 'du -sh "$@" | notify-send -a folder-size "Folder size"' sh %F</command>
+    <description>Recursive size of the selected folders as a notification (du -sh).</description>
+    <range></range>
+    <patterns>*</patterns>
+    <directories/>
+  </action>
+</actions>

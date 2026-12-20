@@ -120,7 +120,7 @@ python -c "from qtile_extras import widget; print(widget.StatusNotifier, widget.
 
 ## 4. Deploy config, session files and startup glue (Phase B)
 
-Config files for this repo live under `qtile/` (see [README.md](../README.md) and [VERIFICATION.md](./VERIFICATION.md)); deploy from the repo root with `scripts/deploy.sh` (dry-run default) then `scripts/deploy.sh --apply`, or use `scripts/deploy-reload.sh --apply` which validates, deploys, reloads Qtile over IPC and restarts picom (`--rollback [BACKUP_DIR] --apply` restores a backup). `scripts/deploy.sh` plans 48 mapped files: 8 modules (`config.py`, `dock.py`, `switcher.py`, `workspaces.py`, `thumbnails.py`, `osd.py`, `mouse_spotlight.py`, `screen_ruler.py`) + the 9-file `ui/` package → `~/.config/qtile/`, 15 files from `scripts/` → `~/.config/qtile/scripts/` (skips `__pycache__`/`*.pyc`), 15 config files from `configs/{picom,dunst,kitty,rofi,gtk-3.0,lxqt,fontconfig,xsettingsd}/` → `~/.config/<name>/` (including recursive `configs/gtk-3.0/`, T10), `configs/xprofile` → `~/.xprofile`; `configs/dmrc` is manual and never copied. Dry-run reports `48 file(s) planned` plus any untracked local scripts; backups go to `~/.config/qtile-backups/<timestamp>/`; packages, LightDM, system paths and sudo are untouched. The manual steps below remain the fallback; **not verified in place on this host yet** — verify on the host.
+Config files for this repo live under `qtile/` (see [README.md](../README.md) and [VERIFICATION.md](./VERIFICATION.md)); deploy from the repo root with `scripts/deploy.sh` (dry-run default) then `scripts/deploy.sh --apply`, or use `scripts/deploy-reload.sh --apply` which validates, deploys, reloads Qtile over IPC and restarts picom (`--rollback [BACKUP_DIR] --apply` restores a backup). `scripts/deploy.sh` plans 67 mapped files: 8 modules (`config.py`, `dock.py`, `switcher.py`, `workspaces.py`, `thumbnails.py`, `osd.py`, `mouse_spotlight.py`, `screen_ruler.py`) + the 11-file `ui/` package → `~/.config/qtile/`, 14 files from `scripts/` → `~/.config/qtile/scripts/` (skips `__pycache__`/`*.pyc`), the mapped `configs/` trees → `~/.config/<name>/` (including recursive `configs/gtk-3.0/`, T10, `configs/Thunar/` → `~/.config/Thunar/` and `configs/xfconf/xfce-perchannel-xml/` → `~/.config/xfce4/xfconf/xfce-perchannel-xml/`), 10 application entries → `~/.local/share/applications/`, `configs/XCompose` → `~/.XCompose` and `configs/xprofile` → `~/.xprofile`; `configs/dmrc` is manual and never copied. Dry-run reports `67 file(s) planned` plus any untracked local scripts; backups go to `~/.config/qtile-backups/<timestamp>/`; packages, LightDM, system paths and sudo are untouched. The manual steps below remain the fallback; **not verified in place on this host yet** — verify on the host.
 
 ```bash
 mkdir -p ~/.config/qtile
@@ -131,7 +131,11 @@ python -m py_compile ~/.config/qtile/config.py
 qtile check -c ~/.config/qtile/config.py
 ```
 
-Thunar custom actions are outside `deploy.sh`'s file list; the old pcmanfm-qt T136 folder-size action no longer applies (thunar uses `~/.config/Thunar/uca.xml` if one is wanted).
+Thunar settings and custom actions are managed: `scripts/deploy.sh` copies
+`configs/xfconf/xfce-perchannel-xml/thunar.xml` → `~/.config/xfce4/xfconf/xfce-perchannel-xml/thunar.xml`,
+`configs/Thunar/uca.xml` → `~/.config/Thunar/uca.xml` and `configs/Thunar/accels.scm` →
+`~/.config/Thunar/accels.scm` (F4 = kitty terminal; Folder Size replaced the old
+pcmanfm-qt T136 action). Restart with `thunar -q; thunar`; see [THUNAR.md](./THUNAR.md).
 
 Session selection — edit `~/.dmrc` (verified present before editing):
 

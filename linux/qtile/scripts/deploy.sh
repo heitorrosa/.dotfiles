@@ -38,6 +38,8 @@ Mapping (repo -> $HOME):
   configs/XCompose             -> ~/.XCompose
   configs/xsettingsd/          -> ~/.config/xsettingsd/
   configs/applications/        -> ~/.local/share/applications/
+  configs/Thunar/              -> ~/.config/Thunar/
+  configs/xfconf/xfce-perchannel-xml/ -> ~/.config/xfce4/xfconf/xfce-perchannel-xml/
 
 After copying (or as a preview in --dry-run), scripts/desktop-shortcuts.sh
 creates the standard desktop shortcuts (file-manager, terminal, app-launcher,
@@ -92,6 +94,8 @@ SOURCES=(
   "configs/XCompose"
   "configs/xsettingsd"
   "configs/applications"
+  "configs/Thunar"
+  "configs/xfconf/xfce-perchannel-xml"
 )
 TARGETS=(
   ".config/qtile/config.py"
@@ -118,6 +122,8 @@ TARGETS=(
   ".XCompose"
   ".config/xsettingsd"
   ".local/share/applications"
+  ".config/Thunar"
+  ".config/xfce4/xfconf/xfce-perchannel-xml"
 )
 
 planned=0
