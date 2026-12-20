@@ -26,9 +26,13 @@ if [ -x "${HOME}/.config/qtile/scripts/session-xrandr.sh" ]; then
 fi
 # Expected layout is dual: two 1920x1080 screens side by side (root 3840x1080),
 # HDMI-2 primary at 0x0 and eDP-1 to its right. session-xrandr.sh above turns
-# eDP-1 off, so restore it when the external screen is connected; undocked
-# sessions keep the script's layout untouched.
-command -v xrandr >/dev/null 2>&1 && xrandr --query | grep -q '^HDMI-2 connected' && xrandr --output HDMI-2 --mode 1920x1080 --pos 0x0 --primary --output eDP-1 --mode 1920x1080 --pos 1920x0 --right-of HDMI-2
+# eDP-1 off, so apply-layout.sh restores it when the external screen is
+# connected; undocked sessions keep the script's layout untouched. It waits
+# for both outputs, validates the mode, retries once and logs to
+# ~/.local/state/qtile-layout.log instead of failing silently.
+if [ -x "${HOME}/.config/qtile/scripts/apply-layout.sh" ]; then
+  "${HOME}/.config/qtile/scripts/apply-layout.sh" || true
+fi
 
 # Wallpaper via feh (T57): paint strictly AFTER the layout above and in the
 # foreground. feh sizes the root pixmap to the screen it finds at paint time,
