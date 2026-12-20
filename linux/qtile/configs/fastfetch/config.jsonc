@@ -1,0 +1,89 @@
+// Linux port of windows/fastfetch/config.jsonc for this Qtile/kitty machine.
+// Deployed to ~/.config/fastfetch/config.jsonc by linux/qtile/scripts/deploy.sh.
+// Style kept from the Windows file: grouped modules separated by blank lines,
+// short lowercase keys, ": " separator, terse values.
+
+{
+    "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+    "logo": {
+        "type": "small",      // Windows file used its builtin platform logo ("auto"/"windows"); the small Arch logo fits this machine
+        "source": "arch",     // Built-in logo name
+        "padding": {
+            "top": 1,          // Top padding
+            "left": 2,         // Left padding
+            "right": 0         // Right padding
+        },
+    },
+    "display": {
+        "separator": ": ",
+    },
+    "modules": [
+        {
+            "type": "cpu",
+            "key": "cpu",
+            "format": "{name}"
+        },
+        {
+            "type": "gpu",
+            "key": "gpu",
+            "detectionMethod": "pci",
+            // Windows hid integrated GPUs (desktop dGPU); this laptop's only GPU is integrated, so it is shown.
+            "format": "{name}"
+        },
+        {
+            "type": "disk",
+            "key": "📦",
+            "format": "{mountpoint} ─ {size-total} ({size-percentage})",
+        },
+        {
+            "type": "memory",
+            "key": "ram",
+            "format": "{used} / {total}",
+        },
+        {
+            "type": "custom",
+            "format": ""
+        },
+        {
+            "type": "os",
+            "key": "os",
+            "format": "{name}",
+        },
+        {
+            "type": "kernel",
+            "key": "kernel",
+            "format": "{release}",
+        },
+        {
+            "type": "uptime",
+            "key": "uptime",
+        },
+        {
+            "type": "packages",
+            "key": "pkgs",
+        },
+        {
+            "type": "shell",
+            "key": "shell",
+        },
+        {
+            // wm module would print "LG3D (X11)": Qtile sets that as its X11
+            // _NET_WM_NAME, so the real WM is written out instead.
+            "type": "custom",
+            "key": "wm",
+            "format": "qtile",
+        },
+        {
+            "type": "theme",
+            "key": "theme",
+        },
+        {
+            "type": "icons",
+            "key": "icons",
+        },
+        {
+            "type": "terminal",
+            "key": "term",
+        }
+    ]
+}

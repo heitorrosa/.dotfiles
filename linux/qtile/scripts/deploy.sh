@@ -27,6 +27,7 @@ Mapping (repo -> $HOME):
   configs/picom/               -> ~/.config/picom/
   configs/dunst/               -> ~/.config/dunst/
   configs/kitty/               -> ~/.config/kitty/
+  configs/fastfetch/           -> ~/.config/fastfetch/
   configs/rofi/                -> ~/.config/rofi/
   configs/gtk-3.0/             -> ~/.config/gtk-3.0/
   configs/gtk-4.0/             -> ~/.config/gtk-4.0/
@@ -80,6 +81,7 @@ SOURCES=(
   "configs/picom"
   "configs/dunst"
   "configs/kitty"
+  "configs/fastfetch"
   "configs/rofi"
   "configs/gtk-3.0"
   "configs/gtk-4.0"
@@ -105,6 +107,7 @@ TARGETS=(
   ".config/picom"
   ".config/dunst"
   ".config/kitty"
+  ".config/fastfetch"
   ".config/rofi"
   ".config/gtk-3.0"
   ".config/gtk-4.0"
