@@ -30,7 +30,7 @@
     idle_threshold = 120
 
     ### Text ###
-    font = JetBrainsMono Nerd Font 10
+    font = Inter 11
     markup = full
     format = "<span size='small' foreground='#a89a8a'>%a</span>\n<span size='large' weight='bold'>%s</span>\n%b"
     alignment = left
