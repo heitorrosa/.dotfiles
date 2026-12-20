@@ -2784,8 +2784,10 @@ def gtk_theme_problems(css_path=None, settings_path=None, lxqt_path=None):
     if settings is None:
         problems.append(f"cannot read gtk settings.ini: {spath}")
     else:
-        if not re.search(r"(?m)^\s*gtk-theme-name\s*=\s*Adwaita-dark\s*$", settings):
-            problems.append("gtk settings.ini must select Adwaita-dark")
+        if not re.search(r"(?m)^\s*gtk-theme-name\s*=\s*adw-gtk3-dark\s*$", settings):
+            problems.append("gtk settings.ini must select adw-gtk3-dark")
+        if not re.search(r"(?m)^\s*gtk-icon-theme-name\s*=\s*Papirus-Dark\s*$", settings):
+            problems.append("gtk settings.ini must select Papirus-Dark icons")
         if not re.search(r"(?m)^\s*gtk-application-prefer-dark-theme\s*=\s*1\s*$", settings):
             problems.append("gtk settings.ini must prefer dark theme")
     lxqt = _read_source(lpath)
@@ -2873,7 +2875,15 @@ def browser_dark_mode_problems(
             problems.append("Alt+b must launch Thorium directly")
         if "duckduckgo" in cfg.lower():
             problems.append("Alt+b must not open DuckDuckGo")
-        for needle in ("gsettings", "color-scheme", "prefer-dark", "gtk-theme", "Adwaita-dark"):
+        for needle in (
+            "gsettings",
+            "color-scheme",
+            "prefer-dark",
+            "gtk-theme",
+            "adw-gtk3-dark",
+            "Papirus-Dark",
+            "Bibata",
+        ):
             if needle not in cfg:
                 problems.append(f"config.py startup hook missing {needle}")
 
@@ -2895,16 +2905,18 @@ def browser_dark_mode_problems(
     if gtk4 is None:
         problems.append(f"cannot read gtk-4.0 settings.ini: {gpath}")
     else:
-        if not re.search(r"(?m)^\s*gtk-theme-name\s*=\s*Adwaita-dark\s*$", gtk4):
-            problems.append("gtk-4.0 settings.ini must select Adwaita-dark")
+        if not re.search(r"(?m)^\s*gtk-theme-name\s*=\s*adw-gtk3-dark\s*$", gtk4):
+            problems.append("gtk-4.0 settings.ini must select adw-gtk3-dark")
+        if not re.search(r"(?m)^\s*gtk-icon-theme-name\s*=\s*Papirus-Dark\s*$", gtk4):
+            problems.append("gtk-4.0 settings.ini must select Papirus-Dark icons")
         if not re.search(r"(?m)^\s*gtk-application-prefer-dark-theme\s*=\s*1\s*$", gtk4):
             problems.append("gtk-4.0 settings.ini must prefer dark theme")
 
     xprofile = _read_source(xpath)
     if xprofile is None:
         problems.append(f"cannot read xprofile: {xpath}")
-    elif "GTK_THEME=Adwaita-dark" not in xprofile:
-        problems.append("xprofile missing GTK_THEME=Adwaita-dark")
+    elif "GTK_THEME=adw-gtk3-dark" not in xprofile:
+        problems.append("xprofile missing GTK_THEME=adw-gtk3-dark")
     return problems
 
 
@@ -8266,6 +8278,19 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             any("bg_base" in p for p in prob)
             and any("messagedialog" in p for p in prob),
         )
+        settings_src = (REPO / "configs/gtk-3.0/settings.ini").read_text(encoding="utf-8")
+        bad_settings = Path(td) / "settings.ini"
+        bad_settings.write_text(
+            settings_src.replace(
+                "gtk-icon-theme-name=Papirus-Dark", "gtk-icon-theme-name=Adwaita", 1
+            ),
+            encoding="utf-8",
+        )
+        prob = gtk_theme_problems(settings_path=bad_settings)
+        expect(
+            "gtk settings.ini with Adwaita icons fails",
+            any("Papirus-Dark" in p for p in prob),
+        )
 
     expect(
         "T88 Thorium browser + dark mode wiring passes",
@@ -8299,6 +8324,17 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         expect(
             "T88 gtk-4.0 light preference fails",
             any("prefer dark" in p for p in prob),
+        )
+        xprofile_src = (REPO / "configs/xprofile").read_text(encoding="utf-8")
+        bad_xprofile = Path(td) / "xprofile"
+        bad_xprofile.write_text(
+            xprofile_src.replace("GTK_THEME=adw-gtk3-dark", "GTK_THEME=Adwaita-dark"),
+            encoding="utf-8",
+        )
+        prob = browser_dark_mode_problems(xprofile_path=bad_xprofile)
+        expect(
+            "T88 xprofile back on Adwaita-dark fails",
+            any("GTK_THEME=adw-gtk3-dark" in p for p in prob),
         )
         deploy_src = (REPO / "scripts/deploy.sh").read_text(encoding="utf-8")
         bad_deploy = Path(td) / "deploy.sh"

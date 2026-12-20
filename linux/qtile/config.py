@@ -856,16 +856,19 @@ def _spawn(argv):
 
 
 def _apply_interface_scheme():
-    """T88: keep GTK4/libadwaita dark across reboots.
+    """T88: keep the GTK stack dark across reboots.
 
     xsettingsd covers GTK3 theming; GTK4/libadwaita follow the gsettings
-    color-scheme ("default" means light). dconf persists the values, and this
+    color-scheme ("default" means light). The theme, icon and cursor keys are
+    also what non-GTK consumers read. dconf persists the values, and this
     hook re-asserts them in case the profile is reset.
     """
     if not shutil.which("gsettings"):
         return
     _spawn(["gsettings", "set", "org.gnome.desktop.interface", "color-scheme", "prefer-dark"])
-    _spawn(["gsettings", "set", "org.gnome.desktop.interface", "gtk-theme", "Adwaita-dark"])
+    _spawn(["gsettings", "set", "org.gnome.desktop.interface", "gtk-theme", "adw-gtk3-dark"])
+    _spawn(["gsettings", "set", "org.gnome.desktop.interface", "icon-theme", "Papirus-Dark"])
+    _spawn(["gsettings", "set", "org.gnome.desktop.interface", "cursor-theme", "Bibata"])
 
 
 @hook.subscribe.startup_once

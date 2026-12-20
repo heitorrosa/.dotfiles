@@ -146,7 +146,7 @@ Cross-reference: D4 runbook (`t-mxoby8tv-fa89`) and revised addendum; D6 cleanup
 
 ## 6. T112 integrated deploy + live verification record (2026-12-16)
 
-This records the live deploy/reload and verification executed on 2026-12-16 from `/home/h/.dotfiles` main HEAD `b5abaed` (ahead 90; all accepted T86/T89/T91/T92/T94/T96/T99/T103/T104/T107/T108/T110/T111 commits are ancestors). Untracked `linux/qtile/__pycache__/`, `linux/qtile/scripts/__pycache__/`, and `linux/qtile/scripts/setup-qtile-extras.sh` were preserved and not committed. **Historical record:** the counts below reflect that snapshot; the current tree maps 47 deploy files, `scripts/visual-smoke.sh` plans 6 captures (no OSD stages), and `python3 scripts/checks.py --self-test` reports 161/161.
+This records the live deploy/reload and verification executed on 2026-12-16 from `/home/h/.dotfiles` main HEAD `b5abaed` (ahead 90; all accepted T86/T89/T91/T92/T94/T96/T99/T103/T104/T107/T108/T110/T111 commits are ancestors). Untracked `linux/qtile/__pycache__/`, `linux/qtile/scripts/__pycache__/`, and `linux/qtile/scripts/setup-qtile-extras.sh` were preserved and not committed. **Historical record:** the counts below reflect that snapshot; the current tree maps 64 deploy files (`bash scripts/deploy.sh --dry-run`, 2026-12-20), `scripts/visual-smoke.sh` plans 6 captures (no OSD stages), and `python3 scripts/checks.py --self-test` reports 230/230.
 
 Prechecks (all rc=0):
 ```bash
@@ -195,7 +195,7 @@ Stale-snapshot rule (T127b, `scripts/checks.py`):
 - screens evidence (`screens.json` → `bar_auto_hide.config_snapshot`) records the checked and deployed config path, mtime and sha256.
 - `stale_config_problem()` (checks.py:731-760) emits a distinct `stale config snapshot: …` problem when the checked config differs from the deployed one and is older (or its mtime is unknown), or predates the `auto_hide`/reveal markers; a snapshot provably newer than the deployed one is never called stale.
 - `auto_hide=False` is a real failure only when the checked config is fresh: the strict assertion stays at checks.py:776; a stale snapshot is reported as its own problem instead.
-- Offline coverage: `python3 scripts/checks.py --self-test` → `self-test: 161/161 passed` (fresh vs stale classification included; the bar hide/reveal path is now exercised behaviorally instead of regex-pinned).
+- Offline coverage: `python3 scripts/checks.py --self-test` → `self-test: 230/230 passed` (fresh vs stale classification included; the bar hide/reveal path is now exercised behaviorally instead of regex-pinned).
 
 Remaining risk:
 - A genuine no-reveal bug must still fail strictly; the stale classification must never silence a fresh-config failure.
