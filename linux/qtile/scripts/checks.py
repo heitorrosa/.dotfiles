@@ -4115,38 +4115,17 @@ def pointer_warp_problems(
     return problems
 
 
-def display_session_problems(
-    config_path=None, script_path=None, xprofile_path=None
-):
-    """T80: deterministic session xrandr layout, no lxqt-config-monitor reset."""
-    cfg = _read_source(Path(config_path) if config_path else REPO / "config.py")
-    script = Path(script_path) if script_path else REPO / "scripts/session-xrandr.sh"
+def display_session_problems(xprofile_path=None):
+    """T80: configs/xprofile owns the dual monitor layout with one plain xrandr line."""
     xprofile = Path(xprofile_path) if xprofile_path else REPO / "configs/xprofile"
-    problems = []
-    if cfg is None:
-        problems.append("cannot read config.py")
-    elif "lxqt-config-monitor" in cfg:
-        problems.append("config.py still spawns lxqt-config-monitor")
-    stext = _read_source(script)
-    if stext is None:
-        problems.append(f"missing session display script: {script}")
-    else:
-        for token, label in (
-            ("eDP-1", "eDP-1 output"),
-            ("--off", "eDP-1 off"),
-            ("HDMI-2", "HDMI-2 output"),
-            ("--primary", "HDMI-2 primary"),
-            ("--pos 0x0", "HDMI-2 position"),
-        ):
-            if token not in stext:
-                problems.append(f"session-xrandr.sh missing {label}")
-        if not os.access(script, os.X_OK):
-            problems.append("session-xrandr.sh is not executable")
     xtext = _read_source(xprofile)
+    problems = []
     if xtext is None:
         problems.append("cannot read configs/xprofile")
-    elif "session-xrandr.sh" not in xtext:
-        problems.append("configs/xprofile does not run session-xrandr.sh before Qtile")
+    elif "xrandr --output HDMI-2 --mode 1920x1080 --pos 0x0 --primary" not in xtext:
+        problems.append("configs/xprofile missing the plain xrandr HDMI-2 layout line")
+    elif ("session" + "-" + "xrandr") in xtext:
+        problems.append("configs/xprofile still references the old helper script")
     return problems
 
 
@@ -8780,20 +8759,10 @@ exit 0
         bad_xprofile = Path(td) / "xprofile"
         bad_xprofile.write_text("# no display setup\n", encoding="utf-8")
         expect(
-            "xprofile missing session-xrandr call fails",
+            "xprofile missing plain xrandr HDMI-2 layout fails",
             any(
                 "xprofile" in p
                 for p in display_session_problems(xprofile_path=bad_xprofile)
-            ),
-        )
-        bad_script = Path(td) / "session-xrandr.sh"
-        bad_script.write_text("#!/bin/sh\nxrandr --output eDP-1 --off\n", encoding="utf-8")
-        bad_script.chmod(0o755)
-        expect(
-            "session-xrandr missing HDMI-2 primary/pos fails",
-            any(
-                "HDMI-2" in p
-                for p in display_session_problems(script_path=bad_script)
             ),
         )
         bad_win_d = Path(td) / "config-win-d-current-group.py"

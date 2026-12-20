@@ -1,7 +1,7 @@
 # Disabled: `lxqt-config-monitor -l` re-applies the layout saved by the LXQt
-# monitor GUI, which fights the Qtile session layout (xprofile +
-# session-xrandr.sh) and leaves the wallpaper stale. Re-enable by deleting
-# Hidden and restoring the Exec line. Deployed by linux/qtile/scripts/deploy.sh.
+# monitor GUI, which fights the Qtile/xprofile session layout and leaves the
+# wallpaper stale. Re-enable by deleting Hidden and restoring the Exec line.
+# Deployed by linux/qtile/scripts/deploy.sh.
 [Desktop Entry]
 Type=Application
 Name=Monitor Settings

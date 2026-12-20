@@ -4,7 +4,7 @@ Scope: visual reference analysis and concrete styling/settings for the dry Qtile
 (Qtile 0.37.1 X11 + qtile-extras 0.37.1 + picom 13 + thunar + kitty + rofi + dunst +
 lxqt-config). This document proposes values; it does not edit user configs. Updated for W16-W17/T9-T14,
 T18–T25, T41–T57, T80/T75c/T81/T76d/T78b dual-monitor parity (paired workspace groups,
-cursor-monitor Alt+Tab / Win+Alt+Tab union, hardened session-xrandr login layout, per-monitor
+cursor-monitor Alt+Tab / Win+Alt+Tab union, plain xrandr login layout, per-monitor
 Win+D + 12 px ShowDesktopStrip, taskbar stacking), T16/T48/T72 measured results and T79/T70/T83
 accepted V10 limit: current
 bar/dock/switcher/rofi/GTK/LXQt/OSD implementation is summarized in §3.1/§3.6/§3.7/§4; T48

@@ -47,7 +47,6 @@ fi
 if command -v bash >/dev/null 2>&1; then
   for rel in scripts/visual-smoke.sh scripts/desktop-shortcuts.sh \
              scripts/deploy.sh scripts/deploy-reload.sh scripts/verify-config.sh \
-             scripts/session-xrandr.sh \
              configs/rofi/scripts/quick-actions.sh configs/rofi/scripts/files.sh \
              configs/rofi/scripts/powertoys-run.sh; do
     f="$REPO_ROOT/$rel"
@@ -99,75 +98,6 @@ else
       fails=$((fails + 1))
     fi
   done
-fi
-
-# 1e. session-xrandr.sh offline branch/hardening self-test (no DISPLAY touched)
-sx="$REPO_ROOT/scripts/session-xrandr.sh"
-xp="$REPO_ROOT/configs/xprofile"
-if [ ! -f "$sx" ] || [ ! -x "$sx" ]; then
-  echo "FAIL: scripts/session-xrandr.sh missing or not executable"
-  fails=$((fails + 1))
-else
-  sxlog="$tmp/sx.log"
-  sxbin="$tmp/sxbin"
-  mkdir -p "$sxbin"
-  cat > "$sxbin/xrandr" <<'STUB'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >> "$SX_LOG"
-case "$1" in
-  --query) printf '%s\n' "${SX_QUERY:-}"; exit "${SX_QUERY_RC:-0}" ;;
-  *) exit "${SX_MUTATE_RC:-0}" ;;
-esac
-STUB
-  cat > "$sxbin/python3" <<'STUB'
-#!/usr/bin/env bash
-printf 'python3\n' >> "$SX_LOG"
-exit 0
-STUB
-  chmod +x "$sxbin/xrandr" "$sxbin/python3"
-
-  : > "$sxlog"
-  if PATH="$sxbin:$PATH" SX_LOG="$sxlog" SX_QUERY=$'eDP-1 connected\nHDMI-2 connected' "$sx" \
-     && grep -qxF -- '--output eDP-1 --off --output HDMI-2 --primary --pos 0x0 --auto' "$sxlog"; then
-    echo "PASS: session-xrandr applies HDMI-2 primary/eDP-1 off via xrandr"
-  else
-    echo "FAIL: session-xrandr connected-xrandr branch"
-    fails=$((fails + 1))
-  fi
-
-  : > "$sxlog"
-  if PATH="$sxbin:$PATH" SX_LOG="$sxlog" SX_QUERY='eDP-1 connected' "$sx" \
-     && ! grep -q '^--output' "$sxlog" && ! grep -qx 'python3' "$sxlog"; then
-    echo "PASS: session-xrandr leaves layout untouched when HDMI-2 is absent"
-  else
-    echo "FAIL: session-xrandr HDMI-2-absent branch"
-    fails=$((fails + 1))
-  fi
-
-  : > "$sxlog"
-  if PATH="$sxbin:$PATH" SX_LOG="$sxlog" SX_QUERY_RC=1 "$sx" \
-     && grep -qx 'python3' "$sxlog"; then
-    echo "PASS: session-xrandr falls back to xcffib python when xrandr query fails"
-  else
-    echo "FAIL: session-xrandr xrandr-query-failure fallback"
-    fails=$((fails + 1))
-  fi
-
-  if grep -qF 'res.timestamp' "$sx" && grep -qF 'res.config_timestamp' "$sx" \
-     && grep -qF 'reply.status != 0' "$sx" && grep -qF 'GetOutputPrimary' "$sx"; then
-    echo "PASS: session-xrandr xcffib branch uses fresh timestamps and checks status"
-  else
-    echo "FAIL: session-xrandr xcffib timestamp/status hardening missing"
-    fails=$((fails + 1))
-  fi
-fi
-
-if [ -f "$xp" ] && grep -qF 'session-xrandr.sh' "$xp" \
-   && grep -qF '|| true' "$xp" && ! grep -qF 'lxqt-config-monitor' "$xp"; then
-  echo "PASS: configs/xprofile runs session-xrandr.sh before Qtile starts"
-else
-  echo "FAIL: configs/xprofile missing guarded session-xrandr.sh hook"
-  fails=$((fails + 1))
 fi
 
 # 2. qtile check (only if qtile is installed)
