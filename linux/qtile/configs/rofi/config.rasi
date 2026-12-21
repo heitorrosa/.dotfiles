@@ -14,7 +14,7 @@ configuration {
        Pinned here so a changed default cannot silently break Ctrl+A. */
     kb-move-front: "Control+a";
     show-icons: true;
-    icon-theme: "Papirus-Dark";
+    icon-theme: "Adwaita";
     /* UI font (T-*: UI stack rebuilt around Inter, configs/fontconfig/fonts.conf).
        Inter has no Nerd Font glyphs; fontconfig appends the symbol fallback chain
        to Inter requests, so drun/icon glyphs still resolve. */

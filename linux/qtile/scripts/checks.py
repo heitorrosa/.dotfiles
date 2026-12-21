@@ -2786,8 +2786,8 @@ def gtk_theme_problems(css_path=None, settings_path=None, lxqt_path=None):
     else:
         if not re.search(r"(?m)^\s*gtk-theme-name\s*=\s*adw-gtk3-dark\s*$", settings):
             problems.append("gtk settings.ini must select adw-gtk3-dark")
-        if not re.search(r"(?m)^\s*gtk-icon-theme-name\s*=\s*Papirus-Dark\s*$", settings):
-            problems.append("gtk settings.ini must select Papirus-Dark icons")
+        if not re.search(r"(?m)^\s*gtk-icon-theme-name\s*=\s*Adwaita\s*$", settings):
+            problems.append("gtk settings.ini must select Adwaita icons")
         if not re.search(r"(?m)^\s*gtk-application-prefer-dark-theme\s*=\s*1\s*$", settings):
             problems.append("gtk settings.ini must prefer dark theme")
     lxqt = _read_source(lpath)
@@ -2805,7 +2805,7 @@ def gtk_theme_problems(css_path=None, settings_path=None, lxqt_path=None):
     return problems
 
 
-ICON_THEME = "Papirus-Dark"
+ICON_THEME = "Adwaita"
 # Every consumer that names an icon theme, and the line that names it.
 ICON_THEME_CONSUMERS = (
     ("configs/gtk-3.0/settings.ini", r"(?m)^\s*gtk-icon-theme-name\s*=\s*(\S+)\s*$"),
@@ -2819,11 +2819,12 @@ ICON_THEME_CONSUMERS = (
 
 
 def icon_theme_consistency_problems(repo=None):
-    """One icon theme (Papirus-Dark) in every consumer; no elementary fallback.
+    """One icon theme (Adwaita) in every consumer; no elementary fallback.
 
-    The theme package is not installed yet (``scripts/install-optional.sh``
-    reports the pacman command), so GTK falls back to Adwaita at runtime, but
-    no config may name a different theme.
+    Adwaita ships with ``adwaita-icon-theme`` (installed); Papirus-Dark is
+    optional (``scripts/install-optional.sh``) and must not be selected on a
+    host without it, or Qt/GTK resolve no icon theme and menus lose their
+    icons. No config may name a different theme.
     """
     root = Path(repo) if repo else REPO
     problems = []
@@ -2922,7 +2923,7 @@ def browser_dark_mode_problems(
             "prefer-dark",
             "gtk-theme",
             "adw-gtk3-dark",
-            "Papirus-Dark",
+            "Adwaita",
             "Bibata",
         ):
             if needle not in cfg:
@@ -2948,8 +2949,8 @@ def browser_dark_mode_problems(
     else:
         if not re.search(r"(?m)^\s*gtk-theme-name\s*=\s*adw-gtk3-dark\s*$", gtk4):
             problems.append("gtk-4.0 settings.ini must select adw-gtk3-dark")
-        if not re.search(r"(?m)^\s*gtk-icon-theme-name\s*=\s*Papirus-Dark\s*$", gtk4):
-            problems.append("gtk-4.0 settings.ini must select Papirus-Dark icons")
+        if not re.search(r"(?m)^\s*gtk-icon-theme-name\s*=\s*Adwaita\s*$", gtk4):
+            problems.append("gtk-4.0 settings.ini must select Adwaita icons")
         if not re.search(r"(?m)^\s*gtk-application-prefer-dark-theme\s*=\s*1\s*$", gtk4):
             problems.append("gtk-4.0 settings.ini must prefer dark theme")
 
@@ -8366,18 +8367,18 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         bad_settings = Path(td) / "settings.ini"
         bad_settings.write_text(
             settings_src.replace(
-                "gtk-icon-theme-name=Papirus-Dark", "gtk-icon-theme-name=Adwaita", 1
+                "gtk-icon-theme-name=Adwaita", "gtk-icon-theme-name=Papirus-Dark", 1
             ),
             encoding="utf-8",
         )
         prob = gtk_theme_problems(settings_path=bad_settings)
         expect(
-            "gtk settings.ini with Adwaita icons fails",
-            any("Papirus-Dark" in p for p in prob),
+            "gtk settings.ini with uninstalled Papirus-Dark icons fails",
+            any("Adwaita" in p for p in prob),
         )
 
     expect(
-        "current icon theme consumers all select Papirus-Dark",
+        "current icon theme consumers all select Adwaita",
         icon_theme_consistency_problems() == [],
     )
     with tempfile.TemporaryDirectory() as td:
@@ -8390,19 +8391,19 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         rofi = root / "configs/rofi/config.rasi"
         rofi.write_text(
             rofi.read_text(encoding="utf-8").replace(
-                'icon-theme: "Papirus-Dark"', 'icon-theme: "Adwaita"', 1
+                'icon-theme: "Adwaita"', 'icon-theme: "Papirus-Dark"', 1
             ),
             encoding="utf-8",
         )
         prob = icon_theme_consistency_problems(root)
         expect(
-            "rofi back on Adwaita icons fails the all-consumers check",
+            "rofi back on Papirus-Dark icons fails the all-consumers check",
             any("rofi/config.rasi" in p for p in prob),
         )
         xset = root / "configs/xsettingsd/xsettingsd.conf"
         xset.write_text(
             xset.read_text(encoding="utf-8").replace(
-                'Net/IconThemeName "Papirus-Dark"', 'Net/IconThemeName "elementary"', 1
+                'Net/IconThemeName "Adwaita"', 'Net/IconThemeName "elementary"', 1
             ),
             encoding="utf-8",
         )

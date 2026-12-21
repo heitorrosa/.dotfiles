@@ -6,7 +6,7 @@ set -euo pipefail
 
 PACKAGES=(
   fsearch plocate fd fzf fastfetch rofi-calc rofi-emoji wmctrl xdotool xorg-xprop
-  qt6ct kvantum adw-gtk-theme papirus-icon-theme skippy-xd
+  qt6ct kvantum adw-gtk-theme skippy-xd
 )
 # skippy-xd is not in the official repos; the AUR package is skippy-xd-git.
 AUR_PACKAGE="skippy-xd"

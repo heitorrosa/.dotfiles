@@ -392,7 +392,7 @@ def _lookup_one_icon(name, size):
         "/usr/share/icons",
         "/usr/local/share/icons",
     )
-    themes = ("hicolor", "Adwaita", "breeze", "Papirus", "Paper")
+    themes = ("hicolor", "Adwaita")
     subdirs = ("apps", "devices", "places", "mimetypes", "status", "actions")
     for root in icon_bases:
         if not os.path.isdir(root):

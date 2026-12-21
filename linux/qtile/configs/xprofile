@@ -16,7 +16,7 @@ export QT_QPA_PLATFORMTHEME=lxqt
 # Dark for every GTK3/GTK4 app even before xsettingsd/gsettings apply; the
 # gsettings color-scheme (prefer-dark) set by the Qtile startup hook is the
 # primary libadwaita switch (T88). adw-gtk3-dark is Adwaita-dark restyled to
-# match libadwaita (adw-gtk-theme); Papirus-Dark icons and the Bibata cursor
+# match libadwaita (adw-gtk-theme); Adwaita icons and the Bibata cursor
 # are selected in gtk settings.ini and by the same startup hook.
 export GTK_THEME=adw-gtk3-dark
 

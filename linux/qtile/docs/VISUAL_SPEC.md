@@ -609,7 +609,7 @@ element-text { vertical-align: 0.5; }
   (Fusion style). Deploy recursively; new/restarted GTK 3 and LXQt/Qt apps pick them up;
   `xsettingsd` remains the single live bridge.
 - **Fonts:** Host has JetBrainsMono Nerd Font (installed W17), Noto Sans, Noto Sans Mono and
-  Adwaita icons; Inter and Papirus icons are not installed. Configs use JetBrainsMono Nerd Font 10/11
+  Adwaita icons; Inter is not installed. Configs use JetBrainsMono Nerd Font 10/11
   with Noto Sans Mono fallback; do not silently rely on missing fonts—Qtile/kitty fall back to
   available families.
 - **Wallpaper:** `~/.xprofile` runs `feh --no-fehbg --bg-fill .../kaworu.png` (W17/T57); T48 V10
@@ -673,7 +673,7 @@ desktop excluded), while Win+Tab `TaskView` is all-window.
    adjust palette tokens once. Screenshot content also depends on Windows 11 accent/transparency
    accessibility settings, which are unknown.
 3. **Fonts/icons:** host has JetBrainsMono Nerd Font (W17), Noto Sans/Noto Sans Mono and Adwaita
-   icons; Inter and Papirus icons are absent. Configs use JetBrainsMono Nerd Font with Noto Sans
+   icons; Inter is absent. Configs use JetBrainsMono Nerd Font with Noto Sans
    Mono fallback; installing extra packages is optional and outside the lean package set.
 4. **Picom 13 syntax:** nested `blur: {...}` is preferred and `rules` behavior must be validated
    against the installed picom 13-2; top-level `blur-*` keys remain accepted for compatibility.

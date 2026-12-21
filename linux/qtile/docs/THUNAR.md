@@ -105,8 +105,7 @@ their own colours (median row contrast 4.1:1 -> 4.9:1), but the two dark
 monitor/drive icons stay at 1.33:1 -> 1.30:1. They are pixbuf-rendered Adwaita
 icons: `color`, `opacity` and `-gtk-icon-style: symbolic` probes do not
 repaint them (verified on the same capture). They change with the icon theme,
-which is being unified on Papirus-Dark (`papirus-icon-theme` is optional and
-not installed here), not with CSS.
+which is unified on Adwaita (`adwaita-icon-theme`, installed), not with CSS.
 
 ## Notes and limits
 

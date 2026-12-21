@@ -48,7 +48,7 @@
     min_icon_size = 28
     max_icon_size = 40
     enable_recursive_icon_lookup = true
-    icon_theme = "Papirus-Dark"
+    icon_theme = "Adwaita"
 
     ### History ###
     sticky_history = yes
