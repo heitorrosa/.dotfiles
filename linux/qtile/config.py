@@ -867,7 +867,7 @@ def _apply_interface_scheme():
         return
     _spawn(["gsettings", "set", "org.gnome.desktop.interface", "color-scheme", "prefer-dark"])
     _spawn(["gsettings", "set", "org.gnome.desktop.interface", "gtk-theme", "adw-gtk3-dark"])
-    _spawn(["gsettings", "set", "org.gnome.desktop.interface", "icon-theme", "Papirus-Dark"])
+    _spawn(["gsettings", "set", "org.gnome.desktop.interface", "icon-theme", "Adwaita"])
     _spawn(["gsettings", "set", "org.gnome.desktop.interface", "cursor-theme", "Bibata"])
 
 
