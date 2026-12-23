@@ -67,3 +67,6 @@ element selected.active { background-color: #3a3028; text-color: #f2eee8; }
 element selected.urgent { background-color: #3a2624; text-color: #f2eee8; }
 element-icon { size: 20px; }
 element-text { vertical-align: 0.5; }
+
+/* Generated wallpaper accent overlay: imported last so its later definitions win when present. */
+@import "wallpaper-accent.rasi"
