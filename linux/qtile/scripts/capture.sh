@@ -56,21 +56,52 @@ PROCESSES_TXT="$OUTDIR/processes-$STAMP.txt"
 XPROP_TXT="$OUTDIR/xprop-root-$STAMP.txt"
 rc=0
 
-if [ "$WINDOW_MODE" -eq 1 ]; then
-  screen_args=(-w -s "$SCREENSHOT")
-else
-  screen_args=(-f -s "$SCREENSHOT")
-fi
-if command -v timeout >/dev/null 2>&1; then
-  shot_cmd=(timeout 20 xfce4-screenshooter "${screen_args[@]}")
-else
-  shot_cmd=(xfce4-screenshooter "${screen_args[@]}")
-fi
-if "${shot_cmd[@]}"; then
-  echo "screenshot: $SCREENSHOT"
-else
-  echo "capture.sh: warning: screenshot failed: ${shot_cmd[*]}" >&2
+detect_shot_tool() {
+  local c
+  for c in xfce4-screenshooter scrot maim import; do
+    if command -v "$c" >/dev/null 2>&1; then
+      echo "$c"
+      return 0
+    fi
+  done
+  return 1
+}
+
+run_shot() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 20 "$@"
+  else
+    "$@"
+  fi
+}
+
+SHOT_TOOL="$(detect_shot_tool || true)"
+if [ -z "$SHOT_TOOL" ]; then
+  echo "capture.sh: warning: no screenshot tool found (tried xfce4-screenshooter, scrot, maim, import)" >&2
   rc=1
+else
+  case "$SHOT_TOOL" in
+    xfce4-screenshooter)
+      if [ "$WINDOW_MODE" -eq 1 ]; then shot_args=(-w -s "$SCREENSHOT"); else shot_args=(-f -s "$SCREENSHOT"); fi
+      ;;
+    scrot)
+      if [ "$WINDOW_MODE" -eq 1 ]; then shot_args=(-u "$SCREENSHOT"); else shot_args=("$SCREENSHOT"); fi
+      ;;
+    maim)
+      [ "$WINDOW_MODE" -eq 1 ] && echo "capture.sh: note: $SHOT_TOOL has no active-window mode here; capturing the full screen" >&2
+      shot_args=("$SCREENSHOT")
+      ;;
+    import)
+      [ "$WINDOW_MODE" -eq 1 ] && echo "capture.sh: note: $SHOT_TOOL has no active-window mode here; capturing the full screen" >&2
+      shot_args=(-window root "$SCREENSHOT")
+      ;;
+  esac
+  if run_shot "$SHOT_TOOL" "${shot_args[@]}"; then
+    echo "screenshot: $SCREENSHOT ($SHOT_TOOL)"
+  else
+    echo "capture.sh: warning: screenshot failed: $SHOT_TOOL ${shot_args[*]}" >&2
+    rc=1
+  fi
 fi
 
 if python3 "$SCRIPT_DIR/qtile-probe.py" >"$PROBE_JSON"; then

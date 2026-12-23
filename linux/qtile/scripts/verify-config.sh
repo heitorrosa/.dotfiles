@@ -84,17 +84,59 @@ if [ -f "$rofi_conf" ] && grep -Eq '^[[:space:]]*combi-modes[[:space:]]*:[[:spac
   fi
 fi
 
-# 1d. deploy.sh maps the Qtile Python modules
+# 1d. deploy.sh maps the whole deployable tree: SOURCES and TARGETS pair up,
+# every listed source exists, and every repo artifact is listed.
 deploy_sh="$REPO_ROOT/scripts/deploy.sh"
 if [ ! -f "$deploy_sh" ]; then
   echo "FAIL: missing scripts/deploy.sh"
   fails=$((fails + 1))
 else
-  for rel in osd.py mouse_spotlight.py screen_ruler.py; do
-    if grep -qF "$rel" "$deploy_sh"; then
+  mapfile -t deploy_sources < <(awk '/^SOURCES=\(/,/^\)/' "$deploy_sh" | sed -n 's/^[[:space:]]*"\([^"]*\)".*/\1/p')
+  mapfile -t deploy_targets < <(awk '/^TARGETS=\(/,/^\)/' "$deploy_sh" | sed -n 's/^[[:space:]]*"\([^"]*\)".*/\1/p')
+  if [ "${#deploy_sources[@]}" -eq 0 ] || [ "${#deploy_targets[@]}" -eq 0 ]; then
+    echo "FAIL: cannot parse SOURCES/TARGETS arrays from deploy.sh"
+    fails=$((fails + 1))
+  elif [ "${#deploy_sources[@]}" -ne "${#deploy_targets[@]}" ]; then
+    echo "FAIL: deploy.sh SOURCES (${#deploy_sources[@]}) and TARGETS (${#deploy_targets[@]}) lengths differ"
+    fails=$((fails + 1))
+  else
+    echo "PASS: deploy.sh SOURCES/TARGETS pair up (${#deploy_sources[@]} entries)"
+  fi
+  for rel in "${deploy_sources[@]}"; do
+    if [ -e "$REPO_ROOT/$rel" ]; then
+      echo "PASS: deploy.sh source exists: $rel"
+    else
+      echo "FAIL: deploy.sh source missing from repo: $rel"
+      fails=$((fails + 1))
+    fi
+  done
+  # Every deployable artifact must be mapped. configs/dmrc is a manual template
+  # (never deployed) and configs/wireplumber is mapped file-by-file.
+  expected_sources=()
+  for f in "$REPO_ROOT"/*.py; do
+    [ -e "$f" ] && expected_sources+=("$(basename "$f")")
+  done
+  expected_sources+=("ui" "scripts")
+  for d in "$REPO_ROOT"/configs/*/; do
+    [ -d "$d" ] || continue
+    rel="configs/$(basename "$d")"
+    case "$rel" in
+      configs/dmrc) continue ;;
+      configs/wireplumber) expected_sources+=("configs/wireplumber") ;;
+      *) expected_sources+=("$rel") ;;
+    esac
+  done
+  for rel in "${expected_sources[@]}"; do
+    mapped=0
+    for src in "${deploy_sources[@]}"; do
+      case "$src" in
+        "$rel"|"$rel"/*) mapped=1; break ;;
+      esac
+    done
+    if [ "$mapped" -eq 1 ]; then
       echo "PASS: deploy.sh maps $rel"
     else
-      echo "FAIL: deploy.sh does not mention $rel"
+      echo "FAIL: deploy.sh does not map $rel"
       fails=$((fails + 1))
     fi
   done

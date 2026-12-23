@@ -22,9 +22,10 @@ Usage:
       ~/.config/qtile-backups/<timestamp>). With --apply, restore files into
       $HOME, then reload/restart as above.
 
-Rollback never deletes files added after the backup; it only copies backed-up
-files back to their original paths. Dry-run makes no filesystem or process
-changes.
+Rollback restores the backed-up files and removes files the deploy added:
+deploy.sh writes its copied target list to <backup>/targets, and any target
+with no backup entry is unlinked. Backups without that manifest only restore
+files. Dry-run makes no filesystem or process changes.
 EOF
 }
 
@@ -90,9 +91,25 @@ latest_backup() {
 
 restore_plan_or_apply() {
   local bak="$1"
+  bak="${bak%/}"
   if [ ! -d "$bak" ]; then
     echo "deploy-reload.sh: backup directory not found: $bak" >&2
     return 1
+  fi
+  # deploy.sh records every target it copied in <backup>/targets. A target
+  # with no backup entry did not exist before the deploy, so rollback removes
+  # it instead of leaving it behind.
+  local manifest="$bak/targets"
+  local targets=()
+  if [ -f "$manifest" ]; then
+    local t
+    while IFS= read -r t; do
+      [ -n "$t" ] || continue
+      case "$t" in
+        /*|*..*) echo "deploy-reload.sh: unsafe manifest entry: $t" >&2; return 1 ;;
+      esac
+      targets+=("$t")
+    done <"$manifest"
   fi
   local files=()
   while IFS= read -r -d '' f; do
@@ -101,12 +118,15 @@ restore_plan_or_apply() {
       /*|*..*) echo "deploy-reload.sh: unsafe backup entry: $rel" >&2; return 1 ;;
     esac
     files+=("$f")
-  done < <(find "$bak" -mindepth 1 \( -type f -o -type l \) -print0 | sort -z)
-  if [ "${#files[@]}" -eq 0 ]; then
+  done < <(find "$bak" -mindepth 1 \( -type f -o -type l \) ! -path "$manifest" -print0 | sort -z)
+  if [ "${#files[@]}" -eq 0 ] && [ "${#targets[@]}" -eq 0 ]; then
     echo "deploy-reload.sh: backup is empty: $bak" >&2
     return 1
   fi
-  echo "rollback source: $bak (${#files[@]} file(s))"
+  if [ "${#targets[@]}" -eq 0 ]; then
+    echo "note: no targets manifest in $bak; added files will not be removed"
+  fi
+  echo "rollback source: $bak (${#files[@]} file(s) to restore, ${#targets[@]} target(s) tracked)"
   local rc=0
   for f in "${files[@]}"; do
     local rel="${f#"$bak"/}"
@@ -121,6 +141,25 @@ restore_plan_or_apply() {
       fi
     else
       echo "WOULD restore: $rel -> $dst"
+    fi
+  done
+  local rel dst
+  for rel in "${targets[@]}"; do
+    if [ -e "$bak/$rel" ] || [ -L "$bak/$rel" ]; then
+      continue
+    fi
+    dst="$HOME/$rel"
+    if [ "$APPLY" -eq 1 ]; then
+      if [ -e "$dst" ] || [ -L "$dst" ]; then
+        if rm -f "$dst"; then
+          echo "removed: $rel"
+        else
+          echo "FAILED remove: $rel" >&2
+          rc=1
+        fi
+      fi
+    elif [ -e "$dst" ] || [ -L "$dst" ]; then
+      echo "WOULD remove: $rel"
     fi
   done
   return "$rc"

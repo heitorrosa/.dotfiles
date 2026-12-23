@@ -58,6 +58,7 @@ makepkg -si
 echo
 echo "== Done. Verify installation =="
 echo "  pacman -Q qtile python qtile-extras"
-echo "  pacman -Qo /usr/lib/python3.14/site-packages/qtile_extras/__init__.py"
+site_packages="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])' 2>/dev/null || echo '<python site-packages>')"
+echo "  pacman -Qo $site_packages/qtile_extras/__init__.py"
 echo "  python -c \"from importlib.metadata import version; print(version('qtile-extras'))\""
 echo "  python -c \"from qtile_extras import widget; print(widget.StatusNotifier, widget.GroupBox2)\""
