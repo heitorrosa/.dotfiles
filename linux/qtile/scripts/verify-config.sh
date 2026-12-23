@@ -217,6 +217,8 @@ if bad:
         print(f"{b.file}:{b.number}: {b.line}: {b.exception}", file=sys.stderr)
     raise SystemExit(1)
 ' "$kitty_conf" 2>&1)" || krc=$?
+  # The include target is generated at deploy time, not shipped in the repo.
+  kout="$(printf '%s\n' "$kout" | grep -v 'Could not find included config file: .*wallpaper-accent\.conf, ignoring' || true)"
   if [ "$krc" -eq 0 ] && [ -z "$kout" ]; then
     echo "PASS: kitty config parses"
   else
