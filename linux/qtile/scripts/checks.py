@@ -29,6 +29,7 @@ from types import SimpleNamespace
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO = SCRIPT_DIR.parent
 DEPLOYED_CONFIG = Path.home() / ".config/qtile/config.py"
+CONFIG_SELFTEST = REPO / "tests/config_selftest.py"
 
 PROCESS_NAMES = ("qtile", "picom", "dunst", "xsettingsd")
 WORKSPACE_BASES = tuple(str(i) for i in range(1, 10)) + ("parsec",)
@@ -4123,7 +4124,8 @@ def workspace_pair_problems(
         problems.append("config.py missing _restack_taskbars()")
     elif "_lower_desktops(qtile" not in restack_fn:
         problems.append("_restack_taskbars does not lower desktops on restack")
-    if "def _desktop_layer_self_test(" not in cfg:
+    selftest = _read_source(CONFIG_SELFTEST) or ""
+    if "def _desktop_layer_self_test(" not in selftest:
         problems.append("config self-test missing desktop-layer coverage")
     if "lxqt-config-monitor" in cfg:
         problems.append("config.py still spawns lxqt-config-monitor")
@@ -4215,7 +4217,8 @@ def show_desktop_problems(config_path=None):
         problems.append("Win+Ctrl+D key binding missing")
     if "was_fullscreen" not in toggle:
         problems.append("Win+D does not save/restore fullscreen state")
-    if "def _show_desktop_self_test(" not in source:
+    selftest = _read_source(CONFIG_SELFTEST) or ""
+    if "def _show_desktop_self_test(" not in selftest:
         problems.append("config self-test missing show-desktop coverage")
     skip = _source_function(source, "_skip_show_desktop")
     if not skip:
@@ -4232,7 +4235,7 @@ def show_desktop_problems(config_path=None):
     ):
         if not re.search(rf"(?m)^{constant}\s*=", source):
             problems.append(f"Win+D missing {constant}")
-    show_desktop_test = _source_function(source, "_show_desktop_self_test") or ""
+    show_desktop_test = _source_function(selftest, "_show_desktop_self_test") or ""
     for marker in ("wm_class=", "kept_above=True", "override_redirect=True"):
         if marker not in show_desktop_test:
             problems.append(f"Win+D self-test missing {marker} coverage")
