@@ -21,8 +21,11 @@ export QT_QPA_PLATFORMTHEME=lxqt
 export GTK_THEME=adw-gtk3-dark
 
 # One plain xrandr line, no script; skipped when HDMI-2 is not connected.
-# The LXQt Monitor Settings autostart is disabled via Hidden=true so nothing overwrites it.
-command -v xrandr >/dev/null 2>&1 && xrandr --query | grep -q '^HDMI-2 connected' && xrandr --output HDMI-2 --mode 1920x1080 --pos 0x0 --primary --output eDP-1 --mode 1920x1080 --pos 1920x0 --right-of HDMI-2
+# Forces the user's preferred layout (eDP-1 left @60, HDMI-2 right @120, no
+# --primary) at every login. The LXQt saved layout is deliberately not
+# replayed (the GUI can save layouts RandR rejects); its Monitor Settings
+# autostart is disabled via Hidden=true so nothing overwrites this.
+command -v xrandr >/dev/null 2>&1 && xrandr --query | grep -q '^HDMI-2 connected' && xrandr --output eDP-1 --mode 1920x1080 --rate 60 --pos 0x0 --output HDMI-2 --mode 1920x1080 --rate 120 --pos 1920x0
 
 # Wallpaper via feh (T57): paint strictly AFTER the layout above and in the
 # foreground. feh sizes the root pixmap to the screen it finds at paint time,

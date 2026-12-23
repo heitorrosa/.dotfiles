@@ -4209,8 +4209,8 @@ def display_session_problems(xprofile_path=None):
     problems = []
     if xtext is None:
         problems.append("cannot read configs/xprofile")
-    elif "xrandr --output HDMI-2 --mode 1920x1080 --pos 0x0 --primary" not in xtext:
-        problems.append("configs/xprofile missing the plain xrandr HDMI-2 layout line")
+    elif "xrandr --output eDP-1 --mode 1920x1080 --rate 60 --pos 0x0 --output HDMI-2 --mode 1920x1080 --rate 120 --pos 1920x0" not in xtext:
+        problems.append("configs/xprofile missing the plain xrandr dual-monitor layout line")
     elif ("session" + "-" + "xrandr") in xtext:
         problems.append("configs/xprofile still references the old helper script")
     return problems
@@ -8916,7 +8916,7 @@ exit 0
         bad_xprofile = Path(td) / "xprofile"
         bad_xprofile.write_text("# no display setup\n", encoding="utf-8")
         expect(
-            "xprofile missing plain xrandr HDMI-2 layout fails",
+            "xprofile missing plain xrandr dual-monitor layout fails",
             any(
                 "xprofile" in p
                 for p in display_session_problems(xprofile_path=bad_xprofile)
