@@ -655,6 +655,7 @@ def _on_group_window_add(group, win):
         _q = group.qtile
     except Exception:
         pass
+    _schedule_restack(_q or _current_qtile(group))
     if not _is_desktop(win) or win in _desktops:
         return
     _setup_desktop_window(_q or _current_qtile(win), win)
@@ -664,6 +665,9 @@ def _on_group_window_add(group, win):
 def _on_focus_change():
     global _last_real
     qtile = _current_qtile()
+    _schedule_restack(qtile)
+    # The bar follows the focused window's fullscreen state (T76).
+    _sync_bars(qtile)
     if qtile is None:
         return
     try:
@@ -701,6 +705,7 @@ def _on_setgroup():
     qtile = _current_qtile()
     if qtile is not None:
         _sync_desktops(qtile)
+        _schedule_restack(qtile)
 
 
 def _pointer_screen(qtile):
@@ -765,11 +770,13 @@ def _on_config_ready():
 @hook.subscribe.startup
 def _on_startup():
     _on_config_ready()
+    _schedule_restack(_current_qtile())
 
 
 @hook.subscribe.startup_complete
 def _on_startup_complete():
     _on_config_ready()
+    _schedule_restack(_current_qtile())
 
 
 @hook.subscribe.screens_reconfigured
@@ -783,11 +790,7 @@ def _on_screens_reconfigured():
     except Exception:
         _sync_desktops(qtile)
     _sync_bars(qtile)
-
-
-@hook.subscribe.group_window_add
-def _on_taskbar_group_window_add(group, win):
-    _schedule_restack(getattr(group, "qtile", None) or _current_qtile(group))
+    _schedule_restack(qtile)
 
 
 @hook.subscribe.client_managed
@@ -795,36 +798,8 @@ def _on_taskbar_client_managed(win):
     _schedule_restack(getattr(win, "qtile", None) or _current_qtile(win))
 
 
-@hook.subscribe.focus_change
-def _on_taskbar_focus_change():
-    qtile = _current_qtile()
-    _schedule_restack(qtile)
-    # The bar follows the focused window's fullscreen state (T76).
-    _sync_bars(qtile)
-
-
 @hook.subscribe.current_screen_change
 def _on_taskbar_current_screen_change():
-    _schedule_restack(_current_qtile())
-
-
-@hook.subscribe.setgroup
-def _on_taskbar_setgroup():
-    _schedule_restack(_current_qtile())
-
-
-@hook.subscribe.startup
-def _on_taskbar_startup():
-    _schedule_restack(_current_qtile())
-
-
-@hook.subscribe.startup_complete
-def _on_taskbar_startup_complete():
-    _schedule_restack(_current_qtile())
-
-
-@hook.subscribe.screens_reconfigured
-def _on_taskbar_screens_reconfigured():
     _schedule_restack(_current_qtile())
 
 

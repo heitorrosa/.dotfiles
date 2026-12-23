@@ -25,6 +25,7 @@ SNI ContextMenu when that path fails.
 
 import asyncio
 import json
+import os
 from pathlib import Path
 
 from libqtile.log_utils import logger
@@ -248,18 +249,32 @@ def _tray_load_order(path):
 
 
 def _tray_save_order(path, order):
-    """Persist the order ids; best effort, True when the file was written."""
+    """Persist the order ids atomically; best effort, True when written.
+
+    A crash mid-write must not truncate the shared order file: write a
+    sibling temp file first, then rename it over the target.
+    """
+    tmp = None
     try:
         target = Path(path).expanduser()
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_text(
             json.dumps([str(item_id) for item_id in order or ()], indent=1),
             encoding="utf-8",
         )
+        os.replace(tmp, target)
+        tmp = None
         return True
     except Exception:
         logger.debug("tray order save failed", exc_info=True)
         return False
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 TrayPopupRowBase = PopupText if PopupText is not None else object
