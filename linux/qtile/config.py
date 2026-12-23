@@ -3432,18 +3432,6 @@ def _battery():
     )
 
 
-def _network():
-    return SysNetwork(
-        font=FONT,
-        fontsize=10,
-        background=TRANSPARENT,
-        foreground=FG,
-        accent=ACCENT,
-        padding=4,
-        update_interval=30,
-    )
-
-
 widget_defaults = dict(
     font=FONT,
     fontsize=11,
@@ -3514,7 +3502,6 @@ def _make_bar():
         TaskList(**TASKLIST),
         gap2,
         _status_notifier(),
-        _network(),
         _volume_widget(),
         _battery(),
         clock,
