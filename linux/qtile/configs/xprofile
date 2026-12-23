@@ -58,6 +58,15 @@ fi
 if command -v dunst >/dev/null 2>&1; then
   dunst &
 fi
+# Tray apps: bare Qtile never processes ~/.config/autostart, so the
+# NetworkManager applet and the flameshot daemon/tray start here. `flameshot`
+# alone only adds the tray icon; Print runs `flameshot gui` (config.py).
+if command -v nm-tray >/dev/null 2>&1; then
+  nm-tray &
+fi
+if command -v flameshot >/dev/null 2>&1; then
+  flameshot &
+fi
 # Discord Phoenix (T55): its autostart .desktop never runs because
 # graphical-session.target is inactive under LightDM+Qtile, so launch it here.
 [ -x /home/h/Applications/discord-phoenix/bin/discord-phoenix ] && { /home/h/Applications/discord-phoenix/bin/discord-phoenix >/dev/null 2>&1 & }
