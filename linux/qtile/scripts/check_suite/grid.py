@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 from .common import CONFIG_SELFTEST, REPO
-from .helpers import _read_source, _source_function
+from .helpers import _combined_source, _read_source, _read_ui_source, _source_function
 
 
 BSP_LAYOUT_KWARGS = {
@@ -227,12 +227,13 @@ def cursor_monitor_alt_tab_problems(
 
 
 def workspace_pair_problems(
-    config_path=None, switcher_path=None, workspaces_path=None
+    config_path=None, switcher_path=None, workspaces_path=None, bar_path=None
 ):
     """T80: paired persistent workspace groups and safe switching/move bindings."""
     cfg = _read_source(Path(config_path) if config_path else REPO / "config.py")
     if cfg is None:
         return [f"cannot read config.py: {config_path or REPO / 'config.py'}"]
+    cfg = _combined_source(cfg, _read_ui_source("bar.py", bar_path))
     problems = []
     for token, label in (
         ("WORKSPACE_BASES =", "WORKSPACE_BASES"),

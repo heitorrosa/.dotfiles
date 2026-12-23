@@ -18,14 +18,16 @@ from .helpers import (
 )
 
 
-def tray_filter_problems(config_path=None, tray_path=None):
+def tray_filter_problems(config_path=None, tray_path=None, bar_path=None):
     """Static checks for T91 per-SNI hide filter (no overflow menu)."""
     problems = []
     path = Path(config_path) if config_path else REPO / "config.py"
     source = _read_source(path)
     if source is None:
         return [f"cannot read config.py: {path}"]
-    source = _combined_source(source, _read_ui_source("tray.py", tray_path))
+    source = _combined_source(
+        source, _read_ui_source("tray.py", tray_path), _read_ui_source("bar.py", bar_path)
+    )
     patterns = _literal_assignment(source, "TRAY_HIDE_PATTERNS")
     if not isinstance(patterns, (tuple, list)) or not patterns:
         problems.append("config.py missing TRAY_HIDE_PATTERNS hide list")
@@ -452,14 +454,16 @@ def tray_focus_problems(config_path=None, tray_path=None):
     return problems
 
 
-def tray_overflow_problems(config_path=None, tray_path=None):
+def tray_overflow_problems(config_path=None, tray_path=None, bar_path=None):
     """T87: capped tray, overflow popup, persisted order and press/release reorder."""
     problems = []
     path = Path(config_path) if config_path else REPO / "config.py"
     source = _read_source(path)
     if source is None:
         return [f"cannot read config.py: {path}"]
-    source = _combined_source(source, _read_ui_source("tray.py", tray_path))
+    source = _combined_source(
+        source, _read_ui_source("tray.py", tray_path), _read_ui_source("bar.py", bar_path)
+    )
     cap = _literal_assignment(source, "TRAY_MAX_VISIBLE")
     if not isinstance(cap, int) or cap < 1:
         problems.append("config.py missing TRAY_MAX_VISIBLE int cap")

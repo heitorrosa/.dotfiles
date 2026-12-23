@@ -39,7 +39,9 @@ TASK_VIEW_KEYS = (
 )
 
 
-def widget_popup_problems(config_path=None, network_path=None, battery_path=None):
+def widget_popup_problems(
+    config_path=None, network_path=None, battery_path=None, bar_path=None
+):
     """T26: bar widgets must not open click popups we own."""
     problems = []
     path = Path(config_path) if config_path else REPO / "config.py"
@@ -48,6 +50,7 @@ def widget_popup_problems(config_path=None, network_path=None, battery_path=None
         return [f"cannot read config.py: {path}"]
     source = _combined_source(
         source,
+        _read_ui_source("bar.py", bar_path),
         _read_ui_source("network.py", network_path),
         _read_ui_source("battery.py", battery_path),
     )
@@ -621,12 +624,13 @@ def preview_strip_behavior_problems(dock_path=None):
     return []
 
 
-def tasklist_fallback_problems(config_path=None):
+def tasklist_fallback_problems(config_path=None, bar_path=None):
     """T57: TaskList fallback is per-bar dock presence, not global state."""
     path = Path(config_path) if config_path else REPO / "config.py"
     source = _read_source(path)
     if source is None:
         return [f"cannot read config.py: {path}"]
+    source = _combined_source(source, _read_ui_source("bar.py", bar_path))
     problems = []
     if "_DOCK_ACTIVE" in source:
         problems.append("config.py still uses global _DOCK_ACTIVE fallback state")
@@ -651,12 +655,13 @@ def tasklist_fallback_problems(config_path=None):
     return problems
 
 
-def taskbar_stacking_problems(config_path=None):
+def taskbar_stacking_problems(config_path=None, bar_path=None):
     """T78b: taskbar/dock windows restack above normal/floating windows."""
     path = Path(config_path) if config_path else REPO / "config.py"
     source = _read_source(path)
     if source is None:
         return [f"cannot read config.py: {path}"]
+    source = _combined_source(source, _read_ui_source("bar.py", bar_path))
     problems = []
     plan = _source_function(source, "_taskbar_stack_plan")
     if plan is None:

@@ -7,7 +7,7 @@ import re
 import sys
 from pathlib import Path
 
-from .common import REPO
+from .common import BAR_CONFIG, REPO
 
 
 def _read_source(path):
@@ -177,10 +177,10 @@ def stale_config_problem(checked, deployed):
 
 def config_bar_auto_hide(config_path=None, deployed_path=None):
     """Return (enabled, problems) for T15 FloatingPillBar auto-hide default."""
-    path = Path(config_path) if config_path else REPO / "config.py"
+    path = Path(config_path) if config_path else BAR_CONFIG
     source = _read_source(path)
     if source is None:
-        return False, [f"cannot read config.py: {path}"]
+        return False, [f"cannot read bar config: {path}"]
     defaults = _class_defaults(source, "FloatingPillBar", attr_name="EXTRA_DEFAULTS")
     enabled = defaults.get("auto_hide") is True
     feature_problems = []
