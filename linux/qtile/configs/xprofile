@@ -31,9 +31,20 @@ command -v xrandr >/dev/null 2>&1 && xrandr --query | grep -q '^HDMI-2 connected
 # foreground. feh sizes the root pixmap to the screen it finds at paint time,
 # so a paint that runs before (or during) a layout change leaves the new area
 # bare root (black) on the monitor added later (measured: the added half stays
-# at mean RGB 040005 until repainted). thunar owns the file manager role
-# (Super+e) and does not draw the desktop.
-command -v feh >/dev/null 2>&1 && feh --no-fehbg --bg-fill "/home/h/.dotfiles/wallpapers/kaworu.png"
+# at mean RGB 040005 until repainted). Use the theme picker's chosen image
+# from ~/.cache/wallpaper-theme/current when it names a readable file, else
+# fall back to kaworu. thunar owns the file manager role (Super+e) and does
+# not draw the desktop.
+_wallpaper="/home/h/.dotfiles/wallpapers/kaworu.png"
+_wallpaper_state="${HOME}/.cache/wallpaper-theme/current"
+if [ -r "$_wallpaper_state" ]; then
+  IFS= read -r _wallpaper_choice < "$_wallpaper_state" || true
+  if [ -n "$_wallpaper_choice" ] && [ -f "$_wallpaper_choice" ] && [ -r "$_wallpaper_choice" ]; then
+    _wallpaper="$_wallpaper_choice"
+  fi
+fi
+command -v feh >/dev/null 2>&1 && feh --no-fehbg --bg-fill "$_wallpaper"
+unset _wallpaper _wallpaper_state _wallpaper_choice
 
 # US International keyboard layout (T96/T98/T106): ' is dead_acute and " is
 # dead_diaeresis, the Windows US-International habit; this keyboard has no
