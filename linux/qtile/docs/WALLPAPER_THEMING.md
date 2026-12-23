@@ -16,7 +16,7 @@ a drop-in, or lives under `~/.cache/wallpaper-theme/`.
 | `docs/WALLPAPER_THEMING.md` | this page |
 
 `scripts/deploy.sh` maps `configs/wallust/templates/` (5 templates) to
-`~/.config/qtile/configs/wallust/templates/` as part of its 73-file plan, so a
+`~/.config/qtile/configs/wallust/templates/` as part of its 92-file plan, so a
 normal deploy puts them next to the deployed script. Running the script from the
 repo checkout also finds them in `linux/qtile/configs/wallust/templates/`.
 

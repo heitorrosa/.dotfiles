@@ -192,7 +192,7 @@ file map from [OPERATIONS.md](./OPERATIONS.md).
 
 Layouts/windows:
 
-- `layout.Bsp(margin=6, border_width=0)` is the T52 default (`config.py:3182`), with `layout.Columns`
+- `layout.Bsp(margin=6, border_width=0)` is the T52 default (`config.py:2261`), with `layout.Columns`
   fallback for resize helpers → **12 px inner gaps** (matching GlazeWM `inner_gap: 12px`); outer edge is 6 px in the current plan (exact 12 px outer needs custom layout/screen padding). Keep `border_width=0` on tiled/floating layouts (no focus ring).
 - Floating rules for dialogs remain as in the existing config; picom handles
   rounding/transparency; do not add Qtile border decorations.
@@ -291,8 +291,8 @@ Notes:
   is app-icon centric; no text titles overlap.
 - `DockWidget` (`dock.py`, T13/T41/T43/T54/T57) supplies open windows per bar screen current
   group (focused included, desktop excluded; T54), no pinned launchers (`pinned=[]`,
-  `show_windows=True`), `config.py` `item_width=56`, `icon_size=24`, `item_gap=6`, legacy
-  `hover_scale=1.30` normalized to effective `1.45` while animating (enforced `checks.py:1184,1250`),
+  `show_windows=True`), `config.py` `item_width=56`, `icon_size=24`, `item_gap=6`,
+  `hover_scale=1.45` honored as configured since T153b (enforced `check_suite/logic.py:29`, `check_suite/bar.py:827`),
   `hover_radius=100`, `animation_ms=200`; hover pill `#2f2822b0`, active fill `#3a3028`, 2 px
   accent underline active / 6 px dim underline running-unfocused; right-click PopupMenu,
   `auto_hide=False`, `show_labels=False`; hover preview 200×120 after 0.5 s clamped to bar screen
