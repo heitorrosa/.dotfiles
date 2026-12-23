@@ -281,10 +281,10 @@ Notes:
   ContextMenu otherwise), Escape or an outside click closes. Reorder is drag-free because
   libqtile's bar forwards only press/release to widgets (no pointer motion): click an icon to
   pick it (outline), click another to place it; the order persists in
-  `~/.cache/qtile/tray-order.json` keyed by SNI Id.
+  `~/.cache/qtile/tray-order.json` keyed by cached SNI Title (falling back to Id, then service+path, so pid-keyed apps keep their slot across restarts; `ui/tray.py`).
 - `CompactGroupBox` draws 10 px group dots without labels (W16) and collapses paired workspace
   groups (`1`/`1b` … `9`/`9b`, `parsec`/`parsecb`) into one logical dot per base workspace, click
-  switching the whole pair (T80); `TaskList` is a local subclass with
+  switching that screen to the pair member (T80/T124); `TaskList` is a local subclass with
   `BUTTON_WIDTH=56`, `get_taskname` returning `""` (icon-only), T54 per-screen current-group
   filtering (focused window included, desktop excluded), clearing `clicked.minimized` before
   `super().select_window` so minimized windows restore on click (W16/T43/T54). Reference taskbar

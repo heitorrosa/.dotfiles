@@ -186,8 +186,8 @@ Legend: modifiers in Qtile use `mod1` = Alt, `mod4` = Super/Win; `lazy.layout.*`
 | `alt+c` (309–310) | VS Code executable | `Key(["mod1"], "c", lazy.spawn("code"))`; VS Code is optional (not in lean install; no config.py guarded fallback — install `code` or the key no-ops) | IMPLEMENTED (T52; optional editor package) |
 | `alt+b` (312–313) | Thorium executable | `Key(["mod1"], "b", lazy.spawn("thorium-browser-avx2"))`; opens the browser with no URL, so session restore decides the tabs | IMPLEMENTED (T52; T88 Thorium) |
 | `alt+e` (315–316) | `shell-exec explorer` | `Key([mod], "e", lazy.spawn("thunar"))` | IMPLEMENTED (Super+E) |
-| `alt+1`…`alt+9` (329–346) | `focus --workspace 1..9` | `Key(["mod1"], "N", _switch_workspace(qtile, "N"))` switches every screen to the paired groups `N`/`Nb` (T80); `Alt+0` selects `parsec`/`parsecb` (Qtile addition) | IMPLEMENTED (T80) |
-| `alt+shift+1`…`alt+shift+9` (360–377) | `move --workspace N` then `focus --workspace N` | `Key(["mod1","shift"], "N", _win_togroup(qtile, "N"))` moves the focused window to the current screen's pair member then switches both monitors to `N`/`Nb` (T80); `Alt+Shift+0` for `parsec`/`parsecb` | IMPLEMENTED (T80) |
+| `alt+1`…`alt+9` (329–346) | `focus --workspace 1..9` | `Key(["mod1"], "N", _switch_workspace(qtile, "N"))` switches the focused screen to its pair member `N` or `Nb`; the other monitor keeps its workspace (T80/T124); `Alt+0` selects `parsec`/`parsecb` (Qtile addition) | IMPLEMENTED (T80) |
+| `alt+shift+1`…`alt+shift+9` (360–377) | `move --workspace N` then `focus --workspace N` | `Key(["mod1","shift"], "N", _win_togroup(qtile, "N"))` moves the focused window to the current screen's pair member, then switches that screen (T80/T124); `Alt+Shift+0` for `parsec`/`parsecb` | IMPLEMENTED (T80) |
 
 ### 3.2 Resize binding mode (`config.yaml:207–217`)
 

@@ -311,7 +311,7 @@ V13 no native titlebar, 6 px outer gap) are recorded as `N/A-LIMIT`, never hidde
     ACCEPTED LIMIT (T79/T70; right wallpaper/bar PASS; T48 0 right / 4 left icons before T70
     added 4 helper shortcuts; all 8 primary/left via one union DesktopWindow, right icon-free).
 12. **No automatic idle lock (T14)** — no automatic locker startup; `Super+L` spawns
-    `light-locker-command -l` (`config.py:3537`, inert unless a locker runs); power-menu
+    `light-locker-command -l` (`config.py:3953`, inert unless a locker runs); power-menu
     `loginctl lock-session` is inert with no locker/handler; optional manual lock only with a
     verified locker.
 
@@ -418,8 +418,8 @@ V13 no native titlebar, 6 px outer gap) are recorded as `N/A-LIMIT`, never hidde
 Deployed the accepted stack from `/home/h/.dotfiles` main (`b5abaed`, ahead 90) to `/home/h/.config`: all brief commits are ancestors of HEAD (T86 `8372691`/`dcfe451`/`2632b17`, T89 `d7b89c5`, T91 `5e8e1c8`, T92 `4fb0220`, T94 `dcd7a51`, T96 `ba477a8`, T99 `55e2401`, T103 `e6f4a42`, T104 `3b75fa9`, T107 `b5abaed`, T108 `eefa357`, T110 `e4a499a`, T111 `c749752`). Pre-deploy git status preserved untracked `linux/qtile/__pycache__/`, `linux/qtile/scripts/__pycache__/`, `linux/qtile/scripts/setup-qtile-extras.sh`.
 
 Prechecks and deploy (2026-12-16 01:04 UTC):
-- `python3 config.py` rc=0; `python3 scripts/checks.py --self-test` **146/146 passed**; `python3 dock.py` `dock self-test: OK`; `python3 switcher.py` `switcher self-test: ok`; `bash scripts/verify-config.sh` `RESULT: PASS (0 missing companion warning(s))` rc=0.
-- `bash scripts/deploy-reload.sh --apply` rc=0: stopped old pcmanfm-qt pid 183206 (settings save complete), backup root `/home/h/.config/qtile-backups/20261216-010411`, `Applied: 34 file(s) copied, 0 missing source path(s)` (the current tree maps 48 files — `bash scripts/deploy.sh` dry-run), `reloaded: Qtile config via IPC`, restarted picom old pid 194362 -> new pid 209905, `started: pcmanfm-qt` pid 209916. Live session survived; Qtile pid 770 unchanged.
+- `python3 config.py` rc=0; `python3 scripts/checks.py --self-test` **passed** (238/238 on 2026-12-23; counts drift, re-run to verify); `python3 dock.py` `dock self-test: OK`; `python3 switcher.py` `switcher self-test: ok`; `bash scripts/verify-config.sh` `RESULT: PASS (0 missing companion warning(s))` rc=0.
+- `bash scripts/deploy-reload.sh --apply` rc=0: stopped old pcmanfm-qt pid 183206 (settings save complete), backup root `/home/h/.config/qtile-backups/20261216-010411`, `Applied: 34 file(s) copied, 0 missing source path(s)` (the tree at that date mapped fewer files; re-derive with `bash scripts/deploy.sh --dry-run`, 73 planned on 2026-12-23), `reloaded: Qtile config via IPC`, restarted picom old pid 194362 -> new pid 209905, `started: pcmanfm-qt` pid 209916. Live session survived; Qtile pid 770 unchanged.
 
 Live acceptance snapshot (`bash scripts/qtile-acceptance summary`, 2026-12-16T01:18:25Z): session `XDG_SESSION_DESKTOP=qtile`, `Type=x11`, `Name=h`; one process each qtile pid 770 (PSS 93015 kB), picom pid 209905 (43191 kB), dunst pid 904 (3283 kB), xsettingsd pid 906 (4 kB), pcmanfm-qt pid 209916 (60345 kB), polkit-gnome pid 905 (1386 kB); xss-lock 0; total PSS 201224 kB. Picom cmdline `picom --config /home/h/.config/picom/picom.conf`; `cmp /home/h/.config/picom/picom.conf linux/qtile/configs/picom/picom.conf` matches (backend=`glx`, vsync=`true`, blur method=`dual_kawase`, size=4, strength=4). `cmp /home/h/.config/qtile/config.py linux/qtile/config.py` matches. Qtile log has 97 historical error lines, last entries 22:07–23:24 (no T112 entries); `~/.cache/picom.log` is absent (picom cmdline has no `--log-file`).
 
