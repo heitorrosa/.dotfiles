@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# wallpaper-theme.sh - set a wallpaper and derive a warm accent theme from it.
+# wallpaper-theme.sh - set a wallpaper and derive a full palette theme from it.
 #
-# Sets the wallpaper with feh, extracts a palette with wallust and renders the
-# accent-only include files for rofi, dunst, kitty, GTK and Qtile, then reloads
+# Sets the wallpaper with feh, extracts a palette with wallust and renders full
+# palette include files for rofi, dunst, kitty, GTK and Qtile, then reloads
 # the running session pieces. Hand-written configs are never overwritten: every
 # generated file is an include/drop-in or lives under ~/.cache/wallpaper-theme/.
 #
@@ -16,8 +16,14 @@
 set -euo pipefail
 
 WALLPAPER_DIR="${WALLPAPER_DIR:-/home/h/.dotfiles/wallpapers}"
-WARM_ACCENT="#d2b48c" # fixed warm accent the extracted colors are pulled toward
-WARM_BLEND=30        # percent toward WARM_ACCENT
+
+# Role mix percentages: the second color's share in blend_hex.
+SEL_MIX=18       # bg -> accent
+HOVER_MIX=8      # bg -> fg
+HAIR_MIX=14      # bg -> fg
+BORDER_MIX=22    # bg -> fg
+FG_DIM_MIX=25    # fg -> bg
+FG_MUTED_MIX=45  # fg -> bg
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 TEMPLATES_DIR="${WALLPAPER_THEME_TEMPLATES:-$SCRIPT_DIR/../configs/wallust/templates}"
@@ -163,7 +169,7 @@ palette = "dark"
 colorspace = "salience"
 check_contrast = true
 style = "dark"
-# Warm cap: lower saturation pulls extracted colors toward the fixed warm roles.
+# Muted palette cap: lower saturation keeps extracted colors from getting loud.
 saturation = 35
 
 [templates]
@@ -185,41 +191,74 @@ blend_hex() {
   printf '#%02x%02x%02x' "$r" "$g" "$b"
 }
 
-# warm_blend - pull the generated accent toward the fixed warm accent so a
-# wallpaper color never clashes with the warm chrome (#d2b48c).
-warm_blend() {
-  local accent blended file
-  local fixed=" #1a1714 #261f1a #f2eee8 #3a3028 #8a8276 #3b332b #b3aba0 "
-  accent=$(sed -n 's/^ACCENT_WALLPAPER = "\(#[0-9a-fA-F]\{6\}\)"$/\1/p' "$QTILE_TARGET" | head -n 1)
-  if [ -z "$accent" ]; then
-    warn "could not read the generated accent from $QTILE_TARGET; skipping warm blend"
-    return 0
-  fi
-  if [[ $fixed == *" $accent "* ]]; then
-    say "accent $accent equals a fixed warm token; keeping it as-is"
-    return 0
-  fi
-  blended=$(blend_hex "$accent" "$WARM_ACCENT" "$WARM_BLEND")
-  if [ "$blended" = "$accent" ]; then
-    return 0
-  fi
-  for file in "${GENERATED_TARGETS[@]}"; do
-    if [ -f "$file" ]; then
-      sed -i "s/${accent}/${blended}/g" "$file"
-    fi
-  done
-  say "accent $accent -> $blended (${WARM_BLEND}% warm blend)"
+# palette_value <constant> - read one "#rrggbb" value from the rendered Qtile palette.
+palette_value() {
+  local key=$1
+  sed -n "s/^${key} = \"\(#[0-9a-fA-F]\{6\}\)\"\$/\1/p" "$QTILE_TARGET" | head -n 1
 }
 
-# apply_theme <image> - render the accent includes with wallust.
+is_hex() { [[ ${1:-} =~ ^#[0-9a-f]{6}$ ]]; }
+
+# finalize_palette - derive the mixed role colors from the wallust-rendered raw
+# values and substitute them into every generated include, so all targets use
+# identical values. Pure bash; no extra tools.
+finalize_palette() {
+  local bg fg accent cursor sel hover hair border fg_dim fg_muted file
+
+  bg=$(palette_value WALLPAPER_BG)
+  fg=$(palette_value WALLPAPER_FG)
+  accent=$(palette_value WALLPAPER_ACCENT)
+  bg=${bg,,}
+  fg=${fg,,}
+  accent=${accent,,}
+  if ! is_hex "$bg" || ! is_hex "$fg" || ! is_hex "$accent"; then
+    warn "could not read rendered bg/fg/accent from $QTILE_TARGET; palette not finalized"
+    return 1
+  fi
+
+  cursor=$(palette_value WALLPAPER_CURSOR)
+  cursor=${cursor,,}
+  if ! is_hex "$cursor"; then
+    cursor=$accent
+  fi
+  sed -i "s/^WALLPAPER_CURSOR = .*/WALLPAPER_CURSOR = \"$cursor\"/" "$QTILE_TARGET"
+
+  fg_dim=$(blend_hex "$fg" "$bg" "$FG_DIM_MIX")
+  fg_muted=$(blend_hex "$fg" "$bg" "$FG_MUTED_MIX")
+  sel=$(blend_hex "$bg" "$accent" "$SEL_MIX")
+  hover=$(blend_hex "$bg" "$fg" "$HOVER_MIX")
+  hair=$(blend_hex "$bg" "$fg" "$HAIR_MIX")
+  border=$(blend_hex "$bg" "$fg" "$BORDER_MIX")
+
+  for file in "${GENERATED_TARGETS[@]}"; do
+    [ -f "$file" ] || continue
+    sed -i \
+      -e "s/__WALLPAPER_FG_DIM__/$fg_dim/g" \
+      -e "s/__WALLPAPER_FG_MUTED__/$fg_muted/g" \
+      -e "s/__WALLPAPER_SEL__/$sel/g" \
+      -e "s/__WALLPAPER_HOVER__/$hover/g" \
+      -e "s/__WALLPAPER_HAIR__/$hair/g" \
+      -e "s/__WALLPAPER_BORDER__/$border/g" \
+      -e "s/__WALLPAPER_CURSOR__/$cursor/g" \
+      "$file"
+  done
+
+  if grep -q '__WALLPAPER_' "${GENERATED_TARGETS[@]}"; then
+    warn "unresolved palette tokens remain in generated files"
+    return 1
+  fi
+  say "palette roles applied: accent $accent, selection $sel, cursor $cursor"
+}
+
+# apply_theme <image> - render the full palette includes with wallust.
 apply_theme() {
   local image=$1 target
 
   if ! have wallust; then
     if $dry_run; then
-      say "wallust not installed; showing the accent plan anyway (sudo pacman -S wallust)"
+      say "wallust not installed; showing the palette plan anyway (sudo pacman -S wallust)"
     else
-      warn "wallust not installed; accent theme skipped (sudo pacman -S wallust)"
+      warn "wallust not installed; wallpaper palette skipped (sudo pacman -S wallust)"
       return 0
     fi
   fi
@@ -244,10 +283,10 @@ apply_theme() {
   run wallust run "$image" -d "$WALLUST_DIR" -s -q
 
   if $dry_run; then
-    printf 'DRY-RUN: warm-blend the accent in generated files %d%% toward %s\n' \
-      "$WARM_BLEND" "$WARM_ACCENT"
+    printf 'DRY-RUN: derive palette roles (sel %d%%, hover %d%%, hair %d%%, border %d%%, fg_dim %d%%, fg_muted %d%%) and substitute them in generated files\n' \
+      "$SEL_MIX" "$HOVER_MIX" "$HAIR_MIX" "$BORDER_MIX" "$FG_DIM_MIX" "$FG_MUTED_MIX"
   else
-    warm_blend
+    finalize_palette
   fi
 }
 
@@ -349,5 +388,5 @@ fi
 if $dry_run; then
   say "dry run complete; nothing changed"
 else
-  say "done (rofi picks the accent up at its next launch)"
+  say "done (generated palette includes reloaded; rofi picks it up at its next launch)"
 fi

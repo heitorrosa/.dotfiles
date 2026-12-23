@@ -1,8 +1,8 @@
 # Wallpaper-driven theming (wallust)
 
-`scripts/wallpaper-theme.sh` sets a wallpaper with `feh` and derives a warm
-accent palette from it with `wallust`, then writes accent-only include files for
-rofi, dunst, kitty, GTK and Qtile and reloads the running session pieces.
+`scripts/wallpaper-theme.sh` sets a wallpaper with `feh` and derives a full
+palette from it with `wallust`, then writes palette include files for rofi,
+dunst, kitty, GTK and Qtile and reloads the running session pieces.
 
 Hand-written configs are never overwritten. Every generated file is an include,
 a drop-in, or lives under `~/.cache/wallpaper-theme/`.
@@ -50,6 +50,28 @@ Wallpapers default to `/home/h/.dotfiles/wallpapers` (override with
 `WALLPAPER_DIR`). The cycling state is one line in
 `~/.cache/wallpaper-theme/current`.
 
+## Palette roles
+
+Wallust renders the raw wallpaper colors; the script reads them from the
+generated Qtile palette and computes the mixed roles in pure bash (`blend_hex`)
+before substituting them into every generated file, so all apps share identical
+values.
+
+| Role | Qtile constant | Source |
+|---|---|---|
+| background | `WALLPAPER_BG` | wallust `background` |
+| foreground | `WALLPAPER_FG` | wallust `foreground` |
+| dim foreground | `WALLPAPER_FG_DIM` | foreground blended 25% toward background |
+| muted foreground | `WALLPAPER_FG_MUTED` | foreground blended 45% toward background |
+| accent | `WALLPAPER_ACCENT` (and `ACCENT_WALLPAPER` for compatibility) | wallust `color4` |
+| on accent | `WALLPAPER_BG` | background |
+| selection | `WALLPAPER_SEL` | background blended 18% toward accent |
+| hover | `WALLPAPER_HOVER` | background blended 8% toward foreground |
+| hairline | `WALLPAPER_HAIR` | background blended 14% toward foreground |
+| border | `WALLPAPER_BORDER` | background blended 22% toward foreground |
+| cursor | `WALLPAPER_CURSOR` | wallust `cursor` (falls back to accent when missing/invalid) |
+| ANSI colors 0-15 | `WALLPAPER_COLOR0`..`WALLPAPER_COLOR15` | wallust `color0`..`color15` |
+
 ## What gets themed
 
 | App | Generated file | How to enable (once) |
@@ -58,7 +80,13 @@ Wallpapers default to `/home/h/.dotfiles/wallpapers` (override with
 | dunst | `~/.config/dunst/dunstrc.d/50-wallpaper-accent.conf` | nothing (dunst >= 1.13 reads `dunstrc.d/*.conf`); `dunstctl reload` |
 | kitty | `~/.config/kitty/wallpaper-accent.conf` | add `include wallpaper-accent.conf` to `kitty.conf`; `pkill -SIGUSR1 kitty` |
 | GTK3 | `~/.config/gtk-3.0/wallpaper-accent.css` | add `@import url("wallpaper-accent.css");` at the end of `gtk.css`; applies to new windows |
-| Qtile | `~/.cache/wallpaper-theme/qtile_colors.py` | not wired: `config.py` could import it later (`ACCENT_WALLPAPER`), see the file header |
+| Qtile | `~/.cache/wallpaper-theme/qtile_colors.py` | `config.py` imports it (`WALLPAPER_*` constants; `ACCENT_WALLPAPER` kept for compatibility) |
+
+The generated files carry the full role set per app: rofi window/entry/selected/
+urgent colors, dunst global background/foreground/frame/highlight, kitty
+background/foreground/cursor/selection/URL/active border plus `color0`-`color15`,
+GTK accent defines with `accent_fg_color` on the background, and the Qtile
+constants above.
 
 The script reloads Qtile (`qtile cmd-obj -o cmd -f reload_config`), dunst
 (`dunstctl reload`) and kitty (`pkill -SIGUSR1 kitty`) only when the tool exists
@@ -66,22 +94,21 @@ and the session is running. rofi needs no reload.
 
 ## What stays fixed
 
-The warm roles are hand-written and never derived from the image:
-
-- background `#1a1714`, overlay `#261f1a`, text `#f2eee8`
-- selected/hover surfaces `#3a3028`, borders `#3b332b`
-
-Only accent-ish tokens (borders, highlights, cursor, selection text, accent
-`@define-color`s) come from the wallpaper.
+Semantic danger red `#d25a4e` (urgent/error states) is kept hand-written, not
+derived from the wallpaper: the rofi overlay uses it for urgent rows. Fonts,
+sizes, geometry, opacity and layout stay in the hand-written configs.
 
 ## How the palette is kept coherent
 
 `wallust.toml` is generated per run under `~/.cache/wallust/` with
-`style = "dark"`, `check_contrast = true`, `saturation = 35` (a warm cap) and
-`palette = "salience"`. After rendering, the script pulls the accent 30% toward
-`#d2b48c` in pure bash (`blend_hex`) so a wallpaper color cannot clash with the
-warm chrome. wallust itself only offers `strip`/`lighten`/`darken` filters, no
-mix-toward-a-fixed-color.
+`style = "dark"`, `check_contrast = true`, `saturation = 35` (a muted cap) and
+`palette = "salience"`. After rendering, the script derives the mixed roles
+above in pure bash (`blend_hex`) and substitutes them into all generated files,
+so the accent is the unprefixed wallpaper `color4` and never clashes with fixed
+chrome. wallust's own `blend` filter is a 50/50 RGB average and cannot hit these
+exact ratios; `strip`/`lower` handle formatting only. The script warns and
+fails if the rendered background/foreground/accent cannot be read or if any
+role token is left unresolved.
 
 ## Disable
 
@@ -92,13 +119,13 @@ and delete the dunst drop-in:
 rm ~/.config/dunst/dunstrc.d/50-wallpaper-accent.conf && dunstctl reload
 ```
 
-The wallpaper still changes; only the accent overrides stop.
+The wallpaper still changes; only the palette overrides stop.
 
 ## Verify
 
 ```bash
 bash -n linux/qtile/scripts/wallpaper-theme.sh
-linux/qtile/scripts/wallpaper-theme.sh --dry-run kaworu.png   # exit 0 without feh/wallust
+linux/qtile/scripts/wallpaper-theme.sh --dry-run next   # exit 0 without feh/wallust
 ```
 
 ## Known limits
