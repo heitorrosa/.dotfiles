@@ -78,6 +78,7 @@ from .source_guards import (
     osd_deploy_problems,
     quick_actions_problems,
     unified_launcher_problems,
+    wallpaper_theme_problems,
     wireplumber_deploy_problems,
 )
 from .switcher import (
@@ -1193,6 +1194,78 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         expect(
             "T88 deploy without thunar directory handler fails",
             any("thunar.desktop" in p for p in prob),
+        )
+
+    expect(
+        "T57 wallpaper theme state and accent wiring passes",
+        wallpaper_theme_problems() == [],
+    )
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        cfg = _config_module()
+        image = base / "chosen image.png"
+        image.write_bytes(b"png")
+        state = base / "current"
+        state.write_text(str(image) + "\n", encoding="utf-8")
+        expect(
+            "wallpaper state file selects the chosen readable image",
+            cfg._resolve_wallpaper(state) == str(image),
+        )
+        for label, content in (
+            ("missing image", str(base / "gone.png") + "\n"),
+            ("empty state", "\n"),
+            ("directory image", str(base) + "\n"),
+        ):
+            state.write_text(content, encoding="utf-8")
+            expect(
+                f"wallpaper falls back when state has {label}",
+                cfg._resolve_wallpaper(state) == cfg.WALLPAPER,
+            )
+        expect(
+            "wallpaper falls back when state file is missing",
+            cfg._resolve_wallpaper(base / "absent-state") == cfg.WALLPAPER,
+        )
+        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        bad_cfg = base / "config.py"
+        bad_cfg.write_text(
+            cfg_src.replace(
+                "_spawn([\"feh\", \"--no-fehbg\", \"--bg-fill\", _resolve_wallpaper()])",
+                "_spawn([\"feh\", \"--no-fehbg\", \"--bg-fill\", WALLPAPER])",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        prob = wallpaper_theme_problems(config_path=bad_cfg)
+        expect(
+            "repaint ignoring the theme state fails",
+            any("resolve" in p for p in prob),
+        )
+        xprofile_src = (REPO / "configs/xprofile").read_text(encoding="utf-8")
+        bad_xprofile = base / "xprofile"
+        bad_xprofile.write_text(
+            xprofile_src.replace("wallpaper-theme/current", "wallpaper-theme/old"),
+            encoding="utf-8",
+        )
+        prob = wallpaper_theme_problems(xprofile_path=bad_xprofile)
+        expect(
+            "xprofile ignoring the theme state fails",
+            any("wallpaper-theme/current" in p for p in prob),
+        )
+        colors = base / "qtile_colors.py"
+        colors.write_text('ACCENT_WALLPAPER = "#907797"\n', encoding="utf-8")
+        expect(
+            "valid generated ACCENT_WALLPAPER is parsed",
+            cfg._load_wallpaper_accent(colors) == "#907797",
+        )
+        for bad in ("907797", "#12345", "#1234567", "#12g456", "#123456; x"):
+            colors.write_text(f'ACCENT_WALLPAPER = "{bad}"\n', encoding="utf-8")
+            expect(
+                f"invalid ACCENT_WALLPAPER rejected: {bad}",
+                cfg._load_wallpaper_accent(colors) == cfg.ACCENT_DEFAULT,
+            )
+        expect(
+            "missing generated accent uses warm default",
+            cfg._load_wallpaper_accent(base / "absent-colors.py") == "#d2b48c",
         )
 
     expect("current rofi quick-actions mode passes", quick_actions_problems() == [])

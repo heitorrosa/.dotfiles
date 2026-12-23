@@ -251,7 +251,35 @@ PILL_BG = "#1a1714ee"
 FG = "#f2eee8"
 FG_DIM = "#b3aba0"
 FG_MUTED = "#8a8276"
-ACCENT = "#d2b48c"
+ACCENT_DEFAULT = "#d2b48c"
+_ACCENT_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_ACCENT_LINE_RE = re.compile(
+    r"""(?m)^[ \t]*ACCENT_WALLPAPER[ \t]*=[ \t]*(?:"([^"\n]*)"|'([^'\n]*)')[ \t]*(?:#.*)?$"""
+)
+
+
+def _load_wallpaper_accent(path=None):
+    """ACCENT_WALLPAPER from generated theme colors, else the warm default."""
+    accent_path = (
+        os.path.expanduser("~/.cache/wallpaper-theme/qtile_colors.py")
+        if path is None
+        else os.path.expanduser(str(path))
+    )
+    try:
+        with open(accent_path, encoding="utf-8") as fh:
+            source = fh.read()
+    except OSError:
+        return ACCENT_DEFAULT
+    match = _ACCENT_LINE_RE.search(source)
+    if match is None:
+        return ACCENT_DEFAULT
+    value = match.group(1) if match.group(1) is not None else match.group(2)
+    if not _ACCENT_RE.fullmatch(value or ""):
+        return ACCENT_DEFAULT
+    return value
+
+
+ACCENT = _load_wallpaper_accent()
 SEL = "#3a3028"
 HOVER = "#2f2822"
 HAIR = "#3b332b"
@@ -851,15 +879,34 @@ def _autostart():
 # Same image and command as ~/.xprofile. feh sizes the root pixmap to the
 # layout it finds at paint time, so after a RandR change (monitor hotplug,
 # xrandr toggle, an LXQt layout apply) the area added later stays bare root
-# (black) until repainted.
+# (black) until repainted. The theme picker records the chosen image in
+# ~/.cache/wallpaper-theme/current; fall back to the fixed default when the
+# state file is missing or names an unreadable path.
 WALLPAPER = "/home/h/.dotfiles/wallpapers/kaworu.png"
+
+
+def _resolve_wallpaper(state_path=None):
+    """Chosen wallpaper from the theme state file, else the fixed default."""
+    path = (
+        os.path.expanduser("~/.cache/wallpaper-theme/current")
+        if state_path is None
+        else os.path.expanduser(str(state_path))
+    )
+    try:
+        with open(path, encoding="utf-8") as fh:
+            image = fh.readline().strip()
+    except OSError:
+        return WALLPAPER
+    if image and os.path.isfile(image) and os.access(image, os.R_OK):
+        return image
+    return WALLPAPER
 
 
 def _repaint_wallpaper():
     """Repaint the root wallpaper; fire-and-forget like the xprofile paint."""
     if shutil.which("feh") is None:
         return
-    _spawn(["feh", "--no-fehbg", "--bg-fill", WALLPAPER])
+    _spawn(["feh", "--no-fehbg", "--bg-fill", _resolve_wallpaper()])
 
 
 @hook.subscribe.screens_reconfigured

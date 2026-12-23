@@ -471,6 +471,57 @@ def browser_dark_mode_problems(
     return problems
 
 
+def wallpaper_theme_problems(config_path=None, xprofile_path=None):
+    """T57: wallpaper paint and accent follow the cached theme state."""
+    problems = []
+    cpath = Path(config_path) if config_path else REPO / "config.py"
+    xpath = Path(xprofile_path) if xprofile_path else REPO / "configs/xprofile"
+    cfg = _read_source(cpath)
+    if cfg is None:
+        problems.append(f"cannot read config.py: {cpath}")
+    else:
+        resolve = _source_function(cfg, "_resolve_wallpaper") or ""
+        if not resolve:
+            problems.append("config.py missing _resolve_wallpaper()")
+        else:
+            for needle in ("wallpaper-theme/current", "isfile", "access"):
+                if needle not in resolve:
+                    problems.append(f"_resolve_wallpaper missing {needle}")
+        fallback = 'WALLPAPER = "/home/h/.dotfiles/wallpapers/kaworu.png"'
+        if fallback not in cfg:
+            problems.append("config.py lost the kaworu WALLPAPER fallback")
+        repaint = _source_function(cfg, "_repaint_wallpaper") or ""
+        if "_resolve_wallpaper(" not in repaint:
+            problems.append("_repaint_wallpaper does not resolve the theme state")
+        if "_spawn(" not in repaint:
+            problems.append("_repaint_wallpaper is no longer fire-and-forget")
+        accent = _source_function(cfg, "_load_wallpaper_accent") or ""
+        if not accent:
+            problems.append("config.py missing _load_wallpaper_accent()")
+        else:
+            for needle in ("wallpaper-theme/qtile_colors.py", "fullmatch"):
+                if needle not in accent:
+                    problems.append(f"_load_wallpaper_accent missing {needle}")
+        if not re.search(r"(?m)^ACCENT\s*=\s*_load_wallpaper_accent\(\)", cfg):
+            problems.append("config.py ACCENT is not loaded from the wallpaper theme")
+        if re.search(r"\bexec\s*\(", cfg):
+            problems.append("config.py must not execute generated theme text")
+    xprofile = _read_source(xpath)
+    if xprofile is None:
+        problems.append(f"cannot read xprofile: {xpath}")
+    else:
+        for needle in (
+            "wallpaper-theme/current",
+            "/home/h/.dotfiles/wallpapers/kaworu.png",
+            'feh --no-fehbg --bg-fill "$_wallpaper"',
+        ):
+            if needle not in xprofile:
+                problems.append(f"xprofile missing {needle}")
+        if 'feh --no-fehbg --bg-fill "/home/h/.dotfiles/wallpapers/kaworu.png"' in xprofile:
+            problems.append("xprofile still paints the hardcoded kaworu wallpaper")
+    return problems
+
+
 def quick_actions_problems(rofi_config_path=None, script_path=None):
     problems = []
     rcpath = Path(rofi_config_path) if rofi_config_path else REPO / "configs/rofi/config.rasi"
