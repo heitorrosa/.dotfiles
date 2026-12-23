@@ -129,6 +129,7 @@ def configure(palette=None, **callbacks):
         if unknown:
             raise TypeError("unknown bar palette name(s): " + ", ".join(unknown))
         globals().update(palette)
+        _refresh_palette_views()
     globals().update(callbacks)
 
 
@@ -1180,6 +1181,40 @@ widget_defaults = dict(
 )
 extension_defaults = widget_defaults.copy()
 
+
+def _refresh_palette_views():
+    """Re-sync palette-derived dicts captured at import time."""
+    GROUPBOX_CORE.update(
+        font=FONT,
+        foreground=FG_DIM,
+        active=FG,
+        inactive=FG_MUTED,
+        urgent_text=BAR_BG,
+        block_highlight_text_color=BAR_BG,
+        this_current_screen_border=ACCENT,
+        this_screen_border=FG_DIM,
+        other_current_screen_border=FG_MUTED,
+        other_screen_border=FG_MUTED,
+        background=TRANSPARENT,
+    )
+    TASKLIST.update(
+        font=FONT,
+        background=TRANSPARENT,
+        foreground=FG,
+        border=SEL,
+        unfocused_border=HAIR,
+        urgent_border=ACCENT,
+    )
+    defaults = FloatingPillBar.EXTRA_DEFAULTS
+    for i, (name, _value, desc) in enumerate(defaults):
+        if name == "pill_background":
+            defaults[i] = (name, PILL_BG, desc)
+        elif name == "pill_border":
+            defaults[i] = (name, HAIR, desc)
+    for mapping in (widget_defaults, extension_defaults):
+        mapping.update(font=FONT, background=TRANSPARENT, foreground=FG)
+
+
 def _detect_monitor_count():
     try:
         import xcffib
@@ -1259,3 +1294,9 @@ def _make_bar():
     )
 
 screens = [Screen(bottom=_make_bar()) for _ in range(MONITOR_COUNT)]
+
+
+def build_screens():
+    """Rebuild the bars in place against the current palette and bindings."""
+    screens[:] = [Screen(bottom=_make_bar()) for _ in range(MONITOR_COUNT)]
+    return screens

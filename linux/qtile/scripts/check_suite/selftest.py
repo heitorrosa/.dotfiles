@@ -1268,6 +1268,46 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             cfg._load_wallpaper_accent(base / "absent-colors.py") == "#d2b48c",
         )
 
+        ui_bar = cfg.ui_bar
+        old_palette = {name: getattr(ui_bar, name) for name in ui_bar._PALETTE}
+        screens_list = ui_bar.screens
+        old_screens = list(screens_list)
+        try:
+            ui_bar.configure(palette=dict(ACCENT="#123456"))
+            dicts_updated = (
+                ui_bar.GROUPBOX_CORE["this_current_screen_border"] == "#123456"
+                and ui_bar.TASKLIST["urgent_border"] == "#123456"
+            )
+            ui_bar.build_screens()
+            rebuilt = list(screens_list)
+            widgets = list(rebuilt[0].bottom.widgets)
+            groupbox = next(
+                (w for w in widgets if isinstance(w, ui_bar.CompactGroupBox)), None
+            )
+            tasklist = next(
+                (w for w in widgets if isinstance(w, ui_bar.TaskList)), None
+            )
+            expect(
+                "bar configure(palette) refreshes accent dicts and rebuilds screens",
+                dicts_updated
+                and ui_bar.screens is screens_list
+                and cfg.screens is screens_list
+                and len(rebuilt) == len(old_screens)
+                and all(new is not old for new, old in zip(rebuilt, old_screens))
+                and groupbox is not None
+                and groupbox.this_current_screen_border == "#123456"
+                and tasklist is not None
+                and tasklist.urgent_border == "#123456"
+                and all(
+                    getattr(w, "accent", "#123456") == "#123456"
+                    for w in widgets
+                    if hasattr(w, "accent")
+                ),
+            )
+        finally:
+            screens_list[:] = old_screens
+            ui_bar.configure(palette=old_palette)
+
     expect("current rofi quick-actions mode passes", quick_actions_problems() == [])
     with tempfile.TemporaryDirectory() as td:
         rconf_src = (REPO / "configs/rofi/config.rasi").read_text(encoding="utf-8")

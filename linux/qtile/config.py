@@ -2205,6 +2205,7 @@ ui_bar.configure(
     _pointer_screen=_pointer_screen,
     _restack_taskbars=_restack_taskbars,
 )
+ui_bar.build_screens()
 
 
 @hook.subscribe.float_change
