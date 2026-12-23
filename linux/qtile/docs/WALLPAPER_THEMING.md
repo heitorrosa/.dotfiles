@@ -15,14 +15,10 @@ a drop-in, or lives under `~/.cache/wallpaper-theme/`.
 | `configs/wallust/templates/` | wallust templates, one per themed app |
 | `docs/WALLPAPER_THEMING.md` | this page |
 
-`scripts/deploy.sh` has no mapping for `configs/wallust/` yet (out of scope for
-this task), so after deploying run either from the repo checkout, or copy the
-templates next to the deployed script:
-
-```bash
-mkdir -p ~/.config/qtile/configs/wallust
-cp -r linux/qtile/configs/wallust/templates ~/.config/qtile/configs/wallust/
-```
+`scripts/deploy.sh` maps `configs/wallust/templates/` (5 templates) to
+`~/.config/qtile/configs/wallust/templates/` as part of its 73-file plan, so a
+normal deploy puts them next to the deployed script. Running the script from the
+repo checkout also finds them in `linux/qtile/configs/wallust/templates/`.
 
 The script also honors `WALLPAPER_THEME_TEMPLATES=/path/to/templates`.
 
