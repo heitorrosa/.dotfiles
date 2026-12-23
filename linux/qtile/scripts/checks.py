@@ -3115,6 +3115,46 @@ def osd_deploy_problems(deploy_path=None, osd_path=None):
     return problems
 
 
+WIREPLUMBER_NAMES_SRC = "configs/wireplumber/60-device-names.conf"
+WIREPLUMBER_NAMES_DST = ".config/wireplumber/wireplumber.conf.d/60-device-names.conf"
+
+
+def wireplumber_deploy_problems(deploy_path=None, conf_path=None):
+    """The naming drop-in ships as one file; the user's 50-alsa-audio.conf stays untouched."""
+    dpath = Path(deploy_path) if deploy_path else REPO / "scripts/deploy.sh"
+    cpath = Path(conf_path) if conf_path else REPO / WIREPLUMBER_NAMES_SRC
+    problems = []
+    source = _read_source(dpath)
+    if source is None:
+        return [f"cannot read deploy.sh: {dpath}"]
+    sources = _bash_array_values(source, "SOURCES") or []
+    targets = _bash_array_values(source, "TARGETS") or []
+    mapping = dict(zip(sources, targets))
+    if mapping.get(WIREPLUMBER_NAMES_SRC) != WIREPLUMBER_NAMES_DST:
+        problems.append(
+            f"deploy.sh {WIREPLUMBER_NAMES_SRC} target={mapping.get(WIREPLUMBER_NAMES_SRC)!r}"
+            f" != {WIREPLUMBER_NAMES_DST!r}"
+        )
+    if "configs/wireplumber" in sources:
+        problems.append("deploy.sh must map the naming drop-in file, not configs/wireplumber/")
+    if ".config/wireplumber/wireplumber.conf.d" in targets:
+        problems.append("deploy.sh must not map the whole wireplumber.conf.d/ directory")
+    conf = _read_source(cpath)
+    if conf is None:
+        problems.append(f"cannot read {cpath}")
+    else:
+        if "monitor.alsa.rules" not in conf:
+            problems.append(f"{cpath.name} missing monitor.alsa.rules")
+        for line in conf.splitlines():
+            code = line.split("#", 1)[0].strip()
+            if ("node.name" in code or "device.name" in code) and not re.search(r'"~\S+"', code):
+                problems.append(f"{cpath.name} match is not a wildcard: {code}")
+        descs = re.findall(r'node\.description\s*=\s*"([^"]+)"', conf)
+        if len(descs) != len(set(descs)):
+            problems.append(f"{cpath.name} has duplicate node.description values")
+    return problems
+
+
 PILL_MIN_PADDING = 14
 
 
@@ -8720,6 +8760,37 @@ exit 0
         expect(
             "osd.py with X11 fallback fails",
             any("ctypes" in p for p in prob),
+        )
+
+    expect(
+        "deploy.sh maps wireplumber naming drop-in",
+        wireplumber_deploy_problems() == [],
+    )
+    with tempfile.TemporaryDirectory() as td:
+        dep_src = (REPO / "scripts/deploy.sh").read_text(encoding="utf-8")
+        mutated = dep_src.replace(
+            '  "configs/wireplumber/60-device-names.conf"\n', ""
+        ).replace(
+            '  ".config/wireplumber/wireplumber.conf.d/60-device-names.conf"\n', ""
+        )
+        bad_dep = Path(td) / "deploy.sh"
+        bad_dep.write_text(mutated, encoding="utf-8")
+        prob = wireplumber_deploy_problems(bad_dep)
+        expect(
+            "deploy.sh missing wireplumber mapping fails",
+            any("60-device-names" in p for p in prob),
+        )
+        bad_conf = Path(td) / "60-device-names.conf"
+        bad_conf.write_text(
+            (REPO / WIREPLUMBER_NAMES_SRC)
+            .read_text(encoding="utf-8")
+            .replace('"~alsa_input', '"alsa_input', 1),
+            encoding="utf-8",
+        )
+        prob = wireplumber_deploy_problems(conf_path=bad_conf)
+        expect(
+            "non-wildcard wireplumber match fails",
+            any("not a wildcard" in p for p in prob),
         )
 
     expect(
