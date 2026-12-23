@@ -36,7 +36,7 @@ Documentation source-of-truth for the chosen lean X11 setup: **Qtile 0.37.1 X11 
 
 ## Repo layout
 
-This tree is the source of truth; `scripts/deploy.sh` copies the 73 mapped config and helper-script files into place (`bash scripts/deploy.sh` dry-run prints `73 file(s) planned`) (dry-run by default, `--apply` copies with backups under `~/.config/qtile-backups/<timestamp>`). See [scripts/README.md](scripts/README.md).
+This tree is the source of truth; `scripts/deploy.sh` copies the 92 mapped config and helper-script files into place (`bash scripts/deploy.sh` dry-run prints `92 file(s) planned`) (dry-run by default, `--apply` copies with backups under `~/.config/qtile-backups/<timestamp>`). See [scripts/README.md](scripts/README.md).
 
 | Repo path | Target home path |
 |---|---|
@@ -60,6 +60,8 @@ This tree is the source of truth; `scripts/deploy.sh` copies the 73 mapped confi
 | [configs/xprofile](configs/xprofile) | `~/.xprofile` |
 | [configs/dmrc](configs/dmrc) | `~/.dmrc` (manual template; not copied by `deploy.sh`) |
 | [scripts/](scripts/) | `~/.config/qtile/scripts/` (deployed helper scripts: `deploy*.sh`, `verify-config.sh`, `visual-smoke.sh`, `desktop-shortcuts.sh`, `qtile-acceptance`, `setup-qtile-extras.sh`, etc.) |
+| [scripts/check_suite/](scripts/check_suite/) | `~/.config/qtile/scripts/check_suite/` (check modules behind `scripts/checks.py`) |
+| [tests/config_selftest.py](tests/config_selftest.py) | Repo-only config self-test, not deployed |
 | [docs/](docs/) | Runbooks/reference only, not deployed |
 
 Session selection (`~/.dmrc`), packages and LightDM stay manual — see [INSTALL.md](docs/INSTALL.md) and [OPERATIONS.md](docs/OPERATIONS.md); `scripts/deploy.sh` never touches them and never runs sudo.
@@ -72,4 +74,4 @@ Session selection (`~/.dmrc`), packages and LightDM stay manual — see [INSTALL
 - **Install first, remove XFCE last:** never remove XFCE packages until a real Qtile login and the acceptance checks pass. Once XFCE is gone, rescue is a TTY (`Ctrl+Alt+F2`), not the greeter — see [VERIFICATION.md](docs/VERIFICATION.md).
 - **Don't claim files installed:** the dotfiles tree is the source; copy layout from [OPERATIONS.md](docs/OPERATIONS.md).
 - **Layout and window switching (T52–T54, 2026-12-15):** default layout is alternating `Bsp` (`fair=False, ratio=1.0, lower_right=True, grow_amount=2, margin=6, border_width=0`); `Alt+v` toggles split direction and `Alt+u/p/i/o` resize the active split ratio ±2 clamped 5–95. `Alt+Tab` is filtered to the active screen's current workspace including the focused window; `Win+Tab` remains all-window. Each screen's `DockWidget` taskbar shows that screen's current workspace only (focused window included) — see [OPERATIONS.md](docs/OPERATIONS.md) and [REFERENCE.md](docs/REFERENCE.md).
-- **Lock/power (T14 2026-12-15):** no automatic locker or idle lock is configured; `startup_once` starts no xss-lock/slock (removed after an idle red-screen lock). `Super+L` is bound to `light-locker-command -l` (`config.py:3953`) and does nothing unless a locker is running; the power menu's Lock calls `loginctl lock-session` and likewise needs a running locker. `lxqt-powermanagement` is optional only for GUI lid/battery management (start `lxqt-powermanagement` + `lxqt-globalkeysd`; leave `enableIdlenessWatcher=false` unless it owns idle/lock) — see [OPERATIONS.md](docs/OPERATIONS.md).
+- **Lock/power (T14 2026-12-15):** no automatic locker or idle lock is configured; `startup_once` starts no xss-lock/slock (removed after an idle red-screen lock). `Super+L` is bound to `light-locker-command -l` (`config.py:2641`) and does nothing unless a locker is running; the power menu's Lock calls `loginctl lock-session` and likewise needs a running locker. `lxqt-powermanagement` is optional only for GUI lid/battery management (start `lxqt-powermanagement` + `lxqt-globalkeysd`; leave `enableIdlenessWatcher=false` unless it owns idle/lock) — see [OPERATIONS.md](docs/OPERATIONS.md).
