@@ -29,6 +29,25 @@ FILL_COLOR = "#d2b48c22"
 LABEL_BG = "#1a1714dd"
 LABEL_FG = "#f2eee8"
 FONT = "JetBrainsMono Nerd Font"
+PALETTE = {
+    "BG": "#1a1714", "ACCENT": BOX_COLOR, "FG": LABEL_FG,
+}
+
+
+def configure(palette=None, loaded=None):
+    global BOX_COLOR, FILL_COLOR, LABEL_BG, LABEL_FG
+    if not palette:
+        return
+    accent = palette.get("ACCENT", BOX_COLOR)
+    bg = palette.get("BG", LABEL_BG[:7])
+    BOX_COLOR = accent
+    FILL_COLOR = accent + "22" if len(accent) == 7 else accent
+    LABEL_BG = bg + "dd" if len(bg) == 7 else bg
+    LABEL_FG = palette.get("FG", LABEL_FG)
+    PALETTE.update(palette)
+    PALETTE.update(BOX_COLOR=BOX_COLOR, LABEL_BG=LABEL_BG, LABEL_FG=LABEL_FG)
+
+
 FONT_SIZE = 12
 LABEL_PAD = 4
 LABEL_GAP = 8
@@ -409,12 +428,18 @@ def _self_test():
 
     _paint(Drawer(ctx), (10, 10, 40, 20))
     border = pixel(10, 10)
-    assert border == (0x8C, 0xB4, 0xD2, 255)  # warm border, opaque (BGRA)
+    border_rgb = _hex_rgba(BOX_COLOR)
+    assert border == (
+        int(round(border_rgb[2] * 255)),
+        int(round(border_rgb[1] * 255)),
+        int(round(border_rgb[0] * 255)),
+        255,
+    )  # current border, opaque (BGRA)
     fill = pixel(30, 20)
     assert fill[3] == 0x22  # translucent fill
     assert pixel(5, 5)[3] == 0  # untouched area stays transparent
     assert _hex_rgba("#d2b48c") == (0xD2 / 255, 0xB4 / 255, 0x8C / 255, 1.0)
-    assert _hex_rgba("#1a1714dd")[3] == 0xDD / 255
+    assert _hex_rgba(LABEL_BG)[3] == 0xDD / 255
     return True
 
 

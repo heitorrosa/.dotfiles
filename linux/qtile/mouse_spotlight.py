@@ -47,6 +47,17 @@ SPOTLIGHT_DOUBLE_TAP = 0.35
 SPOTLIGHT_BG = "#1a1714"
 SPOTLIGHT_RING = "#d2b48c"
 WINDOW_NAME = "qtile-mouse-spotlight"
+PALETTE = {"BG": SPOTLIGHT_BG, "ACCENT": SPOTLIGHT_RING}
+
+
+def configure(palette=None, loaded=None):
+    global SPOTLIGHT_BG, SPOTLIGHT_RING
+    if not palette:
+        return
+    SPOTLIGHT_BG = palette.get("BG", SPOTLIGHT_BG)
+    SPOTLIGHT_RING = palette.get("ACCENT", SPOTLIGHT_RING)
+    PALETTE.update(palette)
+    PALETTE.update(BG=SPOTLIGHT_BG, ACCENT=SPOTLIGHT_RING)
 
 # Button1..Button5 bits of a QueryPointer mask.
 BUTTON_MASK = 0x1F00

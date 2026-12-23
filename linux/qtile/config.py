@@ -65,8 +65,10 @@ if _CONFIG_DIR and _CONFIG_DIR not in sys.path:
     sys.path.insert(0, _CONFIG_DIR)
 
 try:
+    import dock as ui_dock_widget
     from dock import DockWidget
 except Exception:
+    ui_dock_widget = None
     DockWidget = None
 
 try:
@@ -94,9 +96,12 @@ import ui.battery as ui_battery
 import ui.desktop as ui_desktop
 import ui.drag as ui_drag
 import ui.flyout as ui_flyout
+import ui.dock_draw as ui_dock_draw
 import ui.network as ui_network
+import ui.previews as ui_previews
 import ui.tray as ui_tray
 import ui.tween as ui_tween
+import ui.volume as ui_volume
 from ui.bar import (
     FloatingPillBar,
     SHOW_DESKTOP_STRIP_WIDTH,
@@ -244,47 +249,114 @@ from ui.network import (
 
 
 # Palette (VISUAL_SPEC 3.1); bar alpha is applied through bar opacity.
-BAR_BG = "#1a1714"
+ACCENT_DEFAULT = "#d2b48c"
 BAR_OPACITY = 0.93
 TRANSPARENT = "#00000000"
-PILL_BG = "#1a1714ee"
-FG = "#f2eee8"
-FG_DIM = "#b3aba0"
-FG_MUTED = "#8a8276"
-ACCENT_DEFAULT = "#d2b48c"
-_ACCENT_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+FONT = "JetBrainsMono Nerd Font"
+WARM_PALETTE = {
+    "BG": "#1a1714",
+    "FG": "#f2eee8",
+    "FG_DIM": "#b3aba0",
+    "FG_MUTED": "#8a8276",
+    "ACCENT": ACCENT_DEFAULT,
+    "SEL": "#3a3028",
+    "HOVER": "#2f2822",
+    "HAIR": "#3b332b",
+    "BORDER": "#4a4035",
+    "CURSOR": ACCENT_DEFAULT,
+    "COLOR0": "#1c1916",
+    "COLOR1": "#d25a4e",
+    "COLOR2": "#9fbf7a",
+    "COLOR3": "#d8bd94",
+    "COLOR4": "#7fa6c9",
+    "COLOR5": "#b987b5",
+    "COLOR6": "#8fb8b0",
+    "COLOR7": "#d8d6d2",
+    "COLOR8": "#5f574f",
+    "COLOR9": "#e07a6e",
+    "COLOR10": "#b6d69b",
+    "COLOR11": "#e8cba6",
+    "COLOR12": "#9bbddb",
+    "COLOR13": "#d0a8cd",
+    "COLOR14": "#abd1c8",
+    "COLOR15": "#f2eee8",
+}
+_WALLPAPER_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_WALLPAPER_LINE_RE = re.compile(
+    r"""(?m)^[ \t]*WALLPAPER_(?P<role>[A-Z0-9_]+)[ \t]*=[ \t]*(?:"(?P<dq>[^"\n]*)"|'(?P<sq>[^'\n]*)')[ \t]*(?:#.*)?$"""
+)
 _ACCENT_LINE_RE = re.compile(
     r"""(?m)^[ \t]*ACCENT_WALLPAPER[ \t]*=[ \t]*(?:"([^"\n]*)"|'([^'\n]*)')[ \t]*(?:#.*)?$"""
 )
 
 
-def _load_wallpaper_accent(path=None):
-    """ACCENT_WALLPAPER from generated theme colors, else the warm default."""
-    accent_path = (
+def _read_wallpaper_palette(path=None):
+    """Parse generated qtile_colors.py tokens without executing generated text."""
+    palette = dict(WARM_PALETTE)
+    colors_path = (
         os.path.expanduser("~/.cache/wallpaper-theme/qtile_colors.py")
         if path is None
         else os.path.expanduser(str(path))
     )
     try:
-        with open(accent_path, encoding="utf-8") as fh:
+        with open(colors_path, encoding="utf-8") as fh:
             source = fh.read()
     except OSError:
-        return ACCENT_DEFAULT
-    match = _ACCENT_LINE_RE.search(source)
-    if match is None:
-        return ACCENT_DEFAULT
-    value = match.group(1) if match.group(1) is not None else match.group(2)
-    if not _ACCENT_RE.fullmatch(value or ""):
-        return ACCENT_DEFAULT
-    return value
+        return palette, False
+    found = False
+    accent_found = False
+    for match in _WALLPAPER_LINE_RE.finditer(source):
+        role = match.group("role")
+        if role not in palette:
+            continue
+        value = (
+            match.group("dq")
+            if match.group("dq") is not None
+            else match.group("sq")
+        )
+        if not _WALLPAPER_RE.fullmatch(value or ""):
+            continue
+        palette[role] = value
+        found = True
+        if role == "ACCENT":
+            accent_found = True
+    if not accent_found:
+        match = _ACCENT_LINE_RE.search(source)
+        if match is not None:
+            value = match.group(1) if match.group(1) is not None else match.group(2)
+            if _WALLPAPER_RE.fullmatch(value or ""):
+                palette["ACCENT"] = value
+    return palette, found
 
 
-ACCENT = _load_wallpaper_accent()
-SEL = "#3a3028"
-HOVER = "#2f2822"
-HAIR = "#3b332b"
-BORDER = "#4a4035"
-FONT = "JetBrainsMono Nerd Font"
+def _load_wallpaper_palette(path=None):
+    """Wallpaper-derived palette; missing/invalid entries fall back warm."""
+    return _read_wallpaper_palette(path)[0]
+
+
+def _load_wallpaper_accent(path=None):
+    """ACCENT_WALLPAPER from generated theme colors, else the warm default."""
+    return _load_wallpaper_palette(path)["ACCENT"]
+
+
+WALLPAPER_PALETTE, WALLPAPER_THEME_LOADED = _read_wallpaper_palette()
+BAR_BG = WALLPAPER_PALETTE["BG"]
+PILL_BG = BAR_BG + "ee"
+FG = WALLPAPER_PALETTE["FG"]
+FG_DIM = WALLPAPER_PALETTE["FG_DIM"]
+FG_MUTED = WALLPAPER_PALETTE["FG_MUTED"]
+ACCENT = WALLPAPER_PALETTE["ACCENT"]
+SEL = WALLPAPER_PALETTE["SEL"]
+HOVER = WALLPAPER_PALETTE["HOVER"]
+HAIR = WALLPAPER_PALETTE["HAIR"]
+BORDER = WALLPAPER_PALETTE["BORDER"]
+CURSOR = WALLPAPER_PALETTE["CURSOR"]
+ANSI_COLORS = tuple(WALLPAPER_PALETTE[f"COLOR{i}"] for i in range(16))
+DANGER = ANSI_COLORS[1]
+ACCENT_WALLPAPER = ACCENT
+for _role, _value in WALLPAPER_PALETTE.items():
+    globals()["WALLPAPER_" + _role] = _value
+del _role, _value
 
 # Motion: global multiplier for every widget tween duration; 0 jumps to the
 # end state (ANIMATION.md §1 "Scalable and skippable").
@@ -302,18 +374,44 @@ Flyout.STYLE = {
     "above": SEL,
 }
 
+if switcher is not None:
+    switcher.configure(palette=WALLPAPER_PALETTE, loaded=WALLPAPER_THEME_LOADED)
+if osd is not None:
+    osd.configure(palette=WALLPAPER_PALETTE, loaded=WALLPAPER_THEME_LOADED)
+if mouse_spotlight is not None:
+    mouse_spotlight.configure(palette=WALLPAPER_PALETTE, loaded=WALLPAPER_THEME_LOADED)
+if screen_ruler is not None:
+    screen_ruler.configure(palette=WALLPAPER_PALETTE, loaded=WALLPAPER_THEME_LOADED)
+ui_previews.configure(palette=WALLPAPER_PALETTE, loaded=WALLPAPER_THEME_LOADED)
+ui_dock_draw.configure(palette=WALLPAPER_PALETTE, loaded=WALLPAPER_THEME_LOADED)
+if ui_dock_widget is not None:
+    ui_dock_widget.configure(palette=WALLPAPER_PALETTE, loaded=WALLPAPER_THEME_LOADED)
+
 # Extracted ui modules carry rice-palette defaults; config is the source of truth.
 ui_tray.PALETTE.update(
-    FONT=FONT, FG=FG, ACCENT=ACCENT, BAR_BG=BAR_BG,
-    BORDER=BORDER, TRANSPARENT=TRANSPARENT,
+    FONT=FONT, FG=FG, FG_DIM=FG_DIM, FG_MUTED=FG_MUTED,
+    ACCENT=ACCENT, BG=BAR_BG, BAR_BG=BAR_BG, PILL_BG=PILL_BG, SEL=SEL,
+    HOVER=HOVER, HAIR=HAIR, BORDER=BORDER, DANGER=DANGER,
+    CURSOR=CURSOR, TRANSPARENT=TRANSPARENT, ANSI_COLORS=ANSI_COLORS,
 )
 ui_battery.PALETTE.update(
     FONT=FONT, FG=FG, FG_DIM=FG_DIM, FG_MUTED=FG_MUTED,
-    ACCENT=ACCENT, TRANSPARENT=TRANSPARENT,
+    ACCENT=ACCENT, BG=BAR_BG, BAR_BG=BAR_BG, PILL_BG=PILL_BG, SEL=SEL,
+    HOVER=HOVER, HAIR=HAIR, BORDER=BORDER, DANGER=DANGER,
+    CURSOR=CURSOR, TRANSPARENT=TRANSPARENT, ANSI_COLORS=ANSI_COLORS,
 )
 ui_network.PALETTE.update(
     FONT=FONT, FG=FG, FG_DIM=FG_DIM, FG_MUTED=FG_MUTED,
-    ACCENT=ACCENT, TRANSPARENT=TRANSPARENT,
+    ACCENT=ACCENT, BG=BAR_BG, BAR_BG=BAR_BG, PILL_BG=PILL_BG, SEL=SEL,
+    HOVER=HOVER, HAIR=HAIR, BORDER=BORDER, DANGER=DANGER,
+    CURSOR=CURSOR, TRANSPARENT=TRANSPARENT, ANSI_COLORS=ANSI_COLORS,
+)
+ui_volume.PALETTE.update(
+    fg=FG, fg_dim=FG_DIM, fg_muted=FG_MUTED, accent=ACCENT,
+    FONT=FONT, FG=FG, FG_DIM=FG_DIM, FG_MUTED=FG_MUTED, ACCENT=ACCENT,
+    BG=BAR_BG, BAR_BG=BAR_BG, PILL_BG=PILL_BG, SEL=SEL, HOVER=HOVER,
+    HAIR=HAIR, BORDER=BORDER, DANGER=DANGER, CURSOR=CURSOR,
+    TRANSPARENT=TRANSPARENT, ANSI_COLORS=ANSI_COLORS,
 )
 
 HOME = os.path.expanduser("~")
@@ -2193,7 +2291,8 @@ ui_bar.configure(
     palette=dict(
         FONT=FONT, BAR_BG=BAR_BG, PILL_BG=PILL_BG, TRANSPARENT=TRANSPARENT,
         FG=FG, FG_DIM=FG_DIM, FG_MUTED=FG_MUTED, ACCENT=ACCENT, SEL=SEL,
-        HOVER=HOVER, HAIR=HAIR, BORDER=BORDER,
+        HOVER=HOVER, HAIR=HAIR, BORDER=BORDER, DANGER=DANGER,
+        CURSOR=CURSOR, ANSI_COLORS=ANSI_COLORS,
     ),
     _workspace_base_name=_workspace_base_name,
     _focus_screen_by_obj=_focus_screen_by_obj,

@@ -32,6 +32,21 @@ except Exception:  # pragma: no cover - optional dependency
     cairocffi = None
 
 
+PALETTE = {"CONTROLS_BG": "#1a1714ee"}
+
+
+def configure(palette=None, loaded=None):
+    """Apply the wallpaper palette; controls keep the warm fallback unthemed."""
+    if not palette:
+        return
+    if loaded is None:
+        loaded = True
+    if loaded and "BG" in palette:
+        bg = palette["BG"]
+        PALETTE["CONTROLS_BG"] = bg + "ee" if len(bg) == 7 else bg
+    PALETTE.update(palette)
+
+
 # ---------------------------------------------------------------------------
 # Pure geometry, colour and icon helpers
 # ---------------------------------------------------------------------------
@@ -221,6 +236,7 @@ class DockPainter:
         show_labels,
         label_size,
         muted=False,
+        controls_background=None,
     ):
         self.drawer = drawer
         self.width = float(width)
@@ -239,6 +255,7 @@ class DockPainter:
         self.show_labels = show_labels
         self.label_size = float(label_size)
         self.muted = muted
+        self.controls_background = controls_background or PALETTE["CONTROLS_BG"]
 
     def draw_pill(self):
         margin = self.pill_margin
@@ -353,7 +370,7 @@ class DockPainter:
                 ctx.new_path()
                 ctx.arc(cx, cy, radius, 0.0, 2.0 * math.pi)
                 ctx.close_path()
-                self.drawer.set_source_rgb("#1a1714ee")
+                self.drawer.set_source_rgb(self.controls_background)
                 ctx.fill_preserve()
                 self.drawer.set_source_rgb(self.pill_border or self.foreground_dim)
                 ctx.set_line_width(1.0)
