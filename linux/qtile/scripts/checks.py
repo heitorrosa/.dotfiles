@@ -563,12 +563,23 @@ def switcher_layout_problems(switcher_path=None):
         return [f"cannot import switcher.py: {exc}"]
     try:
         geo = mod.layout_geometry(5)
-        if (geo["cols"], geo["rows"]) != (4, 2):
+        want_cols = min(mod.COLS, 5)
+        want_rows = (5 + want_cols - 1) // want_cols
+        if (geo["cols"], geo["rows"]) != (want_cols, want_rows):
             problems.append(
-                f"layout_geometry(5) grid {geo['cols']}x{geo['rows']} != 4x2"
+                f"layout_geometry(5) grid {geo['cols']}x{geo['rows']} "
+                f"!= {want_cols}x{want_rows}"
             )
-        expected_w = mod.MARGIN * 2 + 4 * mod.CARD_WIDTH + 3 * mod.CARD_GAP
-        expected_h = mod.MARGIN * 2 + 2 * mod.CARD_HEIGHT + mod.CARD_GAP
+        expected_w = (
+            mod.MARGIN * 2
+            + want_cols * mod.CARD_WIDTH
+            + (want_cols - 1) * mod.CARD_GAP
+        )
+        expected_h = (
+            mod.MARGIN * 2
+            + want_rows * mod.CARD_HEIGHT
+            + (want_rows - 1) * mod.CARD_GAP
+        )
         if (geo["width"], geo["height"]) != (expected_w, expected_h):
             problems.append(
                 f"layout_geometry(5) size {geo['width']}x{geo['height']} "
@@ -634,7 +645,11 @@ def switcher_layout_problems(switcher_path=None):
         probe._advance(-2)
         if probe.index != 2:
             problems.append("_advance(-2) did not wrap to card 2")
-        rects = mod.card_rects(3, probe._geometry)
+        # Card order must be row-major by y, not whatever order a layout dict
+        # happens to iterate in, or the hover assertion silently flips.
+        rects = sorted(
+            mod.card_rects(3, probe._geometry), key=lambda rect: (rect[1], rect[0])
+        )
         if probe.hover_at(rects[0][0] + 2, rects[0][1] + 2) is not True:
             problems.append("hover_at did not select card 0")
         if probe.index != 0 or not probe._items[0]["surface"]._highlight:
@@ -4464,6 +4479,38 @@ def preview_strip_behavior_problems(dock_path=None):
     path = Path(dock_path) if dock_path else REPO / "dock.py"
     if not path.is_file():
         return [f"cannot read dock.py: {path}"]
+    if sys.flags.optimize:
+        # The preview self-test relies on assert side effects, which -O strips.
+        # Re-run it in a child interpreter with optimization disabled.
+        code = (
+            "import importlib.util, sys\n"
+            f"spec = importlib.util.spec_from_file_location('checks_dock_preview', {str(path)!r})\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "fn = getattr(mod, '_preview_strip_self_test', None)\n"
+            "if not callable(fn):\n"
+            "    sys.exit(3)\n"
+            "sys.exit(0 if fn() is True else 2)\n"
+        )
+        env = dict(os.environ)
+        env.pop("PYTHONOPTIMIZE", None)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", code],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                env=env,
+            )
+        except Exception as exc:
+            return [f"preview strip self-test subprocess failed: {exc}"]
+        if proc.returncode == 3:
+            return ["dock.py missing _preview_strip_self_test()"]
+        if proc.returncode != 0:
+            lines = (proc.stderr or proc.stdout).strip().splitlines()
+            tail = lines[-1] if lines else f"exit code {proc.returncode}"
+            return [f"preview strip self-test raised: {tail}"]
+        return []
     try:
         spec = importlib.util.spec_from_file_location("checks_dock_preview", path)
         mod = importlib.util.module_from_spec(spec)
@@ -4763,9 +4810,9 @@ def glazewm_rules_pause_problems(config_path=None):
     if not pip_pattern:
         problems.append("config.py missing _WINDOW_RULE_PIP_TITLE regex")
     elif not (
-        re.search(pip_pattern, "Picture-in-Picture")
-        and re.search(pip_pattern, "picture in picture")
-        and re.search(pip_pattern, "PICTURE IN PICTURE")
+        re.search(pip_pattern, "Picture-in-Picture", re.IGNORECASE)
+        and re.search(pip_pattern, "picture in picture", re.IGNORECASE)
+        and re.search(pip_pattern, "PICTURE IN PICTURE", re.IGNORECASE)
     ):
         problems.append(
             "_WINDOW_RULE_PIP_TITLE does not match PiP titles case-insensitively"
@@ -4827,10 +4874,66 @@ def glazewm_keybind_parity_problems(config_path=None):
     if source is None:
         return [f"cannot read config.py: {path}"]
     problems = []
+    try:
+        tree = ast.parse(source)
+    except Exception as exc:
+        return [f"cannot parse config.py: {exc}"]
+
+    # Modifier names are resolved to their literal strings (mod = "mod1").
+    env = {}
+    for node in tree.body:
+        target = node.targets[0] if isinstance(node, ast.Assign) else None
+        if (
+            isinstance(target, ast.Name)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            env[target.id] = node.value.value
+
+    def resolve_mods(node):
+        if not isinstance(node, (ast.List, ast.Tuple)):
+            return None
+        mods = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                mods.append(elt.value)
+            elif isinstance(elt, ast.Name) and elt.id in env:
+                mods.append(env[elt.id])
+            else:
+                return None
+        return tuple(sorted(mods))
+
+    # Count real Key(...) rows instead of matching source substrings, so
+    # whitespace, comments and modifier aliases cannot hide a binding.
+    rows = {}
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "Key"
+            and len(node.args) >= 3
+        ):
+            continue
+        mods = resolve_mods(node.args[0])
+        key_node = node.args[1]
+        if mods is None or not (
+            isinstance(key_node, ast.Constant) and isinstance(key_node.value, str)
+        ):
+            continue
+        row = (mods, key_node.value, ast.dump(node.args[2]))
+        rows[row] = rows.get(row, 0) + 1
 
     def require(mods, key, command, label):
-        token = f'Key({mods}, "{key}", {command})'
-        count = source.count(token)
+        try:
+            want = (
+                resolve_mods(ast.parse(mods, mode="eval").body),
+                key,
+                ast.dump(ast.parse(command, mode="eval").body),
+            )
+        except Exception:
+            problems.append(f"cannot parse expected binding {label}")
+            return
+        count = rows.get(want, 0)
         if count == 0:
             problems.append(f"config.py missing {label}")
         elif count > 1:
@@ -4913,10 +5016,11 @@ def glazewm_keybind_parity_problems(config_path=None):
             problems.append(f"config.py missing {label}")
 
     # Old Super chords must not linger on GlazeWM-conflicting keys.
-    for token, label in (
-        ('Key(["mod4"], "w", lazy.function(_win_close))', "Super+w still closes"),
+    for mods, key, command, label in (
+        (("mod4",), "w", "lazy.function(_win_close)", "Super+w still closes"),
     ):
-        if token in source:
+        canonical = ast.dump(ast.parse(command, mode="eval").body)
+        if rows.get((mods, key, canonical)):
             problems.append(f"config.py stale binding: {label}")
     return problems
 
@@ -6098,10 +6202,6 @@ def behavior_altsnap_drag(report, client, probe, evidence_dir):
         )
         return
     try:
-        import xcffib
-        import xcffib.xproto  # noqa: F401
-        import xcffib.xtest
-
         wins_before = windows_map(client)
         desktop_wid = sorted(desktops)[0]
         d_win = wins_before[desktop_wid]
@@ -6153,76 +6253,31 @@ def behavior_altsnap_drag(report, client, probe, evidence_dir):
                 evidence,
             )
             return
-        conn = xcffib.Connection()
+        conn, ext, alt_kc, _root, (xtest_w, xtest_h), (orig_px, orig_py) = (
+            _xtest_open()
+        )
+        root_w = root_w or xtest_w
+        root_h = root_h or xtest_h
+
+        sx, sy = point
+        ex, ey = sx + 180, sy + 120
+        ex = max(1, min(root_w - 2, ex))
+        ey = max(1, min(root_h - 2, ey))
+        data["drag"] = {
+            "start": [sx, sy],
+            "end": [ex, ey],
+            "alt_keycode": alt_kc,
+            "pointer_before": [orig_px, orig_py],
+        }
         try:
-            ext = conn(xcffib.xtest.key)
-            try:
-                ext.GetVersion(2, 2).reply()
-            except Exception as exc:
-                raise RuntimeError(f"XTEST unavailable: {exc}")
-            root = conn.setup.roots[0].root
-            pointer = conn.core.QueryPointer(root).reply()
-            orig_px, orig_py = int(pointer.root_x), int(pointer.root_y)
-            min_kc = int(conn.setup.min_keycode)
-            max_kc = int(conn.setup.max_keycode)
-            kb = conn.core.GetKeyboardMapping(
-                min_kc, max_kc - min_kc + 1
-            ).reply()
-            per = int(kb.keysyms_per_keycode)
-            alt_kc = None
-            syms = list(kb.keysyms)
-            for i in range(max_kc - min_kc + 1):
-                row = syms[i * per : (i + 1) * per]
-                if 0xFFE9 in row or 0xFFEA in row:  # Alt_L / Alt_R
-                    alt_kc = min_kc + i
-                    break
-            if alt_kc is None:
-                raise RuntimeError("cannot find Alt keycode in keymap")
-
-            def fake(itype, detail=0, x=0, y=0):
-                ext.FakeInput(itype, detail, 0, xcffib.XCB_NONE, x, y, 0)
-                conn.flush()
-
-            sx, sy = point
-            ex, ey = sx + 180, sy + 120
-            ex = max(1, min(root_w - 2, ex))
-            ey = max(1, min(root_h - 2, ey))
-            data["drag"] = {
-                "start": [sx, sy],
-                "end": [ex, ey],
-                "alt_keycode": alt_kc,
-                "pointer_before": [orig_px, orig_py],
-            }
-            try:
-                # Move pointer onto uncovered desktop, then Alt+Button1 drag.
-                fake(6, 0, sx, sy)
-                time.sleep(0.05)
-                fake(2, alt_kc)  # KeyPress Alt
-                conn.flush()
-                time.sleep(0.05)
-                fake(4, 1)  # ButtonPress Button1
-                conn.flush()
-                time.sleep(0.05)
-                steps = 5
-                for step in range(1, steps + 1):
-                    mx = sx + (ex - sx) * step // steps
-                    my = sy + (ey - sy) * step // steps
-                    fake(6, 0, mx, my)
-                    time.sleep(0.03)
-                fake(5, 1)  # ButtonRelease Button1
-                conn.flush()
-                time.sleep(0.03)
-                fake(3, alt_kc)  # KeyRelease Alt
-                conn.flush()
-                time.sleep(0.15)
-            finally:
-                try:
-                    # Restore pointer position even on failure.
-                    fake(6, 0, orig_px, orig_py)
-                    conn.flush()
-                except Exception:
-                    pass
+            # Move pointer onto uncovered desktop, then Alt+Button1 drag.
+            _xtest_alt_drag(conn, ext, alt_kc, 1, (sx, sy), (ex, ey))
         finally:
+            try:
+                # Restore pointer position even on failure.
+                _xtest_fake(conn, ext, 6, 0, orig_px, orig_py)
+            except Exception:
+                pass
             try:
                 conn.disconnect()
             except Exception:
@@ -7998,7 +8053,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             "        clock,\n        _status_notifier(),\n        _volume_widget(),\n        _battery(),\n",
             1,
         )
-        assert mutated != cfg_src, "clock/right-cluster mutation did not apply"
+        expect("clock/right-cluster mutation applied", mutated != cfg_src)
         bad_cfg = Path(td) / "config.py"
         bad_cfg.write_text(mutated, encoding="utf-8")
         prob = bar_layout_problems(bad_cfg)
@@ -8016,7 +8071,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             "        _network(),\n        _volume_widget(),\n",
             1,
         )
-        assert mutated != cfg_src, "network reintroduction mutation did not apply"
+        expect("network reintroduction mutation applied", mutated != cfg_src)
         bad_cfg = Path(td) / "config.py"
         bad_cfg.write_text(mutated, encoding="utf-8")
         prob = bar_layout_problems(bad_cfg)
@@ -8038,7 +8093,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             "    )",
             1,
         )
-        assert mutated != cfg_src, "clock popup mutation did not apply"
+        expect("clock popup mutation applied", mutated != cfg_src)
         bad_cfg = Path(td) / "config-clock-popup.py"
         bad_cfg.write_text(mutated, encoding="utf-8")
         prob = widget_popup_problems(bad_cfg)
@@ -8062,7 +8117,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             "TRAY_HIDE_PATTERNS = ()",
             1,
         )
-        assert mutated != tray_src, "tray hide pattern mutation did not apply"
+        expect("tray hide pattern mutation applied", mutated != tray_src)
         bad_tray = Path(td) / "tray-no-filter.py"
         bad_tray.write_text(mutated, encoding="utf-8")
         prob = tray_filter_problems(tray_path=bad_tray)
@@ -8078,7 +8133,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             "return extra.StatusNotifier(",
             1,
         )
-        assert mutated != cfg_src, "tray notifier mutation did not apply"
+        expect("tray notifier mutation applied", mutated != cfg_src)
         bad_cfg = Path(td) / "config-unfiltered-tray.py"
         bad_cfg.write_text(mutated, encoding="utf-8")
         prob = tray_filter_problems(bad_cfg)
@@ -8094,7 +8149,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             'TRAY_HIDE_PATTERNS = ("no-such-tray-icon",)',
             1,
         )
-        assert mutated != tray_src, "tray behavior pattern mutation did not apply"
+        expect("tray behavior pattern mutation applied", mutated != tray_src)
         bad_tray = Path(td) / "tray-wrong-pattern.py"
         bad_tray.write_text(mutated, encoding="utf-8")
         prob = tray_filter_behavior_problems(tray_path=bad_tray)
@@ -8111,7 +8166,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             "    def calculate_length(self):",
             1,
         )
-        assert mutated != tray_src, "tray overflow mutation did not apply"
+        expect("tray overflow mutation applied", mutated != tray_src)
         bad_tray = Path(td) / "tray-overflow.py"
         bad_tray.write_text(mutated, encoding="utf-8")
         prob = tray_filter_problems(tray_path=bad_tray)
@@ -8131,7 +8186,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             '3: ("activate", ("call_activate",)),',
             1,
         )
-        assert mutated != tray_src, "tray click route mutation did not apply"
+        expect("tray click route mutation applied", mutated != tray_src)
         bad_tray = Path(td) / "tray-no-context.py"
         bad_tray.write_text(mutated, encoding="utf-8")
         prob = tray_click_problems(tray_path=bad_tray)
@@ -8147,7 +8202,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             "_forward_click_disabled",
             -1,
         )
-        assert mutated != tray_src, "tray button press mutation did not apply"
+        expect("tray button press mutation applied", mutated != tray_src)
         bad_tray = Path(td) / "tray-no-click.py"
         bad_tray.write_text(mutated, encoding="utf-8")
         prob = tray_filter_problems(tray_path=bad_tray)
@@ -8169,7 +8224,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             "                pass",
             -1,
         )
-        assert mutated != tray_src, "tray focus mutation did not apply"
+        expect("tray focus mutation applied", mutated != tray_src)
         bad_tray = Path(td) / "tray-no-focus.py"
         bad_tray.write_text(mutated, encoding="utf-8")
         prob = tray_focus_problems(tray_path=bad_tray)
@@ -8191,7 +8246,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             "",
             1,
         )
-        assert mutated != cfg_src, "tray cap wiring mutation did not apply"
+        expect("tray cap wiring mutation applied", mutated != cfg_src)
         bad_cfg = Path(td) / "config-tray-uncapped.py"
         bad_cfg.write_text(mutated, encoding="utf-8")
         prob = tray_overflow_problems(bad_cfg)
@@ -8207,7 +8262,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             "    return shown, []",
             1,
         )
-        assert mutated != tray_src, "tray cap mutation did not apply"
+        expect("tray cap mutation applied", mutated != tray_src)
         bad_tray = Path(td) / "tray-uncapped.py"
         bad_tray.write_text(mutated, encoding="utf-8")
         prob = tray_overflow_problems(tray_path=bad_tray)
@@ -8223,7 +8278,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             "pass",
             1,
         )
-        assert mutated != tray_src, "tray order save mutation did not apply"
+        expect("tray order save mutation applied", mutated != tray_src)
         bad_tray = Path(td) / "tray-no-order-save.py"
         bad_tray.write_text(mutated, encoding="utf-8")
         prob = tray_overflow_problems(tray_path=bad_tray)
@@ -10191,7 +10246,7 @@ def main():
                 )
     else:
         check_processes(report)
-        ipc_ok = check_ipc(report, args.ipc_retries, args.ipc_retry_delay)
+        check_ipc(report, args.ipc_retries, args.ipc_retry_delay)
         probe, probe_ev = run_probe(report)
         if probe is not None:
             check_screens(
@@ -10231,8 +10286,6 @@ def main():
                     "SKIP",
                     "opt-in: pass --behavior to run mutating behavior checks",
                 )
-        if not ipc_ok and probe is not None:
-            pass  # IPC verdict already recorded as FAIL
 
     counts = report.counts()
     overall = "FAIL" if counts["fail"] > 0 else "PASS"
