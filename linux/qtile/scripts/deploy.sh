@@ -40,6 +40,7 @@ Mapping (repo -> $HOME):
   configs/applications/        -> ~/.local/share/applications/
   configs/Thunar/              -> ~/.config/Thunar/
   configs/xfconf/xfce-perchannel-xml/ -> ~/.config/xfce4/xfconf/xfce-perchannel-xml/
+  configs/wireplumber/60-device-names.conf -> ~/.config/wireplumber/wireplumber.conf.d/60-device-names.conf
 
 After copying (or as a preview in --dry-run), scripts/desktop-shortcuts.sh
 creates the standard desktop shortcuts (file-manager, terminal, app-launcher,
@@ -69,6 +70,9 @@ BACKUP_ROOT="$HOME/.config/qtile-backups/$STAMP"
 # Directory entries are copied recursively, so scripts/ and mapped configs/
 # subtrees include newly added files automatically. configs/dmrc is omitted on
 # purpose: ~/.dmrc is a manual LightDM template (docs/INSTALL.md §4).
+# configs/wireplumber is mapped file-by-file on purpose: the user's existing
+# 50-alsa-audio.conf in ~/.config/wireplumber/wireplumber.conf.d/ is user-owned
+# and must never be clobbered.
 SOURCES=(
   "config.py"
   "dock.py"
@@ -96,6 +100,7 @@ SOURCES=(
   "configs/applications"
   "configs/Thunar"
   "configs/xfconf/xfce-perchannel-xml"
+  "configs/wireplumber/60-device-names.conf"
 )
 TARGETS=(
   ".config/qtile/config.py"
@@ -124,6 +129,7 @@ TARGETS=(
   ".local/share/applications"
   ".config/Thunar"
   ".config/xfce4/xfconf/xfce-perchannel-xml"
+  ".config/wireplumber/wireplumber.conf.d/60-device-names.conf"
 )
 
 planned=0
