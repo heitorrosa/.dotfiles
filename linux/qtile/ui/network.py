@@ -49,14 +49,23 @@ NETWORK_MAX_DEVICE_ROWS = 3
 NETWORK_PACKAGE = "networkmanager"
 NETWORK_EDITOR_PACKAGE = "network-manager-applet"
 
-def _run_nmcli(*args):
-    """Run one nmcli query or action with a short timeout; None on failure."""
+# Polls run on Qtile's event loop, so queries get a short timeout; actions
+# (a connect can legitimately take a while) keep the old, longer one.
+NMCLI_QUERY_TIMEOUT = 0.2
+NMCLI_ACTION_TIMEOUT = 2.0
+
+
+def _run_nmcli(*args, timeout=NMCLI_QUERY_TIMEOUT):
+    """Run one nmcli query with a short timeout; None on failure.
+
+    A hung NetworkManager must not freeze the WM for seconds.
+    """
     try:
         result = subprocess.run(
             ["nmcli", *args],
             capture_output=True,
             text=True,
-            timeout=2.0,
+            timeout=timeout,
             check=False,
         )
     except Exception:
@@ -66,6 +75,11 @@ def _run_nmcli(*args):
         logger.debug("nmcli %s exited %s", " ".join(args), result.returncode)
         return None
     return result.stdout or ""
+
+
+def _run_nmcli_action(*args):
+    """Run one nmcli action with the longer timeout a connect may need."""
+    return _run_nmcli(*args, timeout=NMCLI_ACTION_TIMEOUT)
 
 
 def _nmcli_split(line):
@@ -406,14 +420,14 @@ def _network_popup_lines(state):
 
 
 def _set_wifi_radio(enabled, run=None):
-    run = run or _run_nmcli
+    run = run or _run_nmcli_action
     return run("radio", "wifi", "on" if enabled else "off") is not None
 
 
 def _set_device_connected(device, connect, run=None):
     if not device:
         return False
-    run = run or _run_nmcli
+    run = run or _run_nmcli_action
     return run("device", "connect" if connect else "disconnect", str(device)) is not None
 
 
@@ -435,7 +449,13 @@ def _apply_network_action(holder, action):
     holder = holder if isinstance(holder, dict) else {}
     state = holder.get("state") or {}
     if action == "wifi":
-        applied = _set_wifi_radio(not bool(state.get("wifi_radio")))
+        radio = state.get("wifi_radio")
+        if radio is None:
+            # Unknown radio state: refresh instead of guessing. A blind
+            # toggle treated None as off and always turned Wi-Fi on.
+            _rebuild_network_popup()
+            return True
+        applied = _set_wifi_radio(not radio)
     elif action == "wired":
         wired = next(
             (d for d in state.get("devices") or () if d.get("type") == "ethernet"),
@@ -451,6 +471,24 @@ def _apply_network_action(holder, action):
     if applied:
         _rebuild_network_popup()
     return applied
+
+
+def _network_action_self_test():
+    """Offline assertions for the flyout actions: an unknown radio never toggles."""
+    global _set_wifi_radio
+    calls = []
+    original = _set_wifi_radio
+    _set_wifi_radio = lambda enabled, run=None: calls.append(enabled) or True
+    try:
+        assert _apply_network_action({"state": {"wifi_radio": None}}, "wifi") is True
+        assert calls == [], calls
+        _apply_network_action({"state": {"wifi_radio": False}}, "wifi")
+        assert calls == [True], calls
+        _apply_network_action({"state": {"wifi_radio": True}}, "wifi")
+        assert calls == [True, False], calls
+    finally:
+        _set_wifi_radio = original
+    return True
 
 
 def _update_network_flyout(holder, state):

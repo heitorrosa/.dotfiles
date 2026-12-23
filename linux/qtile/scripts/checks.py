@@ -7869,6 +7869,26 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             "network flyout without link-local IPv6 filter fails",
             any("link-local" in p for p in prob),
         )
+        # wifi action: an unknown radio state refreshes, it never toggles
+        ok, detail = False, ""
+        try:
+            sys.path.insert(0, str(REPO))
+            import ui.network as ui_network
+
+            ok = ui_network._network_action_self_test() is True
+            detail = "self-test returned False"
+        except Exception as exc:  # pragma: no cover - import/self-test failure
+            detail = str(exc)
+        finally:
+            try:
+                sys.path.remove(str(REPO))
+            except ValueError:
+                pass
+        expect(
+            "wifi toggle from unknown radio is refresh-only",
+            ok,
+            "" if ok else detail,
+        )
         ui_flyout_src = (REPO / "ui/flyout.py").read_text(encoding="utf-8")
         ui_geometry_src = (REPO / "ui/geometry.py").read_text(encoding="utf-8")
         bad_ui = {"flyout": ui_flyout_src, "geometry": ui_geometry_src}

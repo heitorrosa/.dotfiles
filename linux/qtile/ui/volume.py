@@ -111,13 +111,17 @@ def parse_wpctl_volume(text):
 
 
 def run_pactl(*args):
-    """Run one pactl command; stdout on success, None when unavailable."""
+    """Run one pactl command; stdout on success, None when unavailable.
+
+    The timeout is short on purpose: pactl runs on Qtile's event loop, so a
+    hung pipewire must not freeze the WM for seconds.
+    """
     try:
         result = subprocess.run(
             ["pactl", *args],
             capture_output=True,
             text=True,
-            timeout=1.5,
+            timeout=0.2,
             check=False,
         )
     except Exception:
@@ -220,6 +224,32 @@ def parse_pactl_default(text):
     return defaults
 
 
+def parse_pactl_sinks(text):
+    """Parse ``pactl list sinks`` into device dicts plus ``{name: (volume, muted)}``.
+
+    One ``pactl list sinks`` call replaces the former short-sink listing and the
+    separate ``get-sink-volume``/``get-sink-mute`` queries for the default sink.
+    """
+    devices = []
+    states = {}
+    for block in re.split(r"(?m)^(?=Sink #)", str(text or "")):
+        index = re.search(r"(?m)^Sink #(\d+)", block)
+        name = re.search(r"(?m)^\s*Name:\s*(.+?)\s*$", block)
+        if not index or not name:
+            continue
+        device_name = name.group(1)
+        if not device_name or device_name.endswith(".monitor"):
+            continue
+        devices.append({"index": int(index.group(1)), "name": device_name})
+        volume = re.search(r"(?m)^\s*Volume:.*$", block)
+        muted = re.search(r"(?m)^\s*Mute:\s*(\S+)", block)
+        states[device_name] = (
+            parse_pactl_volume(volume.group(0)) if volume else None,
+            parse_pactl_mute(muted.group(1)) if muted else None,
+        )
+    return devices, states
+
+
 def parse_sink_inputs(text):
     """Parse ``pactl list sink-inputs`` into playback stream dicts."""
     streams = []
@@ -268,10 +298,18 @@ def parse_sink_inputs(text):
 def query_volume_flyout_state(widget=None):
     """Collect sinks, sources, streams and volumes for the volume flyout."""
     defaults = parse_pactl_default(run_pactl("info"))
-    sinks = parse_short_devices(run_pactl("list", "short", "sinks"))
+    sinks, sink_states = parse_pactl_sinks(run_pactl("list", "sinks"))
     sources = parse_short_devices(run_pactl("list", "short", "sources"))
     streams = parse_sink_inputs(run_pactl("list", "sink-inputs"))
-    volume, muted = query_volume_state(widget)
+    # The default sink is queried once: volume and mute share the sinks output.
+    sink_state = sink_states.get(defaults.get("sink"))
+    if sink_state is None and sinks:
+        sink_state = sink_states.get(sinks[0]["name"])
+    volume, muted = sink_state or (None, None)
+    if volume is None and widget is not None:
+        volume = clamp_percent(getattr(widget, "_volume", None))
+    if muted is None and widget is not None:
+        muted = bool(getattr(widget, "_muted", False))
     source_volume = parse_pactl_volume(
         run_pactl("get-source-volume", "@DEFAULT_SOURCE@")
     )
@@ -279,8 +317,8 @@ def query_volume_flyout_state(widget=None):
     if (not default_source or default_source.startswith("@")) and len(sources) == 1:
         default_source = sources[0]["name"]
     return {
-        "sink_volume": volume,
-        "sink_muted": muted,
+        "sink_volume": volume if volume is not None else 0,
+        "sink_muted": bool(muted),
         "source_volume": source_volume if source_volume is not None else 0,
         "default_sink": defaults.get("sink"),
         "default_source": default_source,
