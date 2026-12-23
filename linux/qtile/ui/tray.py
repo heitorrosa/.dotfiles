@@ -93,9 +93,18 @@ TRAY_POPUP_WIDTH = 190
 
 
 def _tray_item_id(item):
-    """Persistent SNI identity: cached Id, then service+path, then a label."""
+    """Persisted order key: cached SNI Title, then Id, then service+path.
+
+    nm-tray's Id is pid-keyed, so title keying keeps its slot across restarts;
+    an empty title falls back to the Id. Two items with the same title share
+    one key.
+    """
     if item is None:
         return ""
+    for attr in ("_tray_title", "title"):
+        value = getattr(item, attr, None)
+        if value:
+            return str(value)
     for attr in ("_tray_id", "id"):
         value = getattr(item, attr, None)
         if value:

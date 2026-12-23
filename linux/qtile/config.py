@@ -3210,6 +3210,7 @@ def _status_notifier():
                 foreground=FG,
                 padding=3,
                 icon_size=16,
+                icon_theme="Adwaita",
                 mask=False,
                 max_visible=TRAY_MAX_VISIBLE,
             )
