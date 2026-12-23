@@ -3948,6 +3948,9 @@ keys = [
     Key([], "XF86AudioMute", lazy.function(_osd_mute)),
     Key([], "XF86MonBrightnessUp", lazy.function(_osd_brightness, 5)),
     Key([], "XF86MonBrightnessDown", lazy.function(_osd_brightness, -5)),
+    # Screenshot: Print opens the flameshot capture GUI; the tray daemon
+    # starts from ~/.xprofile.
+    Key([], "Print", lazy.spawn("flameshot gui")),
 
     # Config lifecycle.
     Key([mod, "control"], "r", lazy.reload_config()),
