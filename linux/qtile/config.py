@@ -3590,6 +3590,8 @@ _WINDOW_RULE_IGNORE_PROCESSES = (
     "Soundpad",
     "sober",
     "org.vinegarhq.Sober",
+    # Linux-only extra: the GlazeWM parity list has no Linux apps.
+    "flameshot",
 )
 # Picture-in-picture players: Firefox reports WM_CLASS firefox with title
 # "Picture-in-Picture", Chromium-based browsers "... Picture in picture".
