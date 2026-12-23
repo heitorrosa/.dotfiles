@@ -499,3 +499,6 @@ window#gsimplecal {
 /* Thunar file manager: scoped skin in its own file, imported last so its
    rules win the cascade over the generic widget rules above. */
 @import url("thunar.css");
+
+/* Generated wallpaper accent overlay: imported last so its @define-color values and rules win when present. */
+@import url("wallpaper-accent.css");
