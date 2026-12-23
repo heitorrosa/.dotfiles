@@ -1316,12 +1316,15 @@ def bar_layout_problems(config_path=None, battery_path=None, network_path=None):
         "_groupbox()",
         "TaskList(",
         "_status_notifier()",
-        "_network()",
         "_volume_widget()",
         "_battery()",
     ):
         if token not in body:
             problems.append(f"_make_bar missing {token}")
+    if "_network()" in body:
+        problems.append(
+            "_make_bar still builds the removed built-in network widget (_network())"
+        )
     if body:
         if not re.search(r"FloatingPillBar\([^)]*\bbackground\s*=\s*TRANSPARENT", body):
             problems.append("_make_bar floating pill bar is not transparent")
@@ -1339,7 +1342,6 @@ def bar_layout_problems(config_path=None, battery_path=None, network_path=None):
             "_groupbox()",
             "TaskList(",
             "_status_notifier()",
-            "_network()",
             "_volume_widget()",
             "_battery()",
             "widget.Clock(",
@@ -1367,7 +1369,6 @@ def bar_layout_problems(config_path=None, battery_path=None, network_path=None):
             problems.append("workspaces/groupbox must be left of centered tasklist")
         right_cluster = (
             "_status_notifier()",
-            "_network()",
             "_volume_widget()",
             "_battery()",
         )
@@ -1385,13 +1386,13 @@ def bar_layout_problems(config_path=None, battery_path=None, network_path=None):
                 positions[token] for token in right_cluster
             ):
                 problems.append(
-                    "right cluster order must be StatusNotifier, network, volume, battery"
+                    "right cluster order must be StatusNotifier, volume, battery"
                 )
             if clock_pos is None or clock_pos < max(
                 positions[token] for token in right_cluster
             ):
                 problems.append(
-                    "Clock must be last after StatusNotifier/network/volume/battery"
+                    "Clock must be last after StatusNotifier/volume/battery"
                 )
     if not re.search(r"Screen\(\s*bottom\s*=\s*_make_bar\(\)\s*\)", source):
         problems.append("config.py does not place the bar on Screen(bottom=_make_bar())")
@@ -1476,15 +1477,16 @@ def bar_poll_problems(config_path=None, battery_path=None, network_path=None):
         if "%S" in clock_snip.split("update_interval", 1)[0]:
             problems.append("widget.Clock format must not show seconds with 60s polling")
     for fn_name, cls_name, minimum in (
-        ("_network", "SysNetwork", 30.0),
+        (None, "SysNetwork", 30.0),
         ("_battery", "SysBattery", 60.0),
     ):
-        fn = _source_function(source, fn_name) or ""
-        value = _numeric_call_value(fn, "update_interval")
-        if value is None or value < minimum:
-            problems.append(
-                f"{fn_name} update_interval={value!r} < {minimum:g} (T107 lower-rate)"
-            )
+        if fn_name is not None:
+            fn = _source_function(source, fn_name) or ""
+            value = _numeric_call_value(fn, "update_interval")
+            if value is None or value < minimum:
+                problems.append(
+                    f"{fn_name} update_interval={value!r} < {minimum:g} (T107 lower-rate)"
+                )
         widget_cls = _source_class(source, cls_name) or ""
         default_match = re.search(
             r'setdefault\(\s*"update_interval"\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\)',
@@ -7932,36 +7934,35 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
     with tempfile.TemporaryDirectory() as td:
         cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
         mutated = cfg_src.replace(
-            "        _status_notifier(),\n        _network(),\n        _volume_widget(),\n        _battery(),\n        clock,\n",
-            "        clock,\n        _status_notifier(),\n        _network(),\n        _volume_widget(),\n        _battery(),\n",
+            "        _status_notifier(),\n        _volume_widget(),\n        _battery(),\n        clock,\n",
+            "        clock,\n        _status_notifier(),\n        _volume_widget(),\n        _battery(),\n",
             1,
         )
-        assert mutated != cfg_src, "network/clock mutation did not apply"
+        assert mutated != cfg_src, "clock/right-cluster mutation did not apply"
         bad_cfg = Path(td) / "config.py"
         bad_cfg.write_text(mutated, encoding="utf-8")
         prob = bar_layout_problems(bad_cfg)
         expect(
-            "clock not-last network layout fails",
+            "clock not-last right-cluster layout fails",
             any("Clock must be last" in p for p in prob),
         )
 
     with tempfile.TemporaryDirectory() as td:
         cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
-        net_src = (REPO / "ui/network.py").read_text(encoding="utf-8")
-        mutated = cfg_src.replace("        _network(),\n", "", 1)
-        assert mutated != cfg_src, "network removal mutation did not apply"
+        # nm-tray owns the network applet now; re-adding the built-in widget
+        # must be the mutation that fails.
+        mutated = cfg_src.replace(
+            "        _volume_widget(),\n",
+            "        _network(),\n        _volume_widget(),\n",
+            1,
+        )
+        assert mutated != cfg_src, "network reintroduction mutation did not apply"
         bad_cfg = Path(td) / "config.py"
         bad_cfg.write_text(mutated, encoding="utf-8")
-        bad_net = Path(td) / "network.py"
-        bad_net.write_text(
-            net_src.replace("class SysNetwork(", "class SysNetworkDisabled(", 1),
-            encoding="utf-8",
-        )
-        prob = bar_layout_problems(bad_cfg, network_path=bad_net)
+        prob = bar_layout_problems(bad_cfg)
         expect(
-            "missing network widget fails",
-            any("_network()" in p for p in prob)
-            and any("SysNetwork" in p for p in prob),
+            "reintroduced network widget fails",
+            any("_network()" in p for p in prob),
         )
 
     expect(
