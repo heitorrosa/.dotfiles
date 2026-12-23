@@ -2377,6 +2377,11 @@ def tray_overflow_problems(config_path=None, tray_path=None):
     finalize_src = _class_method_source(source, "TrayStatusNotifier", "finalize") or ""
     if "unregister_callbacks" not in finalize_src or "_tray_cache_identity" not in finalize_src:
         problems.append("finalize does not unregister the identity cache callback")
+    save_src = _source_function(source, "_tray_save_order") or ""
+    if "os.replace" not in save_src:
+        problems.append("_tray_save_order does not rename the temp file into place")
+    if re.search(r"target\.write_text", save_src):
+        problems.append("_tray_save_order still writes the order file in place")
     parts = []
     for name in (
         "_tray_item_hidden",
@@ -2388,13 +2393,21 @@ def tray_overflow_problems(config_path=None, tray_path=None):
         "_tray_prune_order",
         "_tray_move_order",
         "_tray_slot_at",
+        "_tray_load_order",
+        "_tray_save_order",
     ):
         body = _source_function(source, name)
         if body is None:
             return problems + [f"config.py missing {name}() tray helper"]
         parts.append(body)
     patterns = _literal_assignment(source, "TRAY_HIDE_PATTERNS")
-    ns = {"TRAY_HIDE_PATTERNS": tuple(patterns or ())}
+    ns = {
+        "TRAY_HIDE_PATTERNS": tuple(patterns or ()),
+        "json": json,
+        "os": os,
+        "Path": Path,
+        "logger": SimpleNamespace(debug=lambda *a, **k: None),
+    }
     try:
         exec(compile("\n\n".join(parts), "<config.tray_overflow>", "exec"), ns)
     except Exception as exc:
@@ -2443,6 +2456,32 @@ def tray_overflow_problems(config_path=None, tray_path=None):
         vis, over, hid = ns["_tray_partition"]([mic, a, b, c, d], 3)
         if vis != [a, b] or over != [c, d] or hid != [mic]:
             problems.append("tray partition mixes hidden, visible and overflow")
+        with tempfile.TemporaryDirectory() as td:
+            order_path = Path(td) / "tray.json"
+            if not ns["_tray_save_order"](order_path, ["b", "a"]):
+                problems.append("tray order save reported failure")
+            if ns["_tray_load_order"](order_path) != ["b", "a"]:
+                problems.append("tray order round-trip lost ids")
+            if [p.name for p in Path(td).iterdir() if p.name != "tray.json"]:
+                problems.append("tray order save left its temp file")
+            saved_os = ns["os"]
+
+            class FailingOS:
+                @staticmethod
+                def replace(*args):
+                    raise OSError("boom")
+
+            ns["os"] = FailingOS
+            try:
+                ok = ns["_tray_save_order"](order_path, ["c"])
+            finally:
+                ns["os"] = saved_os
+            if ok is not False:
+                problems.append("tray order save claims success after a failed rename")
+            if ns["_tray_load_order"](order_path) != ["b", "a"]:
+                problems.append("failed tray order save corrupted the saved order")
+            if [p.name for p in Path(td).iterdir() if p.name != "tray.json"]:
+                problems.append("failed tray order save left its temp file")
     except Exception as exc:
         problems.append(f"tray overflow behavior raised: {exc}")
     return problems
@@ -7493,8 +7532,12 @@ def fullscreen_layout_problems(config_path=None):
         problems.append("config.py missing FloatingPillBar._fullscreen_active()")
     elif "current_window" not in active:
         problems.append("_fullscreen_active() does not follow the focused window")
-    if "_sync_bars(qtile)" not in (_source_function(source, "_on_taskbar_focus_change") or ""):
+    if "_sync_bars(qtile)" not in (_source_function(source, "_on_focus_change") or ""):
         problems.append("focus_change hook does not re-sync bars")
+    for event in ("group_window_add", "focus_change", "setgroup", "startup", "startup_complete"):
+        count = len(re.findall(rf"(?m)^@hook\.subscribe\.{event}$", source))
+        if count != 1:
+            problems.append(f"hook {event} registered {count} times, expected 1")
     return problems
 
 
@@ -7851,6 +7894,18 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             r.checks[-1]["status"] == "SKIP"
             and "needs >=2 real windows" in r.checks[-1]["detail"],
         )
+
+    # battery full state: 100% counts as full even when AC is offline
+    import ui.battery as ui_battery
+    full_offline = ui_battery._battery_summary(
+        [{"name": "BAT0", "capacity": 100, "status": "full"}], False
+    )
+    expect(
+        "battery at 100% with AC offline is full, not discharging",
+        full_offline["status"] == "full"
+        and ui_battery._battery_status_line(full_offline) == "Full",
+        (full_offline["status"], ui_battery._battery_status_line(full_offline)),
+    )
 
     # Parity feature static coverage (T15/T23/T25/T30/T31/T21)
     expect("current floating pill bar layout passes", bar_layout_problems() == [])
@@ -9734,6 +9789,19 @@ exit 0
         expect(
             "bar hiding for any fullscreen window fails",
             any("focused" in p for p in fullscreen_layout_problems(any_win)),
+        )
+        dup_hook = Path(td) / "config-duplicate-hook.py"
+        dup_hook.write_text(
+            cfg_src
+            + "\n\n@hook.subscribe.focus_change\ndef _on_duplicate_focus():\n    pass\n",
+            encoding="utf-8",
+        )
+        expect(
+            "duplicate hook registration fails",
+            any(
+                "focus_change registered 2 times" in p
+                for p in fullscreen_layout_problems(dup_hook)
+            ),
         )
 
     # ui/tween.py: easing math and the frame-driven Tween state machine

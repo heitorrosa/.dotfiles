@@ -156,6 +156,34 @@ class PreviewMixin:
             self._preview_tmpdir = path
         return os.path.join(path, f"preview_{wid}.png")
 
+    def _drop_preview_cache(self, win):
+        """Forget a destroyed window's preview; X window ids get reused."""
+        wid = 0
+        try:
+            import thumbnails as thumbs
+        except Exception:
+            thumbs = None
+        if thumbs is not None:
+            wid_of = _safe_getattr(thumbs, "_wid_of", None)
+            if callable(wid_of):
+                try:
+                    wid = wid_of(win) or 0
+                except Exception:
+                    wid = 0
+            cache = _safe_getattr(thumbs, "_THUMB_CACHE", None)
+            if wid and isinstance(cache, dict):
+                cache.pop(wid, None)
+        path = getattr(self, "_preview_tmpdir", None)
+        if wid and path:
+            try:
+                os.unlink(os.path.join(path, f"preview_{wid}.png"))
+            except OSError:
+                pass
+        strip = getattr(self, "_preview_strip", None)
+        if strip is not None and win in (strip.get("windows") or []):
+            self._hide_preview()
+            self._preview_key = None
+
     def _preview_targets(self, key):
         """Return (slot, windows) for a hover key, or (None, [])."""
         slots = self._slots or self._compute_slots()
@@ -905,6 +933,7 @@ def _preview_cache_self_test(dock_cls=None):
 
         fake = types.SimpleNamespace(
             _THUMB_CACHE_FRESH_SECONDS=2.0,
+            _THUMB_CACHE={77: b"png"},
             _wid_of=lambda w: w.wid,
             _thumb_cache_get=fake_get,
             _thumb_cache_materialize=fake_materialize,
@@ -931,6 +960,17 @@ def _preview_cache_self_test(dock_cls=None):
             assert dpy == "dpy" and w is win and (width, height) == (200, 120)
             assert out_path == expected, out_path
             assert deadline is not None
+
+            # WindowDestroy drops the RAM entry and the scratch image, so a
+            # reused X id cannot show the dead window's preview.
+            hidden = []
+            dock._preview_key = "app"
+            dock._preview_strip = {"windows": [win]}
+            dock._hide_preview = lambda: hidden.append(True)
+            dock_cls._drop_preview_cache(dock, win)
+            assert 77 not in fake._THUMB_CACHE, fake._THUMB_CACHE
+            assert not os.path.exists(expected), expected
+            assert hidden == [True] and dock._preview_key is None
 
             # Prewarm captures one window per tick during the hover delay and
             # skips windows already in the in-RAM cache.

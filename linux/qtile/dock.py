@@ -813,6 +813,8 @@ class DockWidget(PreviewMixin, MenuMixin, VolumeIconMixin, base._Widget):
         self._hooks_subscribed = False
         self._hook_handler = None
         self._hooked_events = []
+        self._extra_hooks = []
+        self._volume_handle = None
         self._surface_cache = OrderedDict()
         self._surface_finish_queue = []
         self._icon_path_cache = {}
@@ -866,8 +868,11 @@ class DockWidget(PreviewMixin, MenuMixin, VolumeIconMixin, base._Widget):
         if self.auto_hide and self.start_hidden and not self._auto_hidden:
             self._hide_bar()
         if self.volume_enabled:
+            self._cancel_volume_query()
             try:
-                self.timeout_add(0.2, self._initial_volume_query)
+                self._volume_handle = self.timeout_add(
+                    0.2, self._run_initial_volume_query
+                )
             except Exception:
                 logger.debug("DockWidget: could not schedule volume query", exc_info=True)
         if self.auto_hide or self._hovering or self._anims:
@@ -876,6 +881,7 @@ class DockWidget(PreviewMixin, MenuMixin, VolumeIconMixin, base._Widget):
 
     def finalize(self):
         self._cancel_timer()
+        self._cancel_volume_query()
         self._unsubscribe_hooks()
         self._hide_preview()
         preview_tmpdir = getattr(self, "_preview_tmpdir", None)
@@ -931,12 +937,33 @@ class DockWidget(PreviewMixin, MenuMixin, VolumeIconMixin, base._Widget):
                 self._hooked_events.append(event)
             except Exception:
                 logger.debug("DockWidget: could not subscribe to %s", event, exc_info=True)
+        self._extra_hooks = []
+        killed_handler = getattr(self, "_drop_preview_cache", None)
+        subscribe_killed = getattr(hook.subscribe, "client_killed", None)
+        if callable(killed_handler) and subscribe_killed is not None:
+            try:
+                subscribe_killed(killed_handler)
+                self._extra_hooks.append(("client_killed", killed_handler))
+            except Exception:
+                logger.debug(
+                    "DockWidget: could not subscribe to client_killed", exc_info=True
+                )
         self._hooks_subscribed = True
 
     def _unsubscribe_hooks(self):
         if not getattr(self, "_hooks_subscribed", False):
             return
         self._hooks_subscribed = False
+        for event, extra_handler in getattr(self, "_extra_hooks", ()):
+            try:
+                unsubscribe = getattr(hook.unsubscribe, event, None)
+                if unsubscribe is not None:
+                    unsubscribe(extra_handler)
+            except Exception:
+                logger.debug(
+                    "DockWidget: could not unsubscribe from %s", event, exc_info=True
+                )
+        self._extra_hooks = []
         handler = getattr(self, "_hook_handler", None)
         if handler is None:
             return
@@ -1851,6 +1878,21 @@ class DockWidget(PreviewMixin, MenuMixin, VolumeIconMixin, base._Widget):
                 except Exception:
                     pass
 
+    def _run_initial_volume_query(self):
+        self._volume_handle = None
+        self._initial_volume_query()
+
+    def _cancel_volume_query(self):
+        handle = getattr(self, "_volume_handle", None)
+        self._volume_handle = None
+        if handle is not None:
+            cancel = _safe_getattr(handle, "cancel", None)
+            if callable(cancel):
+                try:
+                    cancel()
+                except Exception:
+                    pass
+
     def _tick(self):
         self._timer_handle = None
         if getattr(self, "finalized", False):
@@ -2539,12 +2581,14 @@ def _group_filter_self_test():
             return subscribe
 
     fake_subscribe = FakeSubscribe()
-    hook = SimpleNamespace(subscribe=fake_subscribe)
+    fake_unsubscribe = FakeSubscribe()
+    hook = SimpleNamespace(subscribe=fake_subscribe, unsubscribe=fake_unsubscribe)
     try:
         dock4 = DockWidget.__new__(DockWidget)
         dock4._hooks_subscribed = False
         dock4._hook_handler = None
         dock4._hooked_events = []
+        dock4._extra_hooks = []
         DockWidget._subscribe_hooks(dock4)
         for event in (
             "setgroup",
@@ -2555,8 +2599,27 @@ def _group_filter_self_test():
             "focus_change",
         ):
             assert event in dock4._hooked_events, event
+        # The WindowDestroy cleanup is a separate handler, unsubscribed too.
+        assert "client_killed" in fake_subscribe.events, fake_subscribe.events
+        DockWidget._unsubscribe_hooks(dock4)
+        assert "client_killed" in fake_unsubscribe.events, fake_unsubscribe.events
+        assert dock4._extra_hooks == []
     finally:
         hook = saved_hook
+
+    # The deferred volume query's timer handle is cancelled on quit.
+    class FakeHandle:
+        def __init__(self):
+            self.cancelled = 0
+
+        def cancel(self):
+            self.cancelled += 1
+
+    dock5 = DockWidget.__new__(DockWidget)
+    handle = FakeHandle()
+    dock5._volume_handle = handle
+    DockWidget._cancel_volume_query(dock5)
+    assert handle.cancelled == 1 and dock5._volume_handle is None
 
     defaults = {name: value for name, value, _desc in DockWidget.defaults}
     assert defaults["accent"] == "#d2b48c"

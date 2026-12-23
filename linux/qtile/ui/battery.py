@@ -262,6 +262,9 @@ def _battery_status(devices, ac_online=False):
     statuses = [
         d.get("status") or "" for d in devices or () if isinstance(d, dict)
     ]
+    percent = _battery_percent(devices)
+    if percent is not None and percent >= 100:
+        return "full"
     if any(s == "charging" for s in statuses):
         return "charging"
     if any(s == "discharging" for s in statuses):
@@ -375,7 +378,10 @@ def _battery_status_line(summary):
         return f"Charging \u00b7 {duration} to full"
     if status == "discharging" and duration:
         return f"Discharging \u00b7 {duration} left"
-    if status == "full" or (summary.get("ac_online") and status == "not charging"):
+    if status == "full":
+        label = _format_battery_status(status)
+        return f"{label} \u00b7 plugged in" if summary.get("ac_online") else label
+    if summary.get("ac_online") and status == "not charging":
         return f"{_format_battery_status(status)} \u00b7 plugged in"
     return _format_battery_status(status)
 
