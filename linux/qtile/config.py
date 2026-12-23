@@ -787,64 +787,45 @@ def _on_screens_reconfigured():
 
 @hook.subscribe.group_window_add
 def _on_taskbar_group_window_add(group, win):
-    qtile = getattr(group, "qtile", None) or _current_qtile(group)
-    _restack_taskbars(qtile)
-    if qtile is not None:
-        try:
-            qtile.call_later(0.05, _restack_taskbars, qtile)
-        except Exception:
-            pass
+    _schedule_restack(getattr(group, "qtile", None) or _current_qtile(group))
 
 
 @hook.subscribe.client_managed
 def _on_taskbar_client_managed(win):
-    qtile = getattr(win, "qtile", None) or _current_qtile(win)
-    _restack_taskbars(qtile)
-    if qtile is not None:
-        try:
-            qtile.call_later(0.05, _restack_taskbars, qtile)
-        except Exception:
-            pass
+    _schedule_restack(getattr(win, "qtile", None) or _current_qtile(win))
 
 
 @hook.subscribe.focus_change
 def _on_taskbar_focus_change():
     qtile = _current_qtile()
-    _restack_taskbars(qtile)
+    _schedule_restack(qtile)
     # The bar follows the focused window's fullscreen state (T76).
     _sync_bars(qtile)
 
 
 @hook.subscribe.current_screen_change
 def _on_taskbar_current_screen_change():
-    _restack_taskbars(_current_qtile())
+    _schedule_restack(_current_qtile())
 
 
 @hook.subscribe.setgroup
 def _on_taskbar_setgroup():
-    _restack_taskbars(_current_qtile())
+    _schedule_restack(_current_qtile())
 
 
 @hook.subscribe.startup
 def _on_taskbar_startup():
-    _restack_taskbars(_current_qtile())
+    _schedule_restack(_current_qtile())
 
 
 @hook.subscribe.startup_complete
 def _on_taskbar_startup_complete():
-    _restack_taskbars(_current_qtile())
+    _schedule_restack(_current_qtile())
 
 
 @hook.subscribe.screens_reconfigured
 def _on_taskbar_screens_reconfigured():
-    qtile = _current_qtile()
-    if qtile is None:
-        return
-    _restack_taskbars(qtile)
-    try:
-        qtile.call_later(0.05, _restack_taskbars, qtile)
-    except Exception:
-        pass
+    _schedule_restack(_current_qtile())
 
 
 def _spawn(argv):
@@ -1228,7 +1209,6 @@ def _window_close(win):
                 return
             except Exception:
                 logger.exception("%s window failed", name)
-                return
 
 
 def _close_group_windows(win):
@@ -1991,6 +1971,37 @@ def _taskbar_windows(qtile):
     return result
 
 
+_restack_pending = False
+
+
+def _schedule_restack(qtile):
+    """Coalesce a burst of restack requests into one deferred restack.
+
+    Focus changes and layer changes arrive in bursts (each mapped window can
+    request one), and every restack is a QueryTree plus one layering query per
+    window. A dirty flag plus one call_later(0) keeps it to one run per burst.
+    """
+    global _restack_pending
+    if qtile is None or _restack_pending:
+        return
+    _restack_pending = True
+
+    def _run_restack():
+        global _restack_pending
+        _restack_pending = False
+        _restack_taskbars(qtile)
+
+    call_later = getattr(qtile, "call_later", None)
+    if callable(call_later):
+        try:
+            call_later(0, _run_restack)
+            return
+        except Exception:
+            logger.debug("taskbar restack scheduling failed", exc_info=True)
+    _restack_pending = False
+    _restack_taskbars(qtile)
+
+
 def _restack_taskbars(qtile):
     """Keep desktops at the bottom and mapped taskbars above eligible windows."""
     if qtile is None:
@@ -2048,43 +2059,28 @@ def _install_taskbar_restack_hooks():
     except Exception:
         logger.debug("taskbar restack: X11 Window unavailable", exc_info=True)
         return
-    _X11Window._taskbar_restack_hook = _restack_taskbars
-    if not getattr(_X11Window.change_layer, "_taskbar_restack_wrapped", False):
-        _orig_change_layer = _X11Window.change_layer
+    _X11Window._taskbar_restack_hook = _schedule_restack
 
-        def _change_layer(self, *args, **kwargs):
-            result = _orig_change_layer(self, *args, **kwargs)
+    def _wrap_restack_method(name):
+        method = getattr(_X11Window, name, None)
+        if not callable(method):
+            logger.warning("taskbar restack: X11 Window.%s missing; hook skipped", name)
+            return
+        if getattr(method, "_taskbar_restack_wrapped", False):
+            return
+
+        def _wrapped(self, *args, **kwargs):
+            result = method(self, *args, **kwargs)
             hook_fn = getattr(type(self), "_taskbar_restack_hook", None)
             if callable(hook_fn):
                 hook_fn(getattr(self, "qtile", None))
             return result
 
-        _change_layer._taskbar_restack_wrapped = True
-        _X11Window.change_layer = _change_layer
-    if not getattr(_X11Window.bring_to_front, "_taskbar_restack_wrapped", False):
-        _orig_bring_to_front = _X11Window.bring_to_front
+        _wrapped._taskbar_restack_wrapped = True
+        setattr(_X11Window, name, _wrapped)
 
-        def _bring_to_front(self, *args, **kwargs):
-            result = _orig_bring_to_front(self, *args, **kwargs)
-            hook_fn = getattr(type(self), "_taskbar_restack_hook", None)
-            if callable(hook_fn):
-                hook_fn(getattr(self, "qtile", None))
-            return result
-
-        _bring_to_front._taskbar_restack_wrapped = True
-        _X11Window.bring_to_front = _bring_to_front
-    if not getattr(_X11Window.unhide, "_taskbar_restack_wrapped", False):
-        _orig_unhide = _X11Window.unhide
-
-        def _unhide(self, *args, **kwargs):
-            result = _orig_unhide(self, *args, **kwargs)
-            hook_fn = getattr(type(self), "_taskbar_restack_hook", None)
-            if callable(hook_fn):
-                hook_fn(getattr(self, "qtile", None))
-            return result
-
-        _unhide._taskbar_restack_wrapped = True
-        _X11Window.unhide = _unhide
+    for _name in ("change_layer", "bring_to_front", "unhide"):
+        _wrap_restack_method(_name)
 
 
 _install_taskbar_restack_hooks()
@@ -2214,6 +2210,24 @@ def _show_desktop_key(qtile, screen):
     return ("screen", id(screen))
 
 
+def _show_desktop_record(qtile):
+    """Return the Win+D record, keeping it on the qtile object across reloads.
+
+    A reload re-executes this module (resetting the module-level dict) while
+    the minimized windows stay minimized, since QtileState does not unminimize
+    them. Living on the qtile object means the second Win+D still restores.
+    """
+    global _show_desktop
+    if qtile is None:
+        return _show_desktop
+    saved = getattr(qtile, "_show_desktop_record", None)
+    if isinstance(saved, dict):
+        _show_desktop = saved
+    else:
+        qtile._show_desktop_record = _show_desktop
+    return _show_desktop
+
+
 def _toggle_show_desktop(qtile, screen=None):
     if qtile is None:
         return
@@ -2226,10 +2240,16 @@ def _toggle_show_desktop(qtile, screen=None):
             screen = getattr(group, "screen", None)
     if group is None:
         return
+    records = _show_desktop_record(qtile)
     key = _show_desktop_key(qtile, screen) if screen is not None else group.name
-    record = _show_desktop.pop(key, None)
+    record = records.pop(key, None)
     if record is not None:
         prev_group, saved = record
+        if prev_group is not None:
+            # A reload rebuilt the groups; re-resolve the recorded one by name.
+            prev_group = (
+                _group_by_name(qtile, getattr(prev_group, "name", "")) or prev_group
+            )
         if (
             screen is not None
             and prev_group is not None
@@ -2275,7 +2295,7 @@ def _toggle_show_desktop(qtile, screen=None):
             win.minimized = True
         except Exception:
             logger.exception("Win+D minimize failed")
-    _show_desktop[key] = (group, saved)
+    records[key] = (group, saved)
 
 
 SHOW_DESKTOP_STRIP_WIDTH = 12
@@ -5028,6 +5048,8 @@ def _workspace_pair_self_test():
 
 
 def _show_desktop_self_test():
+    global _show_desktop
+
     class FakeWindow:
         def __init__(self, name, group, floating=False, wm_type="normal",
                      kept_above=False, width=400, height=300, hidden=False,
@@ -5215,6 +5237,17 @@ def _show_desktop_self_test():
         assert not wfs.place_calls, wfs.place_calls
         q.screens.remove(s_fs)
         q.screens.remove(s_ignore)
+
+        # The record lives on the qtile object: a reload resets the module
+        # dict but the second Win+D still restores the minimized windows.
+        set_cursor(2500, 500)
+        _toggle_show_desktop(q)
+        assert wr.minimized
+        assert q._show_desktop_record is _show_desktop
+        _show_desktop = {}  # simulated reload: fresh module dict
+        _toggle_show_desktop(q)
+        assert not wr.minimized
+        assert not q._show_desktop_record
     finally:
         _show_desktop.clear()
         if ws is not None and orig_query is not None:
@@ -5868,6 +5901,82 @@ def _desktop_layer_self_test():
     return True
 
 
+def _taskbar_stack_plan_self_test():
+    """Offline fake-layer assertions that taskbars stack over windows, under fullscreen."""
+    # QueryTree order is bottom -> top; layers are EWMH booleans from
+    # get_layering_information(), lowest layer first (libqtile's ordering).
+    bar, bar_b = 0x2000001, 0x2000002
+    normal, above, full, scratch = 0x3000001, 0x3000002, 0x3000003, 0x3000004
+    normal_layer = (False, False, True, False, False, False)
+    above_layer = (False, False, False, True, False, False)
+    full_layer = (False, False, False, False, True, False)
+    scratch_layer = (False, False, False, False, False, True)
+
+    # Nothing to move without a stack, a mapped bar or managed window layers.
+    assert _taskbar_stack_plan([], {bar}, {normal: normal_layer}) == []
+    assert _taskbar_stack_plan([bar, normal], set(), {normal: normal_layer}) == []
+    assert _taskbar_stack_plan([bar, normal], {bar}, None) == []
+    assert _taskbar_stack_plan([bar, normal], {bar}, {normal: None}) == []
+    # A bar not present in the X stack is ignored.
+    assert _taskbar_stack_plan([normal], {bar}, {normal: normal_layer}) == []
+
+    # Bar below normal/above windows moves above the topmost eligible one.
+    assert _taskbar_stack_plan(
+        [bar, normal, above], {bar}, {normal: normal_layer, above: above_layer}
+    ) == [(bar, "above", above)]
+    # Already above them: no action.
+    assert _taskbar_stack_plan(
+        [normal, above, bar], {bar}, {normal: normal_layer, above: above_layer}
+    ) == []
+    # Focused fullscreen/scratchpad are protected layers the bar stays below.
+    assert _taskbar_stack_plan(
+        [bar, normal, full], {bar}, {normal: normal_layer, full: full_layer}
+    ) == [(bar, "above", normal)]
+    assert _taskbar_stack_plan(
+        [normal, full, bar], {bar}, {normal: normal_layer, full: full_layer}
+    ) == [(bar, "above", normal)]
+    assert _taskbar_stack_plan(
+        [normal, bar, full], {bar}, {normal: normal_layer, full: full_layer}
+    ) == []
+    assert _taskbar_stack_plan(
+        [scratch, bar], {bar}, {scratch: scratch_layer}
+    ) == [(bar, "below", scratch)]
+    assert _taskbar_stack_plan(
+        [bar, scratch], {bar}, {scratch: scratch_layer}
+    ) == []
+    # Each mapped bar gets its own action; bars already high enough get none.
+    assert _taskbar_stack_plan(
+        [bar, bar_b, normal], {bar, bar_b}, {normal: normal_layer}
+    ) == [(bar, "above", normal), (bar_b, "above", normal)]
+    assert _taskbar_stack_plan(
+        [bar, normal, bar_b], {bar, bar_b}, {normal: normal_layer}
+    ) == [(bar, "above", normal)]
+
+    # Restack requests coalesce into one deferred run per burst.
+    global _restack_pending
+
+    class _FakeQtile:
+        def __init__(self):
+            self.calls = []
+
+        def call_later(self, delay, fn, *args):
+            self.calls.append((delay, fn, args))
+
+    _restack_pending = False
+    qtile = _FakeQtile()
+    _schedule_restack(qtile)
+    _schedule_restack(qtile)
+    assert len(qtile.calls) == 1 and qtile.calls[0][0] == 0, qtile.calls
+    delay, run, args = qtile.calls[0]
+    run(*args)  # _FakeQtile has no core, so the restack itself no-ops.
+    assert not _restack_pending
+    _schedule_restack(qtile)
+    assert len(qtile.calls) == 2, qtile.calls
+    qtile.calls[1][1]()
+    assert not _restack_pending
+    return True
+
+
 def _task_menu_self_test():
 
     """Offline assertions for taskbar menus opening upward across monitors."""
@@ -6178,6 +6287,7 @@ if __name__ == "__main__":
     _workspace_pair_self_test()
     _show_desktop_self_test()
     _desktop_layer_self_test()
+    _taskbar_stack_plan_self_test()
     _task_menu_self_test()
     _volume_battery_popup_self_test()
     _battery_flyout_self_test()
