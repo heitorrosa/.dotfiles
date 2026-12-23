@@ -91,6 +91,7 @@ except Exception:
 
 import ui.bar as ui_bar
 import ui.battery as ui_battery
+import ui.desktop as ui_desktop
 import ui.flyout as ui_flyout
 import ui.network as ui_network
 import ui.tray as ui_tray
@@ -109,6 +110,21 @@ from ui.bar import (
 )
 from ui.flyout import Flyout
 from ui.flyout import popup_is_active as _popup_is_active
+from ui.desktop import (
+    _desktop_screen,
+    _desktop_stack_plan,
+    _is_desktop,
+    _keep_wallpaper_mapped,
+    _lower_desktops,
+    _schedule_restack,
+    _setup_desktop_window,
+    _show_desktop_classes,
+    _show_desktop_ignored,
+    _show_desktop_key,
+    _show_desktop_popup,
+    _show_desktop_record,
+    _show_desktop_title,
+)
 from ui.geometry import menu_position
 from ui.volume import (
     CHECK_ICON,
@@ -291,6 +307,19 @@ _last_real = None
 _show_desktop = {}
 _power_menu = None
 _task_menu_popup = None
+
+
+def _get_desktops():
+    return _desktops
+
+
+def _get_show_desktop():
+    return _show_desktop
+
+
+def _set_show_desktop(record):
+    global _show_desktop
+    _show_desktop = record
 
 # Two persistent groups per logical workspace: "1"/"1b", ... "parsec"/"parsecb".
 # Each screen shows its pair member; switching a workspace binds both screens.
@@ -603,10 +632,6 @@ def _wm_type(win):
         return None
 
 
-def _is_desktop(win):
-    return win is not None and _wm_type(win) == "desktop"
-
-
 def _is_kept_above(win):
     try:
         return bool(getattr(win, "kept_above", False))
@@ -617,47 +642,6 @@ def _is_kept_above(win):
 def _real_window(qtile):
     win = qtile.current_window
     return win if win is not None and not _is_desktop(win) else None
-
-
-def _keep_wallpaper_mapped():
-    """Stand-in for the desktop window's hide(): never unmap the wallpaper."""
-
-
-def _setup_desktop_window(qtile, win):
-    """Track the desktop window and keep it mapped below every client.
-
-    Hiding a group hides its member windows, and an unmapped wallpaper shows
-    the black root window for a frame or two on every workspace switch (the
-    blink). The desktop window therefore stays mapped: Qtile still moves it to
-    the visible screen's group so stacking stays below all clients, but its
-    hide() is a no-op.
-    """
-    if win is None or _wm_type(win) != "desktop":
-        return
-    if win not in _desktops:
-        _desktops.append(win)
-    try:
-        win.can_steal_focus = False
-        win.keep_below(True)
-        win.move_to_bottom()
-        if getattr(win, "minimized", False):
-            win.minimized = False
-        if getattr(win, "hidden", False):
-            win.unhide()
-    except Exception:
-        logger.exception("desktop window setup failed")
-    if getattr(win, "_wallpaper_pinned", False):
-        return
-    try:
-        win.hide = _keep_wallpaper_mapped
-        win._wallpaper_pinned = True
-    except Exception:
-        logger.exception("desktop window pin failed")
-    if qtile is not None:
-        try:
-            qtile.call_later(0, _sync_desktops, qtile)
-        except Exception:
-            pass
 
 
 @hook.subscribe.group_window_add
@@ -1765,31 +1749,6 @@ def _virtual_geom(qtile):
     return (left, top, right - left, bottom - top)
 
 
-def _desktop_screen(qtile, win):
-    screens = list(getattr(qtile, "screens", []) or [])
-    if not screens:
-        return getattr(qtile, "current_screen", None)
-    try:
-        x, y, width, height = _virtual_geom(qtile) or _geom(win)
-    except Exception:
-        return getattr(qtile, "current_screen", None)
-    best = None
-    best_area = -1
-    for screen in screens:
-        try:
-            sx, sy = screen.x, screen.y
-            sw, sh = screen.width, screen.height
-        except Exception:
-            continue
-        overlap_x = max(0, min(x + width, sx + sw) - max(x, sx))
-        overlap_y = max(0, min(y + height, sy + sh) - max(y, sy))
-        area = overlap_x * overlap_y
-        if area > best_area:
-            best_area = area
-            best = screen
-    return best or getattr(qtile, "current_screen", None)
-
-
 def _sync_desktops(qtile):
     if qtile is None:
         return
@@ -1816,64 +1775,6 @@ def _sync_desktops(qtile):
         except Exception:
             logger.exception("desktop persistence across groups failed")
     _lower_desktops(qtile)
-
-
-def _desktop_stack_plan(stack, desktop_ids):
-    """Return (desktop_wid, sibling_wid) restacks that put desktops at the bottom.
-
-    ``stack`` is the root QueryTree order (bottom to top). Qtile's layer API only
-    reorders windows inside their own group, so a union desktop pinned on one
-    screen can stay above clients of the other screen's group; every desktop
-    with a non-desktop window below it is restacked below the lowest one.
-    """
-    desktops = {int(wid) for wid in desktop_ids}
-    stack = [int(wid) for wid in stack]
-    rest = [wid for wid in stack if wid not in desktops]
-    if not rest:
-        return []
-    bottom = rest[0]
-    actions = []
-    seen_window = False
-    for wid in stack:
-        if wid in desktops:
-            if seen_window:
-                actions.append((wid, bottom))
-        else:
-            seen_window = True
-    return actions
-
-
-def _lower_desktops(qtile, stack=None):
-    """Force every managed desktop below all other windows in the X stack."""
-    if qtile is None or not _desktops:
-        return
-    try:
-        if stack is None:
-            root = getattr(getattr(qtile, "core", None), "_root", None)
-            query_tree = getattr(root, "query_tree", None)
-            if not callable(query_tree):
-                return
-            stack = [int(wid) for wid in (query_tree() or ())]
-        if not stack:
-            return
-        windows_map = getattr(qtile, "windows_map", None) or {}
-        desktop_wids = []
-        for win in list(_desktops):
-            wid = getattr(getattr(win, "window", None), "wid", None)
-            if wid is None or int(wid) not in windows_map:
-                continue
-            desktop_wids.append(int(wid))
-        actions = _desktop_stack_plan(stack, desktop_wids)
-        if not actions:
-            return
-        import xcffib.xproto as xproto
-        for wid, sibling in actions:
-            xwindow = getattr(windows_map.get(wid), "window", None)
-            if xwindow is None:
-                continue
-            xwindow.configure(stackmode=xproto.StackMode.Below, sibling=sibling)
-    except Exception:
-        logger.debug("desktop lowering failed", exc_info=True)
 
 
 _TASKBAR_LAYER = (False, False, False, True, False, False)
@@ -1961,32 +1862,13 @@ def _taskbar_windows(qtile):
 _restack_pending = False
 
 
-def _schedule_restack(qtile):
-    """Coalesce a burst of restack requests into one deferred restack.
+def _get_restack_pending():
+    return _restack_pending
 
-    Focus changes and layer changes arrive in bursts (each mapped window can
-    request one), and every restack is a QueryTree plus one layering query per
-    window. A dirty flag plus one call_later(0) keeps it to one run per burst.
-    """
+
+def _set_restack_pending(pending):
     global _restack_pending
-    if qtile is None or _restack_pending:
-        return
-    _restack_pending = True
-
-    def _run_restack():
-        global _restack_pending
-        _restack_pending = False
-        _restack_taskbars(qtile)
-
-    call_later = getattr(qtile, "call_later", None)
-    if callable(call_later):
-        try:
-            call_later(0, _run_restack)
-            return
-        except Exception:
-            logger.debug("taskbar restack scheduling failed", exc_info=True)
-    _restack_pending = False
-    _restack_taskbars(qtile)
+    _restack_pending = pending
 
 
 def _restack_taskbars(qtile):
@@ -2094,47 +1976,6 @@ SHOW_DESKTOP_POPUP_TYPES = frozenset({
 })
 
 
-def _show_desktop_title(win):
-    name = getattr(win, "name", None)
-    if not name:
-        name = _window_info(win).get("name")
-    return str(name or "").strip()
-
-
-def _show_desktop_classes(win):
-    value = None
-    getter = getattr(win, "get_wm_class", None)
-    if callable(getter):
-        try:
-            value = getter()
-        except Exception:
-            value = None
-    if value is None:
-        value = getattr(win, "wm_class", None)
-    if isinstance(value, str):
-        value = (value,)
-    return tuple(
-        str(item).strip().lower() for item in (value or ()) if str(item).strip()
-    )
-
-
-def _show_desktop_ignored(win):
-    classes = _show_desktop_classes(win)
-    if any(cls in SHOW_DESKTOP_IGNORE_CLASSES for cls in classes):
-        return True
-    title = _show_desktop_title(win).lower()
-    return any(entry in title for entry in SHOW_DESKTOP_IGNORE_TITLES)
-
-
-def _show_desktop_popup(win):
-    """Topmost or override-redirect window with no titlebar (popup/OSD)."""
-    if getattr(win, "override_redirect", False):
-        return True
-    if _wm_type(win) in SHOW_DESKTOP_POPUP_TYPES:
-        return True
-    return _is_kept_above(win) and not _show_desktop_title(win)
-
-
 def _skip_show_desktop(win):
     if _is_desktop(win) or win.minimized:
         return True
@@ -2183,36 +2024,6 @@ def _cursor_screen(qtile):
         return screen
     group = getattr(qtile, "current_group", None)
     return getattr(group, "screen", None) if group is not None else None
-
-
-def _show_desktop_key(qtile, screen):
-    screens = list(getattr(qtile, "screens", None) or ())
-    try:
-        return ("screen", screens.index(screen))
-    except (ValueError, AttributeError):
-        pass
-    index = getattr(screen, "index", None)
-    if index is not None:
-        return ("screen", int(index))
-    return ("screen", id(screen))
-
-
-def _show_desktop_record(qtile):
-    """Return the Win+D record, keeping it on the qtile object across reloads.
-
-    A reload re-executes this module (resetting the module-level dict) while
-    the minimized windows stay minimized, since QtileState does not unminimize
-    them. Living on the qtile object means the second Win+D still restores.
-    """
-    global _show_desktop
-    if qtile is None:
-        return _show_desktop
-    saved = getattr(qtile, "_show_desktop_record", None)
-    if isinstance(saved, dict):
-        _show_desktop = saved
-    else:
-        qtile._show_desktop_record = _show_desktop
-    return _show_desktop
 
 
 def _toggle_show_desktop(qtile, screen=None):
@@ -2283,6 +2094,28 @@ def _toggle_show_desktop(qtile, screen=None):
         except Exception:
             logger.exception("Win+D minimize failed")
     records[key] = (group, saved)
+
+
+# The desktop-layer, Win+D and restack helpers live in ui/desktop.py; hand
+# them this config's state accessors, constants and the helpers they call, so
+# they never import config back.
+ui_desktop.configure(
+    _wm_type=_wm_type,
+    _window_info=_window_info,
+    _is_kept_above=_is_kept_above,
+    _virtual_geom=_virtual_geom,
+    _geom=_geom,
+    _get_desktops=_get_desktops,
+    _sync_desktops=_sync_desktops,
+    _restack_taskbars=_restack_taskbars,
+    _get_show_desktop=_get_show_desktop,
+    _set_show_desktop=_set_show_desktop,
+    _get_restack_pending=_get_restack_pending,
+    _set_restack_pending=_set_restack_pending,
+    SHOW_DESKTOP_IGNORE_CLASSES=SHOW_DESKTOP_IGNORE_CLASSES,
+    SHOW_DESKTOP_IGNORE_TITLES=SHOW_DESKTOP_IGNORE_TITLES,
+    SHOW_DESKTOP_POPUP_TYPES=SHOW_DESKTOP_POPUP_TYPES,
+)
 
 
 # The bar widgets live in ui/bar.py; hand them this config's palette and the
