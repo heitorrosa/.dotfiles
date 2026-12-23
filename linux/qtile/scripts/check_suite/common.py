@@ -18,6 +18,9 @@ DEPLOYED_CONFIG = Path.home() / ".config/qtile/config.py"
 CONFIG_SELFTEST = REPO / "tests/config_selftest.py"
 
 
+BAR_CONFIG = REPO / "ui/bar.py"
+
+
 PROCESS_NAMES = ("qtile", "picom", "dunst", "xsettingsd")
 
 

@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
-from .common import REPO
+from .common import BAR_CONFIG, REPO
 from .helpers import (
     _class_defaults,
     _class_method_source,
@@ -22,7 +22,9 @@ from .helpers import (
 from .logic import effective_hover_scale
 
 
-def bar_layout_problems(config_path=None, battery_path=None, network_path=None):
+def bar_layout_problems(
+    config_path=None, battery_path=None, network_path=None, bar_path=None
+):
     problems = []
     path = Path(config_path) if config_path else REPO / "config.py"
     source = _read_source(path)
@@ -30,6 +32,7 @@ def bar_layout_problems(config_path=None, battery_path=None, network_path=None):
         return [f"cannot read config.py: {path}"]
     source = _combined_source(
         source,
+        _read_ui_source("bar.py", bar_path),
         _read_ui_source("battery.py", battery_path),
         _read_ui_source("network.py", network_path),
     )
@@ -156,7 +159,9 @@ def bar_layout_problems(config_path=None, battery_path=None, network_path=None):
     return problems
 
 
-def bar_poll_problems(config_path=None, battery_path=None, network_path=None):
+def bar_poll_problems(
+    config_path=None, battery_path=None, network_path=None, bar_path=None
+):
     """Validate event-driven FloatingPillBar auto-hide and lower-rate bar widgets."""
     path = Path(config_path) if config_path else REPO / "config.py"
     source = _read_source(path)
@@ -164,6 +169,7 @@ def bar_poll_problems(config_path=None, battery_path=None, network_path=None):
         return [f"cannot read config.py: {path}"]
     source = _combined_source(
         source,
+        _read_ui_source("bar.py", bar_path),
         _read_ui_source("battery.py", battery_path),
         _read_ui_source("network.py", network_path),
     )
@@ -779,10 +785,10 @@ def pill_shape_cover_problems():
 
 def pill_geometry_config_problems(config_path=None):
     problems = []
-    path = Path(config_path) if config_path else REPO / "config.py"
+    path = Path(config_path) if config_path else BAR_CONFIG
     source = _read_source(path)
     if source is None:
-        return [f"cannot read config.py: {path}"]
+        return [f"cannot read bar config: {path}"]
     defaults = _class_defaults(source, "FloatingPillBar", attr_name="EXTRA_DEFAULTS")
     if not defaults:
         problems.append("FloatingPillBar missing EXTRA_DEFAULTS geometry defaults")
@@ -820,7 +826,7 @@ def pill_geometry_config_problems(config_path=None):
 
 def config_hover_scale_problems(config_path=None, dock_path=None):
     problems = []
-    cpath = Path(config_path) if config_path else REPO / "config.py"
+    cpath = Path(config_path) if config_path else BAR_CONFIG
     dpath = Path(dock_path) if dock_path else REPO / "dock.py"
     dock_src = _read_source(dpath)
     defaults = {}
@@ -967,12 +973,13 @@ def hover_falloff_problems(dock_path=None):
     return problems
 
 
-def fullscreen_layout_problems(config_path=None):
+def fullscreen_layout_problems(config_path=None, bar_path=None):
     """T76: fullscreen frees its tiling slot and only focus hides the bar."""
     path = Path(config_path) if config_path else REPO / "config.py"
     source = _read_source(path)
     if source is None:
         return [f"cannot read config.py: {path}"]
+    source = _combined_source(source, _read_ui_source("bar.py", bar_path))
     problems = []
     detach = _source_function(source, "_detach_fullscreen_from_layout")
     if not detach:

@@ -4,7 +4,13 @@ import re
 from pathlib import Path
 
 from .common import CONFIG_SELFTEST, REPO
-from .helpers import _class_method_source, _read_source, _source_function
+from .helpers import (
+    _class_method_source,
+    _combined_source,
+    _read_source,
+    _read_ui_source,
+    _source_function,
+)
 from .logic import active_monitor_union
 
 
@@ -108,12 +114,13 @@ def visual_smoke_preview_problems(script_path=None):
     return problems
 
 
-def show_desktop_problems(config_path=None):
+def show_desktop_problems(config_path=None, bar_path=None):
     """T76d: per-monitor Win+D restore and 12px screen-edge show-desktop strip."""
     path = Path(config_path) if config_path else REPO / "config.py"
     source = _read_source(path)
     if source is None:
         return [f"cannot read config.py: {path}"]
+    source = _combined_source(source, _read_ui_source("bar.py", bar_path))
     problems = []
     toggle = _source_function(source, "_toggle_show_desktop")
     if not toggle:

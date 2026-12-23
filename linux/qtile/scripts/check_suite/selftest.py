@@ -24,7 +24,7 @@ from .bar import (
     pill_shape_cover_problems,
 )
 from .behavior import behavior_alt_tab
-from .common import REPO, Report
+from .common import BAR_CONFIG, REPO, Report
 from .desktop import (
     desktop_geometry_problems,
     display_session_problems,
@@ -188,7 +188,7 @@ def run_self_test():
             r_hidden.checks[-1]["status"] == "PASS"
             and "auto-hidden bar" in r_hidden.checks[-1]["detail"],
         )
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         disabled_cfg = Path(td) / "config-no-autohide.py"
         disabled_cfg.write_text(
             cfg_src.replace('("auto_hide", True,', '("auto_hide", False,'),
@@ -603,7 +603,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
     )
     expect("pill hidden draw wrap passes", pill_hidden_draw_problems() == [])
     with tempfile.TemporaryDirectory() as td:
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         bad_clock = Path(td) / "config-clock-fast.py"
         bad_clock.write_text(
             cfg_src.replace(
@@ -639,7 +639,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             ),
         )
     with tempfile.TemporaryDirectory() as td:
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         mutated = cfg_src.replace(
             "class FloatingPillBar(bar.Bar):",
             "class FloatingPillBar(object):",
@@ -649,7 +649,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         )
         bad_cfg = Path(td) / "config.py"
         bad_cfg.write_text(mutated, encoding="utf-8")
-        prob = bar_layout_problems(bad_cfg)
+        prob = bar_layout_problems(bar_path=bad_cfg)
         expect(
             "bad bar pill/workspaces-left layout fails",
             any("FloatingPillBar" in p for p in prob)
@@ -657,7 +657,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         )
 
     with tempfile.TemporaryDirectory() as td:
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         mutated = cfg_src.replace(
             "        _status_notifier(),\n        _volume_widget(),\n        _battery(),\n        clock,\n",
             "        clock,\n        _status_notifier(),\n        _volume_widget(),\n        _battery(),\n",
@@ -673,7 +673,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         )
 
     with tempfile.TemporaryDirectory() as td:
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         # nm-tray owns the network applet now; re-adding the built-in widget
         # must be the mutation that fails.
         mutated = cfg_src.replace(
@@ -695,7 +695,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         widget_popup_problems() == [],
     )
     with tempfile.TemporaryDirectory() as td:
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         mutated = cfg_src.replace(
             "        padding=6,\n        update_interval=60,\n    )",
             "        padding=6,\n        update_interval=60,\n"
@@ -737,7 +737,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         )
 
     with tempfile.TemporaryDirectory() as td:
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         mutated = cfg_src.replace(
             "return TrayStatusNotifier(",
             "return extra.StatusNotifier(",
@@ -850,7 +850,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         "; ".join(overflow[:2]),
     )
     with tempfile.TemporaryDirectory() as td:
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         mutated = cfg_src.replace(
             "max_visible=TRAY_MAX_VISIBLE,",
             "",
@@ -908,7 +908,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         "; ".join(shape_problems[:2]),
     )
     pill_defaults = _class_defaults(
-        (REPO / "config.py").read_text(encoding="utf-8"),
+        BAR_CONFIG.read_text(encoding="utf-8"),
         "FloatingPillBar",
         attr_name="EXTRA_DEFAULTS",
     )
@@ -1011,7 +1011,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         and abs(effective_hover_scale(1.0, 0.0) - 1.0) < 1e-9,
     )
     with tempfile.TemporaryDirectory() as td:
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         bad_hover_cfg = Path(td) / "config.py"
         bad_hover_cfg.write_text(
             cfg_src.replace(
@@ -1697,7 +1697,7 @@ exit 0
         )
         bad_width = Path(td) / "config-strip-width.py"
         bad_width.write_text(
-            cfg_src.replace(
+            BAR_CONFIG.read_text(encoding="utf-8").replace(
                 "SHOW_DESKTOP_STRIP_WIDTH = 12",
                 "SHOW_DESKTOP_STRIP_WIDTH = 24",
                 1,
@@ -1708,7 +1708,7 @@ exit 0
             "show-desktop strip width 24 fails 12px parity",
             any(
                 "12px" in p
-                for p in show_desktop_problems(bad_width)
+                for p in show_desktop_problems(bar_path=bad_width)
             ),
         )
         bad_prev = Path(td) / "config-win-d-no-prev-group.py"
@@ -1725,7 +1725,7 @@ exit 0
         )
         bad_strip = Path(td) / "config-no-strip-in-bar.py"
         bad_strip.write_text(
-            cfg_src.replace("        _show_desktop_strip(),\n", "", 1),
+            BAR_CONFIG.read_text(encoding="utf-8").replace("        _show_desktop_strip(),\n", "", 1),
             encoding="utf-8",
         )
         expect(
@@ -1737,7 +1737,7 @@ exit 0
         )
         bad_edge = Path(td) / "config-strip-no-edge.py"
         bad_edge.write_text(
-            cfg_src.replace(
+            BAR_CONFIG.read_text(encoding="utf-8").replace(
                 "edge_widgets = widgets[i_trail + 1:]",
                 "edge_widgets = []",
                 1,
@@ -2057,7 +2057,7 @@ exit 0
 
     expect("current per-bar TaskList fallback passes", tasklist_fallback_problems() == [])
     with tempfile.TemporaryDirectory() as td:
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         bad_fallback = Path(td) / "config-dock-active.py"
         bad_fallback.write_text(
             cfg_src.replace(
@@ -2330,7 +2330,7 @@ exit 0
         )
         any_win = Path(td) / "config-bar-any-fullscreen.py"
         any_win.write_text(
-            cfg_src.replace(
+            BAR_CONFIG.read_text(encoding="utf-8").replace(
                 '        win = getattr(group, "current_window", None)\n'
                 '        return bool(getattr(win, "fullscreen", False))',
                 "        return any(\n"
