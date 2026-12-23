@@ -30,6 +30,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO = SCRIPT_DIR.parent
 DEPLOYED_CONFIG = Path.home() / ".config/qtile/config.py"
 CONFIG_SELFTEST = REPO / "tests/config_selftest.py"
+BAR_CONFIG = REPO / "ui/bar.py"
 
 PROCESS_NAMES = ("qtile", "picom", "dunst", "xsettingsd")
 WORKSPACE_BASES = tuple(str(i) for i in range(1, 10)) + ("parsec",)
@@ -1274,10 +1275,10 @@ def stale_config_problem(checked, deployed):
 
 def config_bar_auto_hide(config_path=None, deployed_path=None):
     """Return (enabled, problems) for T15 FloatingPillBar auto-hide default."""
-    path = Path(config_path) if config_path else REPO / "config.py"
+    path = Path(config_path) if config_path else BAR_CONFIG
     source = _read_source(path)
     if source is None:
-        return False, [f"cannot read config.py: {path}"]
+        return False, [f"cannot read bar config: {path}"]
     defaults = _class_defaults(source, "FloatingPillBar", attr_name="EXTRA_DEFAULTS")
     enabled = defaults.get("auto_hide") is True
     feature_problems = []
@@ -1304,7 +1305,9 @@ def _bash_array_values(source, name):
     return re.findall(r'"([^"]+)"', match.group(1))
 
 
-def bar_layout_problems(config_path=None, battery_path=None, network_path=None):
+def bar_layout_problems(
+    config_path=None, battery_path=None, network_path=None, bar_path=None
+):
     problems = []
     path = Path(config_path) if config_path else REPO / "config.py"
     source = _read_source(path)
@@ -1312,6 +1315,7 @@ def bar_layout_problems(config_path=None, battery_path=None, network_path=None):
         return [f"cannot read config.py: {path}"]
     source = _combined_source(
         source,
+        _read_ui_source("bar.py", bar_path),
         _read_ui_source("battery.py", battery_path),
         _read_ui_source("network.py", network_path),
     )
@@ -1446,7 +1450,9 @@ def _numeric_call_value(source, name):
     return float(match.group(1)) if match else None
 
 
-def bar_poll_problems(config_path=None, battery_path=None, network_path=None):
+def bar_poll_problems(
+    config_path=None, battery_path=None, network_path=None, bar_path=None
+):
     """Validate event-driven FloatingPillBar auto-hide and lower-rate bar widgets."""
     path = Path(config_path) if config_path else REPO / "config.py"
     source = _read_source(path)
@@ -1454,6 +1460,7 @@ def bar_poll_problems(config_path=None, battery_path=None, network_path=None):
         return [f"cannot read config.py: {path}"]
     source = _combined_source(
         source,
+        _read_ui_source("bar.py", bar_path),
         _read_ui_source("battery.py", battery_path),
         _read_ui_source("network.py", network_path),
     )
@@ -1873,14 +1880,16 @@ def pill_hidden_draw_problems(config_path=None):
     return problems
 
 
-def tray_filter_problems(config_path=None, tray_path=None):
+def tray_filter_problems(config_path=None, tray_path=None, bar_path=None):
     """Static checks for T91 per-SNI hide filter (no overflow menu)."""
     problems = []
     path = Path(config_path) if config_path else REPO / "config.py"
     source = _read_source(path)
     if source is None:
         return [f"cannot read config.py: {path}"]
-    source = _combined_source(source, _read_ui_source("tray.py", tray_path))
+    source = _combined_source(
+        source, _read_ui_source("tray.py", tray_path), _read_ui_source("bar.py", bar_path)
+    )
     patterns = _literal_assignment(source, "TRAY_HIDE_PATTERNS")
     if not isinstance(patterns, (tuple, list)) or not patterns:
         problems.append("config.py missing TRAY_HIDE_PATTERNS hide list")
@@ -2307,14 +2316,16 @@ def tray_focus_problems(config_path=None, tray_path=None):
     return problems
 
 
-def tray_overflow_problems(config_path=None, tray_path=None):
+def tray_overflow_problems(config_path=None, tray_path=None, bar_path=None):
     """T87: capped tray, overflow popup, persisted order and press/release reorder."""
     problems = []
     path = Path(config_path) if config_path else REPO / "config.py"
     source = _read_source(path)
     if source is None:
         return [f"cannot read config.py: {path}"]
-    source = _combined_source(source, _read_ui_source("tray.py", tray_path))
+    source = _combined_source(
+        source, _read_ui_source("tray.py", tray_path), _read_ui_source("bar.py", bar_path)
+    )
     cap = _literal_assignment(source, "TRAY_MAX_VISIBLE")
     if not isinstance(cap, int) or cap < 1:
         problems.append("config.py missing TRAY_MAX_VISIBLE int cap")
@@ -2488,7 +2499,9 @@ def tray_overflow_problems(config_path=None, tray_path=None):
     return problems
 
 
-def widget_popup_problems(config_path=None, network_path=None, battery_path=None):
+def widget_popup_problems(
+    config_path=None, network_path=None, battery_path=None, bar_path=None
+):
     """T26: bar widgets must not open click popups we own."""
     problems = []
     path = Path(config_path) if config_path else REPO / "config.py"
@@ -2497,6 +2510,7 @@ def widget_popup_problems(config_path=None, network_path=None, battery_path=None
         return [f"cannot read config.py: {path}"]
     source = _combined_source(
         source,
+        _read_ui_source("bar.py", bar_path),
         _read_ui_source("network.py", network_path),
         _read_ui_source("battery.py", battery_path),
     )
@@ -3525,10 +3539,10 @@ def pill_shape_cover_problems():
 
 def pill_geometry_config_problems(config_path=None):
     problems = []
-    path = Path(config_path) if config_path else REPO / "config.py"
+    path = Path(config_path) if config_path else BAR_CONFIG
     source = _read_source(path)
     if source is None:
-        return [f"cannot read config.py: {path}"]
+        return [f"cannot read bar config: {path}"]
     defaults = _class_defaults(source, "FloatingPillBar", attr_name="EXTRA_DEFAULTS")
     if not defaults:
         problems.append("FloatingPillBar missing EXTRA_DEFAULTS geometry defaults")
@@ -3566,7 +3580,7 @@ def pill_geometry_config_problems(config_path=None):
 
 def config_hover_scale_problems(config_path=None, dock_path=None):
     problems = []
-    cpath = Path(config_path) if config_path else REPO / "config.py"
+    cpath = Path(config_path) if config_path else BAR_CONFIG
     dpath = Path(dock_path) if dock_path else REPO / "dock.py"
     dock_src = _read_source(dpath)
     defaults = {}
@@ -4006,12 +4020,13 @@ def cursor_monitor_alt_tab_problems(
 
 
 def workspace_pair_problems(
-    config_path=None, switcher_path=None, workspaces_path=None
+    config_path=None, switcher_path=None, workspaces_path=None, bar_path=None
 ):
     """T80: paired persistent workspace groups and safe switching/move bindings."""
     cfg = _read_source(Path(config_path) if config_path else REPO / "config.py")
     if cfg is None:
         return [f"cannot read config.py: {config_path or REPO / 'config.py'}"]
+    cfg = _combined_source(cfg, _read_ui_source("bar.py", bar_path))
     problems = []
     for token, label in (
         ("WORKSPACE_BASES =", "WORKSPACE_BASES"),
@@ -4156,12 +4171,13 @@ def workspace_pair_problems(
     return problems
 
 
-def show_desktop_problems(config_path=None):
+def show_desktop_problems(config_path=None, bar_path=None):
     """T76d: per-monitor Win+D restore and 12px screen-edge show-desktop strip."""
     path = Path(config_path) if config_path else REPO / "config.py"
     source = _read_source(path)
     if source is None:
         return [f"cannot read config.py: {path}"]
+    source = _combined_source(source, _read_ui_source("bar.py", bar_path))
     problems = []
     toggle = _source_function(source, "_toggle_show_desktop")
     if not toggle:
@@ -4567,12 +4583,13 @@ def preview_strip_behavior_problems(dock_path=None):
     return []
 
 
-def tasklist_fallback_problems(config_path=None):
+def tasklist_fallback_problems(config_path=None, bar_path=None):
     """T57: TaskList fallback is per-bar dock presence, not global state."""
     path = Path(config_path) if config_path else REPO / "config.py"
     source = _read_source(path)
     if source is None:
         return [f"cannot read config.py: {path}"]
+    source = _combined_source(source, _read_ui_source("bar.py", bar_path))
     problems = []
     if "_DOCK_ACTIVE" in source:
         problems.append("config.py still uses global _DOCK_ACTIVE fallback state")
@@ -4597,12 +4614,13 @@ def tasklist_fallback_problems(config_path=None):
     return problems
 
 
-def taskbar_stacking_problems(config_path=None):
+def taskbar_stacking_problems(config_path=None, bar_path=None):
     """T78b: taskbar/dock windows restack above normal/floating windows."""
     path = Path(config_path) if config_path else REPO / "config.py"
     source = _read_source(path)
     if source is None:
         return [f"cannot read config.py: {path}"]
+    source = _combined_source(source, _read_ui_source("bar.py", bar_path))
     problems = []
     plan = _source_function(source, "_taskbar_stack_plan")
     if plan is None:
@@ -7515,12 +7533,13 @@ def workspace_switch_independence_problems(config_path=None):
     return problems
 
 
-def fullscreen_layout_problems(config_path=None):
+def fullscreen_layout_problems(config_path=None, bar_path=None):
     """T76: fullscreen frees its tiling slot and only focus hides the bar."""
     path = Path(config_path) if config_path else REPO / "config.py"
     source = _read_source(path)
     if source is None:
         return [f"cannot read config.py: {path}"]
+    source = _combined_source(source, _read_ui_source("bar.py", bar_path))
     problems = []
     detach = _source_function(source, "_detach_fullscreen_from_layout")
     if not detach:
@@ -7636,7 +7655,7 @@ def run_self_test():
             r_hidden.checks[-1]["status"] == "PASS"
             and "auto-hidden bar" in r_hidden.checks[-1]["detail"],
         )
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         disabled_cfg = Path(td) / "config-no-autohide.py"
         disabled_cfg.write_text(
             cfg_src.replace('("auto_hide", True,', '("auto_hide", False,'),
@@ -8051,7 +8070,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
     )
     expect("pill hidden draw wrap passes", pill_hidden_draw_problems() == [])
     with tempfile.TemporaryDirectory() as td:
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         bad_clock = Path(td) / "config-clock-fast.py"
         bad_clock.write_text(
             cfg_src.replace(
@@ -8087,7 +8106,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             ),
         )
     with tempfile.TemporaryDirectory() as td:
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         mutated = cfg_src.replace(
             "class FloatingPillBar(bar.Bar):",
             "class FloatingPillBar(object):",
@@ -8097,7 +8116,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         )
         bad_cfg = Path(td) / "config.py"
         bad_cfg.write_text(mutated, encoding="utf-8")
-        prob = bar_layout_problems(bad_cfg)
+        prob = bar_layout_problems(bar_path=bad_cfg)
         expect(
             "bad bar pill/workspaces-left layout fails",
             any("FloatingPillBar" in p for p in prob)
@@ -8105,7 +8124,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         )
 
     with tempfile.TemporaryDirectory() as td:
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         mutated = cfg_src.replace(
             "        _status_notifier(),\n        _volume_widget(),\n        _battery(),\n        clock,\n",
             "        clock,\n        _status_notifier(),\n        _volume_widget(),\n        _battery(),\n",
@@ -8121,7 +8140,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         )
 
     with tempfile.TemporaryDirectory() as td:
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         # nm-tray owns the network applet now; re-adding the built-in widget
         # must be the mutation that fails.
         mutated = cfg_src.replace(
@@ -8143,7 +8162,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         widget_popup_problems() == [],
     )
     with tempfile.TemporaryDirectory() as td:
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         mutated = cfg_src.replace(
             "        padding=6,\n        update_interval=60,\n    )",
             "        padding=6,\n        update_interval=60,\n"
@@ -8185,7 +8204,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         )
 
     with tempfile.TemporaryDirectory() as td:
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         mutated = cfg_src.replace(
             "return TrayStatusNotifier(",
             "return extra.StatusNotifier(",
@@ -8298,7 +8317,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         "; ".join(overflow[:2]),
     )
     with tempfile.TemporaryDirectory() as td:
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         mutated = cfg_src.replace(
             "max_visible=TRAY_MAX_VISIBLE,",
             "",
@@ -8356,7 +8375,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         "; ".join(shape_problems[:2]),
     )
     pill_defaults = _class_defaults(
-        (REPO / "config.py").read_text(encoding="utf-8"),
+        BAR_CONFIG.read_text(encoding="utf-8"),
         "FloatingPillBar",
         attr_name="EXTRA_DEFAULTS",
     )
@@ -8459,7 +8478,7 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
         and abs(effective_hover_scale(1.0, 0.0) - 1.0) < 1e-9,
     )
     with tempfile.TemporaryDirectory() as td:
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         bad_hover_cfg = Path(td) / "config.py"
         bad_hover_cfg.write_text(
             cfg_src.replace(
@@ -9145,7 +9164,7 @@ exit 0
         )
         bad_width = Path(td) / "config-strip-width.py"
         bad_width.write_text(
-            cfg_src.replace(
+            BAR_CONFIG.read_text(encoding="utf-8").replace(
                 "SHOW_DESKTOP_STRIP_WIDTH = 12",
                 "SHOW_DESKTOP_STRIP_WIDTH = 24",
                 1,
@@ -9156,7 +9175,7 @@ exit 0
             "show-desktop strip width 24 fails 12px parity",
             any(
                 "12px" in p
-                for p in show_desktop_problems(bad_width)
+                for p in show_desktop_problems(bar_path=bad_width)
             ),
         )
         bad_prev = Path(td) / "config-win-d-no-prev-group.py"
@@ -9173,7 +9192,7 @@ exit 0
         )
         bad_strip = Path(td) / "config-no-strip-in-bar.py"
         bad_strip.write_text(
-            cfg_src.replace("        _show_desktop_strip(),\n", "", 1),
+            BAR_CONFIG.read_text(encoding="utf-8").replace("        _show_desktop_strip(),\n", "", 1),
             encoding="utf-8",
         )
         expect(
@@ -9185,7 +9204,7 @@ exit 0
         )
         bad_edge = Path(td) / "config-strip-no-edge.py"
         bad_edge.write_text(
-            cfg_src.replace(
+            BAR_CONFIG.read_text(encoding="utf-8").replace(
                 "edge_widgets = widgets[i_trail + 1:]",
                 "edge_widgets = []",
                 1,
@@ -9505,7 +9524,7 @@ exit 0
 
     expect("current per-bar TaskList fallback passes", tasklist_fallback_problems() == [])
     with tempfile.TemporaryDirectory() as td:
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
+        cfg_src = BAR_CONFIG.read_text(encoding="utf-8")
         bad_fallback = Path(td) / "config-dock-active.py"
         bad_fallback.write_text(
             cfg_src.replace(
@@ -9778,7 +9797,7 @@ exit 0
         )
         any_win = Path(td) / "config-bar-any-fullscreen.py"
         any_win.write_text(
-            cfg_src.replace(
+            BAR_CONFIG.read_text(encoding="utf-8").replace(
                 '        win = getattr(group, "current_window", None)\n'
                 '        return bool(getattr(win, "fullscreen", False))',
                 "        return any(\n"
