@@ -24,6 +24,7 @@ Mapping (repo -> $HOME):
   screen_ruler.py              -> ~/.config/qtile/screen_ruler.py
   ui/                          -> ~/.config/qtile/ui/
   scripts/                     -> ~/.config/qtile/scripts/
+  configs/wallust/             -> ~/.config/qtile/configs/wallust/
   configs/picom/               -> ~/.config/picom/
   configs/dunst/               -> ~/.config/dunst/
   configs/kitty/               -> ~/.config/kitty/
@@ -64,7 +65,12 @@ fi
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 : "${HOME:?HOME must be set}"
-STAMP="$(date +%Y%m%d-%H%M%S)"
+if [ ! -f "$REPO/config.py" ] || [ ! -d "$REPO/configs" ]; then
+  echo "deploy: $REPO is not a repo checkout (missing config.py or configs/)." >&2
+  echo "deploy: this looks like the deployed tree; run the copy from your checkout." >&2
+  exit 1
+fi
+STAMP="$(date +%Y%m%d-%H%M%S-%N)"
 BACKUP_ROOT="$HOME/.config/qtile-backups/$STAMP"
 
 # Directory entries are copied recursively, so scripts/ and mapped configs/
@@ -84,6 +90,7 @@ SOURCES=(
   "screen_ruler.py"
   "ui"
   "scripts"
+  "configs/wallust"
   "configs/picom"
   "configs/dunst"
   "configs/kitty"
@@ -113,6 +120,7 @@ TARGETS=(
   ".config/qtile/screen_ruler.py"
   ".config/qtile/ui"
   ".config/qtile/scripts"
+  ".config/qtile/configs/wallust"
   ".config/picom"
   ".config/dunst"
   ".config/kitty"
@@ -152,6 +160,10 @@ backup_and_copy() {
     fi
   fi
   if [ "$MODE" = "apply" ]; then
+    # Record every deployed target so rollback can remove files this deploy
+    # added (targets with no backup entry did not exist before).
+    mkdir -p "$BACKUP_ROOT"
+    printf '%s\n' "$dst_rel" >>"$BACKUP_ROOT/targets"
     mkdir -p "$(dirname "$dst")"
     cp -a "$src" "$dst"
     echo "copy:   $src -> $dst_rel"
@@ -181,6 +193,12 @@ for i in "${!SOURCES[@]}"; do
     # Skip transient Python bytecode caches if present in the working tree.
     while IFS= read -r -d '' f; do
       rel="${f#"$src"/}"
+      # deploy.sh never deploys itself: the running copy must not be replaced,
+      # and a deployed copy cannot resolve the repo's configs/ anyway.
+      if [ "$src_rel" = "scripts" ] && [ "$rel" = "deploy.sh" ]; then
+        echo "skip:   scripts/deploy.sh (deployer is not deployed)"
+        continue
+      fi
       backup_and_copy "$f" "$dst_rel/$rel"
     done < <(find "$src" -type f ! -path '*/__pycache__/*' ! -name '*.pyc' -print0 | sort -z)
   else
