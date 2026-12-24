@@ -2,7 +2,6 @@
 thunar file manager handling, MRU Alt+Tab, Win+D and standalone startup.
 """
 
-import math
 import os
 import re
 import shutil
@@ -11,28 +10,11 @@ import sys
 import tempfile
 from types import SimpleNamespace
 
-import cairocffi
-
-try:  # XShape is only used to confine picom's blur to the pill
-    import xcffib
-    import xcffib.shape
-    import xcffib.xproto as xcffib_xproto
-except Exception:  # pragma: no cover - xcffib ships with the X11 backend
-    xcffib = None
-    xcffib_xproto = None
-
-from libqtile import bar, hook, layout, widget
+from libqtile import bar, hook, layout
 from libqtile.config import Click, Drag, Group, Key, KeyChord, Match, Screen
 from libqtile.lazy import lazy
 from libqtile.layout.floating import Floating
 from libqtile.log_utils import logger
-from libqtile.widget import base as widget_base
-from libqtile.widget.tasklist import TaskList as _TaskList
-
-try:
-    from qtile_extras import widget as extra
-except Exception:  # qtile-extras is optional; core widgets still work
-    extra = None
 
 try:
     from qtile_extras.popup.menu import PopupMenu, PopupMenuItem
@@ -50,11 +32,6 @@ except Exception:
     PopupGridLayout = None
     PopupSlider = None
     PopupText = None
-
-try:
-    from xdg.IconTheme import getIconPath
-except Exception:
-    getIconPath = None
 
 _CONFIG_DIR = (
     os.path.dirname(os.path.abspath(__file__))
@@ -115,16 +92,13 @@ from ui.bar import (
     widget_defaults,
 )
 from ui.flyout import Flyout
-from ui.flyout import popup_is_active as _popup_is_active
 from ui.desktop import (
     _desktop_screen,
     _desktop_stack_plan,
     _is_desktop,
-    _keep_wallpaper_mapped,
     _lower_desktops,
     _schedule_restack,
     _setup_desktop_window,
-    _show_desktop_classes,
     _show_desktop_ignored,
     _show_desktop_key,
     _show_desktop_popup,
@@ -132,16 +106,10 @@ from ui.desktop import (
     _show_desktop_title,
 )
 from ui.drag import (
-    _drag_contains,
     _drag_pointer_screen,
-    _drag_same_screen,
-    _drag_screen_of,
     _drag_set_position_floating,
     _drag_set_size_floating,
-    _drag_size_of,
-    _drag_split_extent,
     _drag_start_size,
-    _drag_tiled_swap_allowed,
 )
 from ui.geometry import menu_position
 from ui.volume import (
@@ -172,8 +140,6 @@ from ui.volume import (
 from ui.tray import (
     TRAY_HIDE_PATTERNS,
     TrayStatusNotifier,
-    TrayStatusNotifierBase,
-    _split_tray_items,
     _tray_item_hidden,
 )
 from ui.battery import (
@@ -181,7 +147,6 @@ from ui.battery import (
     BATTERY_PROGRESS_CELLS,
     BATTERY_ROW_HEIGHT,
     BatteryFlyout,
-    PALETTE,
     POWER_SUPPLY_ROOT,
     SysBattery,
     _apply_power_mode,
@@ -220,7 +185,6 @@ from ui.network import (
     NETWORK_POPUP_WIDTH,
     NETWORK_ROW_HEIGHT,
     NetworkFlyout,
-    PALETTE,
     SysNetwork,
     _apply_network_action,
     _connection_editor_available,
@@ -375,69 +339,27 @@ Flyout.STYLE = {
     "above": SEL,
 }
 
-if switcher is not None:
-    switcher.configure(palette=WALLPAPER_PALETTE, loaded=WALLPAPER_THEME_LOADED)
-if osd is not None:
-    osd.configure(palette=WALLPAPER_PALETTE, loaded=WALLPAPER_THEME_LOADED)
-if mouse_spotlight is not None:
-    mouse_spotlight.configure(palette=WALLPAPER_PALETTE, loaded=WALLPAPER_THEME_LOADED)
-if screen_ruler is not None:
-    screen_ruler.configure(palette=WALLPAPER_PALETTE, loaded=WALLPAPER_THEME_LOADED)
-ui_previews.configure(palette=WALLPAPER_PALETTE, loaded=WALLPAPER_THEME_LOADED)
-ui_dock_draw.configure(palette=WALLPAPER_PALETTE, loaded=WALLPAPER_THEME_LOADED)
-if ui_dock_widget is not None:
-    ui_dock_widget.configure(palette=WALLPAPER_PALETTE, loaded=WALLPAPER_THEME_LOADED)
+_PALETTE_DEFAULTS = dict(
+    FONT=FONT, FG=FG, FG_DIM=FG_DIM, FG_MUTED=FG_MUTED,
+    ACCENT=ACCENT, BAR_BG=BAR_BG, PILL_BG=PILL_BG, SEL=SEL,
+    HOVER=HOVER, HAIR=HAIR, BORDER=BORDER, DANGER=DANGER,
+    CURSOR=CURSOR, TRANSPARENT=TRANSPARENT, ANSI_COLORS=ANSI_COLORS,
+)
+
+for _module in (
+    switcher, osd, mouse_spotlight, screen_ruler,
+    ui_previews, ui_dock_draw, ui_dock_widget,
+):
+    if _module is not None:
+        _module.configure(palette=WALLPAPER_PALETTE, loaded=WALLPAPER_THEME_LOADED)
 
 # Extracted ui modules carry rice-palette defaults; config is the source of truth.
-ui_tray.PALETTE.update(
-    FONT=FONT, FG=FG, FG_DIM=FG_DIM, FG_MUTED=FG_MUTED,
-    ACCENT=ACCENT, BG=BAR_BG, BAR_BG=BAR_BG, PILL_BG=PILL_BG, SEL=SEL,
-    HOVER=HOVER, HAIR=HAIR, BORDER=BORDER, DANGER=DANGER,
-    CURSOR=CURSOR, TRANSPARENT=TRANSPARENT, ANSI_COLORS=ANSI_COLORS,
-)
-ui_battery.PALETTE.update(
-    FONT=FONT, FG=FG, FG_DIM=FG_DIM, FG_MUTED=FG_MUTED,
-    ACCENT=ACCENT, BG=BAR_BG, BAR_BG=BAR_BG, PILL_BG=PILL_BG, SEL=SEL,
-    HOVER=HOVER, HAIR=HAIR, BORDER=BORDER, DANGER=DANGER,
-    CURSOR=CURSOR, TRANSPARENT=TRANSPARENT, ANSI_COLORS=ANSI_COLORS,
-)
-ui_network.PALETTE.update(
-    FONT=FONT, FG=FG, FG_DIM=FG_DIM, FG_MUTED=FG_MUTED,
-    ACCENT=ACCENT, BG=BAR_BG, BAR_BG=BAR_BG, PILL_BG=PILL_BG, SEL=SEL,
-    HOVER=HOVER, HAIR=HAIR, BORDER=BORDER, DANGER=DANGER,
-    CURSOR=CURSOR, TRANSPARENT=TRANSPARENT, ANSI_COLORS=ANSI_COLORS,
-)
+for _palette in (ui_tray.PALETTE, ui_battery.PALETTE, ui_network.PALETTE):
+    _palette.update(_PALETTE_DEFAULTS, BG=BAR_BG)
 ui_volume.PALETTE.update(
+    _PALETTE_DEFAULTS, BG=BAR_BG,
     fg=FG, fg_dim=FG_DIM, fg_muted=FG_MUTED, accent=ACCENT,
-    FONT=FONT, FG=FG, FG_DIM=FG_DIM, FG_MUTED=FG_MUTED, ACCENT=ACCENT,
-    BG=BAR_BG, BAR_BG=BAR_BG, PILL_BG=PILL_BG, SEL=SEL, HOVER=HOVER,
-    HAIR=HAIR, BORDER=BORDER, DANGER=DANGER, CURSOR=CURSOR,
-    TRANSPARENT=TRANSPARENT, ANSI_COLORS=ANSI_COLORS,
 )
-
-HOME = os.path.expanduser("~")
-
-def _resolve_launch_icon():
-    candidates = (
-        "/usr/share/icons/AdwaitaLegacy/16x16/legacy/system-search.png",
-        "/usr/share/icons/Adwaita/16x16/legacy/system-search.png",
-        "/usr/share/icons/hicolor/16x16/apps/system-search.png",
-    )
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
-    if getIconPath is not None:
-        try:
-            path = getIconPath("system-search", size=16, extensions=["png"])
-            if path and os.path.isfile(path):
-                return path
-        except Exception:
-            pass
-    return "system-search"
-
-
-LAUNCH_ICON = _resolve_launch_icon()
-
 
 mod = "mod1"  # Alt
 _q = None
@@ -1355,31 +1277,12 @@ def _close_group_windows(win):
 
 def _task_menu_position(bar, qtile, anchor_x, width, height, gap=6):
     """Return PopupGridLayout.show(relative_to=1) coords above the taskbar."""
-    bar_x = float(getattr(bar, "x", 0) or 0)
-    bar_y = float(getattr(bar, "y", 0) or 0)
-    bar_w = float(getattr(bar, "width", 0) or 0)
-    bar_h = float(getattr(bar, "height", 0) or 0)
-    current_screen = getattr(qtile, "current_screen", None)
-    bar_screen = getattr(bar, "screen", None)
-    screen = bar_screen if bar_screen is not None else current_screen
-    sx = float(getattr(screen, "x", 0) or 0)
-    sy = float(getattr(screen, "y", 0) or 0)
-    sw = float(getattr(screen, "width", 0) or 0)
-    sh = float(getattr(screen, "height", 0) or 0)
     if anchor_x is None:
-        anchor_x = bar_x + bar_w / 2.0
-    abs_x = float(anchor_x) - width / 2.0
-    abs_y = bar_y - height - gap
-    if sh > 0 and abs_y < sy:
-        abs_y = bar_y + bar_h + gap
-    if sw > 0:
-        abs_x = min(max(abs_x, sx), sx + sw - width)
-    if sh > 0:
-        abs_y = min(max(abs_y, sy), sy + sh - height)
-    origin = current_screen if current_screen is not None else screen
-    origin_x = float(getattr(origin, "x", 0) or 0)
-    origin_y = float(getattr(origin, "y", 0) or 0)
-    return int(round(abs_x - origin_x)), int(round(abs_y - origin_y))
+        anchor_x = (
+            float(getattr(bar, "x", 0) or 0)
+            + float(getattr(bar, "width", 0) or 0) / 2.0
+        )
+    return menu_position(bar, qtile, anchor_x, width, height, gap)
 
 
 def _show_task_context_menu(qtile, win, widget=None):
@@ -1545,11 +1448,6 @@ def _switch_workspace(qtile, name):
             screen.set_group(group)
     except Exception:
         logger.exception("switching workspace %s failed", base)
-
-
-def _switch_group(qtile, name):
-    """Compatibility alias for the paired workspace switcher."""
-    _switch_workspace(qtile, name)
 
 
 def _win_togroup(qtile, name):
@@ -2289,12 +2187,7 @@ ui_drag.configure(
 # The bar widgets live in ui/bar.py; hand them this config's palette and the
 # workspace/focus helpers they call, so they never import config back.
 ui_bar.configure(
-    palette=dict(
-        FONT=FONT, BAR_BG=BAR_BG, PILL_BG=PILL_BG, TRANSPARENT=TRANSPARENT,
-        FG=FG, FG_DIM=FG_DIM, FG_MUTED=FG_MUTED, ACCENT=ACCENT, SEL=SEL,
-        HOVER=HOVER, HAIR=HAIR, BORDER=BORDER, DANGER=DANGER,
-        CURSOR=CURSOR, ANSI_COLORS=ANSI_COLORS,
-    ),
+    palette=dict(_PALETTE_DEFAULTS),
     _workspace_base_name=_workspace_base_name,
     _focus_screen_by_obj=_focus_screen_by_obj,
     _switch_workspace=_switch_workspace,
