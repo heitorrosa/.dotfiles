@@ -146,12 +146,12 @@ Cross-reference: D4 runbook (`t-mxoby8tv-fa89`) and revised addendum; D6 cleanup
 
 ## 6. T112 integrated deploy + live verification record (2026-12-16)
 
-This records the live deploy/reload and verification executed on 2026-12-16 from `/home/h/.dotfiles` main HEAD `b5abaed` (ahead 90; all accepted T86/T89/T91/T92/T94/T96/T99/T103/T104/T107/T108/T110/T111 commits are ancestors). Untracked `linux/qtile/__pycache__/`, `linux/qtile/scripts/__pycache__/`, and `linux/qtile/scripts/setup-qtile-extras.sh` were preserved and not committed. **Historical record:** the counts below reflect that snapshot; re-derive current counts with `bash scripts/deploy.sh --dry-run` (see [canonical tree counts](REFERENCE.md#9-canonical-tree-counts)) and `python3 scripts/checks.py --self-test` (271/271 passed on 2026-12-23; the suite grows, so the count drifts). `scripts/visual-smoke.sh` plans 6 captures (no OSD stages).
+This records the live deploy/reload and verification executed on 2026-12-16 from `/home/h/.dotfiles` main HEAD `b5abaed` (ahead 90; all accepted T86/T89/T91/T92/T94/T96/T99/T103/T104/T107/T108/T110/T111 commits are ancestors). Untracked `linux/qtile/__pycache__/`, `linux/qtile/scripts/__pycache__/`, and `linux/qtile/scripts/setup-qtile-extras.sh` were preserved and not committed. **Historical record:** the counts below reflect that snapshot; re-derive current counts with `bash scripts/deploy.sh --dry-run` (see [canonical tree counts](REFERENCE.md#9-canonical-tree-counts)) and `python3 scripts/checks.py --self-test` (270/270 passed on 2026-12-23; the suite grows, so the count drifts). `scripts/visual-smoke.sh` plans 6 captures (no OSD stages).
 
 Prechecks (all rc=0):
 ```bash
 python3 config.py                              # rc=0
-python3 scripts/checks.py --self-test          # self-test: 271/271 passed (2026-12-23; counts drift, re-run to verify)
+python3 scripts/checks.py --self-test          # self-test: 270/270 passed (2026-12-23; counts drift, re-run to verify)
 python3 dock.py                                # dock self-test: OK
 python3 switcher.py                            # switcher self-test: ok
 bash scripts/verify-config.sh                  # RESULT: PASS (0 missing companion warning(s))
@@ -195,7 +195,7 @@ Stale-snapshot rule (T127b, `scripts/checks.py`):
 - screens evidence (`screens.json` → `bar_auto_hide.config_snapshot`) records the checked and deployed config path, mtime and sha256.
 - `stale_config_problem()` (check_suite/helpers.py:146-175) emits a distinct `stale config snapshot: …` problem when the checked config differs from the deployed one and is older (or its mtime is unknown), or predates the `auto_hide`/reveal markers; a snapshot provably newer than the deployed one is never called stale.
 - `auto_hide=False` is a real failure only when the checked config is fresh: the strict assertion stays at check_suite/helpers.py:185; a stale snapshot is reported as its own problem instead.
-- Offline coverage: `python3 scripts/checks.py --self-test` → `self-test: 271/271 passed` (2026-12-23; counts drift, re-run to verify; fresh vs stale classification included; the bar hide/reveal path is now exercised behaviorally instead of regex-pinned).
+- Offline coverage: `python3 scripts/checks.py --self-test` → `self-test: 270/270 passed` (2026-12-23; counts drift, re-run to verify; fresh vs stale classification included; the bar hide/reveal path is now exercised behaviorally instead of regex-pinned).
 
 Remaining risk:
 - A genuine no-reveal bug must still fail strictly; the stale classification must never silence a fresh-config failure.
