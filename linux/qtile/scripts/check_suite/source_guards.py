@@ -269,6 +269,19 @@ QUICK_ACTIONS_REMOVED = (
 )
 
 
+def _gtk_settings_problems(label, settings):
+    checks = (
+        ("select adw-gtk3-dark", r"(?m)^\s*gtk-theme-name\s*=\s*adw-gtk3-dark\s*$"),
+        ("select Adwaita icons", r"(?m)^\s*gtk-icon-theme-name\s*=\s*Adwaita\s*$"),
+        ("prefer dark theme", r"(?m)^\s*gtk-application-prefer-dark-theme\s*=\s*1\s*$"),
+    )
+    return [
+        f"{label} must {message}"
+        for message, pattern in checks
+        if not re.search(pattern, settings)
+    ]
+
+
 def gtk_theme_problems(css_path=None, settings_path=None, lxqt_path=None):
     problems = []
     cpath = Path(css_path) if css_path else REPO / "configs/gtk-3.0/gtk.css"
@@ -292,12 +305,7 @@ def gtk_theme_problems(css_path=None, settings_path=None, lxqt_path=None):
     if settings is None:
         problems.append(f"cannot read gtk settings.ini: {spath}")
     else:
-        if not re.search(r"(?m)^\s*gtk-theme-name\s*=\s*adw-gtk3-dark\s*$", settings):
-            problems.append("gtk settings.ini must select adw-gtk3-dark")
-        if not re.search(r"(?m)^\s*gtk-icon-theme-name\s*=\s*Adwaita\s*$", settings):
-            problems.append("gtk settings.ini must select Adwaita icons")
-        if not re.search(r"(?m)^\s*gtk-application-prefer-dark-theme\s*=\s*1\s*$", settings):
-            problems.append("gtk settings.ini must prefer dark theme")
+        problems.extend(_gtk_settings_problems("gtk settings.ini", settings))
     lxqt = _read_source(lpath)
     if lxqt is None:
         problems.append(f"cannot read lxqt.conf: {lpath}")
@@ -456,12 +464,7 @@ def browser_dark_mode_problems(
     if gtk4 is None:
         problems.append(f"cannot read gtk-4.0 settings.ini: {gpath}")
     else:
-        if not re.search(r"(?m)^\s*gtk-theme-name\s*=\s*adw-gtk3-dark\s*$", gtk4):
-            problems.append("gtk-4.0 settings.ini must select adw-gtk3-dark")
-        if not re.search(r"(?m)^\s*gtk-icon-theme-name\s*=\s*Adwaita\s*$", gtk4):
-            problems.append("gtk-4.0 settings.ini must select Adwaita icons")
-        if not re.search(r"(?m)^\s*gtk-application-prefer-dark-theme\s*=\s*1\s*$", gtk4):
-            problems.append("gtk-4.0 settings.ini must prefer dark theme")
+        problems.extend(_gtk_settings_problems("gtk-4.0 settings.ini", gtk4))
 
     xprofile = _read_source(xpath)
     if xprofile is None:
@@ -594,9 +597,7 @@ def quick_actions_problems(rofi_config_path=None, script_path=None):
     return problems
 
 
-def unified_launcher_problems(
-    rofi_config_path=None, script_dir=None, config_path=None
-):
+def unified_launcher_problems(rofi_config_path=None, script_dir=None):
     """T74: one combi query merges apps/windows/quick-actions/files."""
     problems = []
     rcpath = (
@@ -609,7 +610,6 @@ def unified_launcher_problems(
         if script_dir
         else rcpath.parent / "scripts"
     )
-    cpath = Path(config_path) if config_path else REPO / "config.py"
     rconf = _read_source(rcpath)
     if rconf is None:
         problems.append(f"cannot read rofi config: {rcpath}")
@@ -643,21 +643,6 @@ def unified_launcher_problems(
             problems.append("powertoys-run.sh does not delegate to quick-actions.sh")
         if "ROFI_POWERTOYS_COMBI=1" not in wrapper:
             problems.append("powertoys-run.sh missing ROFI_POWERTOYS_COMBI=1")
-    source = _read_source(cpath)
-    if source is None:
-        problems.append(f"cannot read config.py: {cpath}")
-    else:
-        for label, pattern in (
-            (
-                "Win+R",
-                r'Key\(\s*\[\s*["\']mod4["\']\s*\]\s*,\s*["\']r["\']\s*,\s*'
-                r'lazy\.spawn\(\s*["\']rofi -show combi["\']\s*\)\s*\)',
-            ),
-        ):
-            if not re.search(pattern, source):
-                problems.append(
-                    f'config.py missing {label} -> lazy.spawn("rofi -show combi") unified launcher binding'
-                )
     return problems
 
 

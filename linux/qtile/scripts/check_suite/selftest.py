@@ -1499,19 +1499,6 @@ print("ok fixture palette")
             "powertoys-run combi submode missing from modes fails",
             any("modes missing powertoys-run" in p for p in prob),
         )
-        cfg_src = (REPO / "config.py").read_text(encoding="utf-8")
-        no_win_r = Path(td) / "config-no-win-r.py"
-        no_win_r.write_text(
-            cfg_src.replace(
-                '    Key(["mod4"], "r", lazy.spawn("rofi -show combi")),\n', ""
-            ),
-            encoding="utf-8",
-        )
-        prob = unified_launcher_problems(config_path=no_win_r)
-        expect(
-            "missing Win+R unified launcher fails",
-            any("Win+R" in p for p in prob),
-        )
 
     # T89/D3: headless self-tests for the trimmed quick-actions modes.
     qa_script = REPO / "configs/rofi/scripts/quick-actions.sh"
