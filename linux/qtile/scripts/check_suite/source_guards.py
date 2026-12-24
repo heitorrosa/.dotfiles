@@ -522,6 +522,8 @@ def wallpaper_theme_problems(config_path=None, xprofile_path=None):
             problems.append("config.py WALLPAPER_PALETTE is not loaded from the wallpaper theme")
         if not re.search(r'(?m)^PILL_BG\s*=\s*BAR_BG\s*\+\s*"ee"', cfg):
             problems.append("config.py PILL_BG is not derived from loaded BAR_BG")
+        if not re.search(r'(?m)^DANGER\s*=\s*"#d25a4e"\s*$', cfg):
+            problems.append("config.py DANGER must be the fixed semantic #d25a4e")
         for variable, role in (
             ("BAR_BG", "BG"),
             ("FG", "FG"),

@@ -179,6 +179,7 @@ PALETTE = {
     "SEL": "#3a3028",
     "HOVER": "#2f2822",
     "HAIR": "#3b332b",
+    "DANGER": "#d25a4e",
     "COLOR1": "#d25a4e",
 }
 
@@ -198,7 +199,7 @@ def configure(palette=None, loaded=None):
         "foreground": palette.get("FG", PALETTE["FG"]),
         "foreground_dim": palette.get("FG_DIM", PALETTE["FG_DIM"]),
         "accent": palette.get("ACCENT", PALETTE["ACCENT"]),
-        "danger": palette.get("COLOR1", PALETTE["COLOR1"]),
+        "danger": PALETTE["DANGER"],
         "pill_background": bg + "ee",
         "pill_border": palette.get("HAIR", PALETTE["HAIR"]),
         "controls_background": bg + "ee",

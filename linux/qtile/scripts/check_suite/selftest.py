@@ -1309,7 +1309,8 @@ assert config.WALLPAPER_THEME_LOADED is True
 for name, value in expected.items():
     assert getattr(config, name) == value, (name, getattr(config, name), value)
 assert config.PILL_BG == "#112233ee"
-assert config.DANGER == config.ANSI_COLORS[1] == "#010203"
+assert config.DANGER == "#d25a4e"
+assert config.ANSI_COLORS[1] == "#010203"
 assert config.WALLPAPER_PALETTE["COLOR15"] == "#0f1011"
 ui_bar = config.ui_bar
 assert ui_bar.BAR_BG == "#112233" and ui_bar.PILL_BG == "#112233ee"
@@ -1322,7 +1323,7 @@ groupbox = next(w for w in widgets if isinstance(w, ui_bar.CompactGroupBox))
 tasklist = next(w for w in widgets if isinstance(w, ui_bar.TaskList))
 dock = next(w for w in widgets if isinstance(w, ui_bar.DockWidget))
 assert groupbox.this_current_screen_border == "#556677"
-assert groupbox.urgent_border == "#010203"
+assert groupbox.urgent_border == "#d25a4e"
 assert groupbox.foreground == "#334455"
 assert tasklist.border == "#667788"
 assert tasklist.urgent_border == "#556677"
@@ -1341,7 +1342,7 @@ dock_defaults = {name: value for name, value, _desc in dock_module.DockWidget.de
 assert dock_defaults["foreground"] == "#223344"
 assert dock_defaults["foreground_dim"] == "#334455"
 assert dock_defaults["accent"] == "#556677"
-assert dock_defaults["danger"] == "#010203"
+assert dock_defaults["danger"] == "#d25a4e"
 assert dock_defaults["pill_background"] == dock_defaults["controls_background"] == "#112233ee"
 assert dock_defaults["pill_border"] == "#8899aa"
 assert dock_defaults["hover_background"] == "#778899b0"
@@ -1371,7 +1372,7 @@ for module in (config.ui_tray, config.ui_battery, config.ui_network):
     assert module.PALETTE["FG"] == "#223344"
     assert module.PALETTE["ACCENT"] == "#556677"
     assert module.PALETTE["BAR_BG"] == "#112233"
-    assert module.PALETTE["DANGER"] == "#010203"
+    assert module.PALETTE["DANGER"] == "#d25a4e"
     assert module.PALETTE["ANSI_COLORS"][1] == "#010203"
 assert config.ui_volume.PALETTE["fg"] == "#223344"
 assert config.ui_volume.PALETTE["accent"] == "#556677"

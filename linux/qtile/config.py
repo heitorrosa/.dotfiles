@@ -352,7 +352,8 @@ HAIR = WALLPAPER_PALETTE["HAIR"]
 BORDER = WALLPAPER_PALETTE["BORDER"]
 CURSOR = WALLPAPER_PALETTE["CURSOR"]
 ANSI_COLORS = tuple(WALLPAPER_PALETTE[f"COLOR{i}"] for i in range(16))
-DANGER = ANSI_COLORS[1]
+# Semantic urgent red (matches rofi urgent); ANSI COLOR1 stays palette-only.
+DANGER = "#d25a4e"
 ACCENT_WALLPAPER = ACCENT
 for _role, _value in WALLPAPER_PALETTE.items():
     globals()["WALLPAPER_" + _role] = _value
