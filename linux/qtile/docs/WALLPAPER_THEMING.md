@@ -15,8 +15,9 @@ a drop-in, or lives under `~/.cache/wallpaper-theme/`.
 | `configs/wallust/templates/` | wallust templates, one per themed app |
 | `docs/WALLPAPER_THEMING.md` | this page |
 
-`scripts/deploy.sh` maps `configs/wallust/templates/` (5 templates) to
-`~/.config/qtile/configs/wallust/templates/` as part of its 92-file plan, so a
+`scripts/deploy.sh` maps `configs/wallust/templates/` to
+`~/.config/qtile/configs/wallust/templates/` as part of its deploy plan (counts:
+[canonical tree counts](REFERENCE.md#9-canonical-tree-counts)), so a
 normal deploy puts them next to the deployed script. Running the script from the
 repo checkout also finds them in `linux/qtile/configs/wallust/templates/`.
 

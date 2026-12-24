@@ -1,14 +1,14 @@
 # Qtile repo helper scripts
 
 Executable helper scripts for the Qtile config tree. `scripts/deploy.sh` deploys them
-to `~/.config/qtile/scripts/` along with the top-level `config.py`, `dock.py`,
-`switcher.py` and `osd.py` (dry-run default; only copies after an explicit `--apply`). None of them
-install packages, edit LightDM/`~/.dmrc`, or change system files.
+to `~/.config/qtile/scripts/` along with the rest of the mapped tree (dry-run default; only copies
+after an explicit `--apply`; full map and counts: [canonical tree counts](../docs/REFERENCE.md#9-canonical-tree-counts)).
+None of them install packages, edit LightDM/`~/.dmrc`, or change system files.
 
 | Script | Purpose |
 |---|---|
-| `deploy.sh` | Dry-run by default; `--apply` copies repo configs/scripts into `$HOME`, backing up overwritten files to `~/.config/qtile-backups/<timestamp>/`. Maps `config.py`/`dock.py`/`switcher.py`/`osd.py` → `~/.config/qtile/`, `scripts/` → `~/.config/qtile/scripts/`, `configs/{picom,dunst,kitty,rofi,gtk-3.0,lxqt,xsettingsd}/` → `~/.config/<name>/`, `configs/xprofile` → `~/.xprofile`; `configs/dmrc` manual only. |
-| `verify-config.sh` | Static config checks: `python3 -m py_compile config.py dock.py switcher.py osd.py` (temp pycache), `bash -n` on `scripts/visual-smoke.sh`, `scripts/desktop-shortcuts.sh`, `configs/rofi/scripts/quick-actions.sh`, `configs/rofi/scripts/files.sh`, rofi modes include `quick-actions`, deploy maps `osd.py`, `qtile check` when installed, forbidden legacy-desktop reference scan over `config.py` + `configs/`, kitty/rofi/picom/dunst/gtk `settings.ini` validation, missing companion-file report. |
+| `deploy.sh` | Dry-run by default; `--apply` copies the mapped repo tree into `$HOME`, backing up overwritten files to `~/.config/qtile-backups/<timestamp>/`. Map and current counts: [canonical tree counts](../docs/REFERENCE.md#9-canonical-tree-counts); `configs/dmrc` manual only. |
+| `verify-config.sh` | Static config checks: `py_compile` and `bash -n` list per [canonical tree counts](../docs/REFERENCE.md#9-canonical-tree-counts), rofi modes include `quick-actions`, deploy maps `osd.py`, `qtile check` when installed, forbidden legacy-desktop reference scan over `config.py` + `configs/`, kitty/rofi/picom/dunst/gtk `settings.ini` validation, missing companion-file report. |
 | `qtile-acceptance` | Read-only session helper: process counts, key inspection commands, PSS/RSS summary. |
 | `setup-qtile-extras.sh` | Signed AUR build sequence for `qtile-extras` (only AUR package): clone/update, PKGBUILD review, `.SRCINFO` diff, `makepkg --verifysource`, `makepkg -si`. |
 | `qtile-probe.py` | Read-only JSON probe using Qtile IPC (`libqtile`), `xcffib.randr`, and `pgrep`: screens/RandR geometry, groups/screen mapping, windows, bar geometry with mapped/`map_state`, widgets, `battery_widgets`, process counts. Fails cleanly without `DISPLAY`/IPC. |
@@ -94,11 +94,10 @@ scripts/deploy.sh            # dry-run: prints planned backup/copy ops only
 scripts/deploy.sh --apply    # copies files; backs up existing targets first
 ```
 
-Mapping: `config.py`/`dock.py`/`switcher.py`/`osd.py` → `~/.config/qtile/`; `scripts/` →
-`~/.config/qtile/scripts/`; `configs/{picom,dunst,kitty,rofi,gtk-3.0,lxqt,xsettingsd}/`
-→ `~/.config/<name>/` (including `configs/gtk-3.0/` recursively, T10);
-`configs/xprofile` → `~/.xprofile`. `configs/dmrc` is a manual template for `~/.dmrc` and is
-**not** copied by `deploy.sh`; edit `~/.dmrc` manually per `docs/INSTALL.md` §4.
+Mapping: full map and current counts in [canonical tree counts](../docs/REFERENCE.md#9-canonical-tree-counts)
+(includes recursive `configs/gtk-3.0/`, T10, and `scripts/` → `~/.config/qtile/scripts/`).
+`configs/dmrc` is a manual template for `~/.dmrc` and is **not** copied by `deploy.sh`; edit
+`~/.dmrc` manually per [docs/INSTALL.md §4](../docs/INSTALL.md).
 Use `scripts/deploy-reload.sh --apply` (or `--rollback [BACKUP_DIR] --apply`) for a
 validated live deploy that reloads Qtile and restarts picom.
 - Missing repo sources are reported and skipped (the config tree may be added by
@@ -119,10 +118,9 @@ scripts/verify-config.sh
 QTILE_REPO_ROOT=/path/to/qtile scripts/verify-config.sh   # test another tree
 ```
 
-- Runs `python3 -m py_compile config.py dock.py switcher.py osd.py` using a temporary pycache
-  prefix so the repo working tree stays clean; missing any of these four fails.
-- Runs `bash -n` on `scripts/visual-smoke.sh`, `scripts/desktop-shortcuts.sh`,
-  `configs/rofi/scripts/quick-actions.sh` and `configs/rofi/scripts/files.sh`.
+- Runs the `py_compile` and `bash -n` checks listed in
+  [canonical tree counts](../docs/REFERENCE.md#9-canonical-tree-counts) using a temporary pycache
+  prefix so the repo working tree stays clean; a missing compiled module or failed check fails.
 - Fails unless `configs/rofi/config.rasi` modes include `quick-actions` and `scripts/deploy.sh`
   maps `osd.py`.
 - Runs `qtile check -c config.py` only if `qtile` is on `PATH`; otherwise prints
@@ -191,9 +189,8 @@ scripts/setup-qtile-extras.sh
 
 ## Checks run on these scripts
 
-- `bash -n` on the four shell scripts checked by `verify-config.sh` (`scripts/visual-smoke.sh`,
-  `scripts/desktop-shortcuts.sh`, `configs/rofi/scripts/quick-actions.sh`,
-  `configs/rofi/scripts/files.sh`).
+- `bash -n` on the shell scripts checked by `verify-config.sh`; exact list and counts:
+  [canonical tree counts](../docs/REFERENCE.md#9-canonical-tree-counts).
 - `scripts/desktop-shortcuts.sh --dry-run` exercised against a throwaway `HOME`; no real desktop
   shortcuts were written.
 - `deploy.sh` dry-run and `--apply` exercised against a throwaway `HOME` only
