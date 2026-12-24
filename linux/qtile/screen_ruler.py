@@ -355,11 +355,6 @@ def start(qtile):
     _on_expose(qtile)
 
 
-def cancel(qtile):
-    """Close the ruler (Escape)."""
-    _close(qtile)
-
-
 def _hex_rgba(colour):
     value = colour.lstrip("#")
     alpha = int(value[6:8], 16) / 255.0 if len(value) == 8 else 1.0

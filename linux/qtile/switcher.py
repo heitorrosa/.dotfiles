@@ -346,7 +346,7 @@ def _is_ignored(win):
     return wt in _EXCLUDED_WM_TYPES
 
 
-def _valid_window(win, current=None):
+def _valid_window(win):
     if win is None:
         return False
     try:
@@ -481,7 +481,7 @@ def all_candidates(qtile):
     seen = []
 
     def add(win):
-        if not _valid_window(win, None):
+        if not _valid_window(win):
             return
         for other in seen:
             if other is win:
@@ -634,13 +634,8 @@ if PopupGridLayout is not None:
 
         def _place_control(self, control):
             rect = getattr(control, "_card_rect", None)
-            if rect is None or control.placed:
-                return
-            control.offsetx = int(rect[0])
-            control.offsety = int(rect[1])
-            control.width = int(rect[2])
-            control.height = int(rect[3])
-            control.placed = True
+            if rect is not None and not control.placed:
+                place_control(control, rect)
 
         def process_button_click(self, x, y, button):
             if self._switcher is not None and self._switcher.mouse_press(x, y, button):
