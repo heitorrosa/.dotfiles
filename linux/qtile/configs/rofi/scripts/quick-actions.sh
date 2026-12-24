@@ -39,15 +39,20 @@ urlencode() {
   printf '%s' "$out"
 }
 
-list_files() {
+files_rows() {
+  local q="${1:-}"
   [ -f "$files_script" ] || return 0
   ROFI_RETV=0 ROFI_INPUT="" bash "$files_script" 2>/dev/null | while IFS= read -r line; do
     case "$line" in
-      prompt$'\x1f'*|no-custom$'\x1f'*) ;;
-      *) printf '%s\n' "$line" ;;
+      prompt$'\x1f'*|no-custom$'\x1f'*) continue ;;
+    esac
+    case "${line,,}" in
+      *"$q"*) printf '%s\n' "$line" ;;
     esac
   done
 }
+
+list_files() { files_rows; }
 
 search_with_fd() {
   local q="$1" fd_cmd line rel found=0
@@ -95,21 +100,11 @@ search_with_locate() {
 }
 
 search_files() {
-  local q="$1" line lower
+  local q="$1"
   if search_with_fd "$q" || search_with_locate "$q"; then
     return 0
   fi
-  q="${q,,}"
-  [ -f "$files_script" ] || return 0
-  ROFI_RETV=0 ROFI_INPUT="" bash "$files_script" 2>/dev/null | while IFS= read -r line; do
-    case "$line" in
-      prompt$'\x1f'*|no-custom$'\x1f'*) continue ;;
-    esac
-    lower="${line,,}"
-    case "$lower" in
-      *"$q"*) printf '%s\n' "$line" ;;
-    esac
-  done
+  files_rows "${q,,}"
 }
 
 open_url() {
@@ -119,11 +114,7 @@ open_url() {
     printf 'Unavailable: xdg-open not found\n'
     return 1
   fi
-  if command -v nohup >/dev/null 2>&1; then
-    nohup xdg-open "$url" >/dev/null 2>&1 &
-  else
-    xdg-open "$url" >/dev/null 2>&1 &
-  fi
+  launch_detached xdg-open "$url"
   return 0
 }
 
