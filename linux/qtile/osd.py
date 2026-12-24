@@ -71,8 +71,6 @@ __all__ = [
     "show_brightness",
     "get_volume_state",
     "get_brightness_state",
-    "get_volume",
-    "get_brightness",
     "apply_volume_delta",
     "apply_brightness_delta",
     "parse_pactl_volume",
@@ -336,11 +334,6 @@ def get_volume_state():
     return VolumeState(None, False)
 
 
-def get_volume():
-    """Alias for :func:`get_volume_state`."""
-    return get_volume_state()
-
-
 # ---------------------------------------------------------------------------
 # Brightness via /sys/class/backlight, brightnessctl permission fallback
 
@@ -392,11 +385,6 @@ def get_brightness_state(root=None, device=None):
         else None
     )
     return BrightnessState(percent, name)
-
-
-def get_brightness():
-    """Alias for :func:`get_brightness_state`."""
-    return get_brightness_state()
 
 
 def _brightnessctl_set(device, target, maximum):

@@ -119,6 +119,29 @@ def rounded_rect(ctx, x, y, width, height, radius):
     ctx.close_path()
 
 
+def paint_pill(drawer, ctx, x, y, width, height, radius,
+               background, border, border_width):
+    """Fill and stroke a rounded pill; a no-op for empty dimensions."""
+    if width <= 0 or height <= 0:
+        return
+    if background:
+        ctx.new_path()
+        rounded_rect(ctx, x, y, width, height, radius)
+        drawer.set_source_rgb(background)
+        ctx.fill()
+    border_width = float(border_width or 0)
+    if border_width > 0 and border:
+        inset = border_width / 2.0
+        ctx.new_path()
+        rounded_rect(
+            ctx, x + inset, y + inset, width - border_width, height - border_width,
+            max(0.0, float(radius) - inset),
+        )
+        drawer.set_source_rgb(border)
+        ctx.set_line_width(border_width)
+        ctx.stroke()
+
+
 def icon_size(height, pill_margin, configured):
     """Icon edge length that fits the pill, clamped to a sane minimum."""
     height = float(height or 0)
@@ -259,38 +282,18 @@ class DockPainter:
 
     def draw_pill(self):
         margin = self.pill_margin
-        x = margin
-        y = margin
         width = self.width - 2.0 * margin
         height = self.height - 2.0 * margin
         if width <= 0 or height <= 0:
             return
-        ctx = self.drawer.ctx
-        if self.pill_background:
-            try:
-                ctx.new_path()
-                rounded_rect(ctx, x, y, width, height, self.pill_radius)
-                self.drawer.set_source_rgb(self.pill_background)
-                ctx.fill()
-            except Exception:
-                logger.debug("DockWidget: pill fill failed", exc_info=True)
-        border_width = self.pill_border_width
-        if border_width > 0 and self.pill_border:
-            try:
-                ctx.new_path()
-                rounded_rect(
-                    ctx,
-                    x + border_width / 2.0,
-                    y + border_width / 2.0,
-                    width - border_width,
-                    height - border_width,
-                    max(0.0, self.pill_radius - border_width / 2.0),
-                )
-                self.drawer.set_source_rgb(self.pill_border)
-                ctx.set_line_width(border_width)
-                ctx.stroke()
-            except Exception:
-                logger.debug("DockWidget: pill border failed", exc_info=True)
+        try:
+            paint_pill(
+                self.drawer, self.drawer.ctx, margin, margin, width, height,
+                self.pill_radius, self.pill_background, self.pill_border,
+                self.pill_border_width,
+            )
+        except Exception:
+            logger.debug("DockWidget: pill draw failed", exc_info=True)
 
     def draw_item_background(self, slot, colour):
         if not colour:

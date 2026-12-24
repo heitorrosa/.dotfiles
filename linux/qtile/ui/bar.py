@@ -41,6 +41,7 @@ except Exception:
 
 from . import tween as ui_tween
 from .battery import BATTERY_NAME, SysBattery
+from .dock_draw import paint_pill
 from .tray import TrayStatusNotifier
 
 
@@ -251,20 +252,6 @@ class FloatingPillBar(bar.Bar):
         super().finalize()
 
     # -------------------------------------------------------------- pill drawing
-    @staticmethod
-    def _rounded_rect(ctx, x, y, width, height, radius):
-        radius = max(0.0, min(float(radius), width / 2.0, height / 2.0))
-        ctx.new_path()
-        ctx.new_sub_path()
-        if radius <= 0:
-            ctx.rectangle(x, y, width, height)
-            return
-        ctx.arc(x + width - radius, y + radius, radius, -math.pi / 2.0, 0.0)
-        ctx.arc(x + width - radius, y + height - radius, radius, 0.0, math.pi / 2.0)
-        ctx.arc(x + radius, y + height - radius, radius, math.pi / 2.0, math.pi)
-        ctx.arc(x + radius, y + radius, radius, math.pi, 3.0 * math.pi / 2.0)
-        ctx.close_path()
-
     def _configure_widget(self, widget):
         ok = super()._configure_widget(widget)
         if ok:
@@ -322,19 +309,11 @@ class FloatingPillBar(bar.Bar):
             ctx.rectangle(0.0, 0.0, float(width), float(height))
             ctx.clip()
             ctx.set_operator(cairocffi.OPERATOR_DEST_OVER)
-            self._rounded_rect(ctx, local_x, float(py), float(pw), float(ph),
-                               float(self.pill_radius))
-            drawer.set_source_rgb(self.pill_background)
-            ctx.fill()
-            bw = float(self.pill_border_width or 0)
-            if bw > 0 and self.pill_border:
-                inset = bw / 2.0
-                self._rounded_rect(ctx, local_x + inset, float(py) + inset,
-                                   max(0.0, float(pw) - bw), max(0.0, float(ph) - bw),
-                                   max(0.0, float(self.pill_radius) - inset))
-                drawer.set_source_rgb(self.pill_border)
-                ctx.set_line_width(bw)
-                ctx.stroke()
+            paint_pill(
+                drawer, ctx, local_x, float(py), float(pw), float(ph),
+                float(self.pill_radius), self.pill_background, self.pill_border,
+                self.pill_border_width,
+            )
         finally:
             ctx.restore()
 
@@ -434,9 +413,9 @@ class FloatingPillBar(bar.Bar):
     # -------------------------------------------------------------- slide
     def _slide_span(self):
         """Distance between the shown y and the hidden hot-strip offset."""
-        height = int(self.height)
-        hot = max(1, min(height - 1, int(self.hot_zone)))
-        return height - hot
+        return int(self.height) - max(
+            1, min(int(self.height) - 1, int(self.hot_zone))
+        )
 
     def _cancel_slide(self):
         handle = getattr(self, "_slide_handle", None)
@@ -560,8 +539,7 @@ class FloatingPillBar(bar.Bar):
         if hidden is None:
             hidden = getattr(self, "_hidden", False)
         if hidden:
-            hot = max(1, min(height - 1, int(self.hot_zone)))
-            rects.append((0, 0, width, hot))
+            rects.append((0, 0, width, max(1, min(height - 1, int(self.hot_zone)))))
         return rects
 
     def _shape_connection(self):
@@ -1074,41 +1052,48 @@ def _status_notifier():
     return widget.Systray(background=TRANSPARENT, padding=3)
 
 
+def _dock_common():
+    """Layout and palette kwargs shared by the dock and volume widgets."""
+    return dict(
+        pinned=[],
+        font=FONT,
+        foreground=FG,
+        foreground_dim=FG_DIM,
+        accent=ACCENT,
+        danger=DANGER,
+        background=TRANSPARENT,
+        clear_color=TRANSPARENT,
+        pill_background=PILL_BG,
+        controls_background=PILL_BG,
+        pill_border=HAIR,
+        pill_border_width=0,
+        pill_margin=0,
+        pill_padding=0,
+        hover_background=HOVER + "b0",
+        active_background=SEL,
+        menu_background=BAR_BG + "f2",
+        menu_highlight=SEL,
+        menu_fontsize=11,
+        auto_hide=False,
+        start_hidden=False,
+        show_controls=False,
+    )
+
+
 def _dock_widget():
     if DockWidget is None:
         return widget.Spacer(length=0)
     try:
         dock = DockWidget(
             name="dock",
-            pinned=[],
-            font=FONT,
-            foreground=FG,
-            foreground_dim=FG_DIM,
-            accent=ACCENT,
-            danger=DANGER,
-            background=TRANSPARENT,
-            clear_color=TRANSPARENT,
-            pill_background=PILL_BG,
-            controls_background=PILL_BG,
-            pill_border=HAIR,
-            pill_border_width=0,
-            pill_margin=0,
-            pill_padding=0,
+            **_dock_common(),
             # item_width = ceil(icon_size * hover_scale) + 2 = 31: the slot
             # always fits the fully magnified icon (dock.py _slot_width).
             item_width=31,
             icon_size=20,
             item_gap=5,
             hover_scale=1.45,
-            hover_background=HOVER + "b0",
-            active_background=SEL,
-            menu_background=BAR_BG + "f2",
-            menu_highlight=SEL,
-            menu_fontsize=11,
-            auto_hide=False,
-            start_hidden=False,
             show_windows=True,
-            show_controls=False,
             show_labels=False,
             volume_enabled=False,
         )
@@ -1132,20 +1117,7 @@ def _volume_widget():
     try:
         return VolumeDockWidget(
             name="volume",
-            pinned=[],
-            font=FONT,
-            foreground=FG,
-            foreground_dim=FG_DIM,
-            accent=ACCENT,
-            danger=DANGER,
-            background=TRANSPARENT,
-            clear_color=TRANSPARENT,
-            pill_background=PILL_BG,
-            controls_background=PILL_BG,
-            pill_border=HAIR,
-            pill_border_width=0,
-            pill_margin=0,
-            pill_padding=0,
+            **_dock_common(),
             item_width=22,
             # One bar status-icon scale: 16 px, the fixed tray slot size
             # (ui/tray.py TRAY_ICON_SIZE); the battery text glyph draws at 16 too.
@@ -1153,15 +1125,7 @@ def _volume_widget():
             item_gap=0,
             hover_scale=1.0,
             animation_ms=0,
-            hover_background=HOVER + "b0",
-            active_background=SEL,
-            menu_background=BAR_BG + "f2",
-            menu_highlight=SEL,
-            menu_fontsize=11,
-            auto_hide=False,
-            start_hidden=False,
             show_windows=False,
-            show_controls=False,
             show_labels=False,
             volume_enabled=True,
         )

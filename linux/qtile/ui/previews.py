@@ -60,6 +60,14 @@ def _preview_strip_index(x, count, cell_width, margin=4):
     return max(0, min(int(count) - 1, index))
 
 
+def _preview_strip_at(strip, x):
+    """Return ``(windows, index)`` for popup-local x on a preview strip."""
+    windows = strip.get("windows") or []
+    return windows, _preview_strip_index(
+        x, len(windows), strip.get("cell_width", 1.0), strip.get("margin", 4)
+    )
+
+
 class PreviewMixin:
     """Preview-popup methods mixed into :class:`dock.DockWidget`."""
 
@@ -419,10 +427,7 @@ class PreviewMixin:
         strip = getattr(self, "_preview_strip", None)
         if not strip:
             return False
-        windows = strip.get("windows") or []
-        index = _preview_strip_index(
-            x, len(windows), strip.get("cell_width", 1.0), strip.get("margin", 4)
-        )
+        _windows, index = _preview_strip_at(strip, x)
         if index is None:
             return False
         self._preview_drag = {
@@ -450,10 +455,7 @@ class PreviewMixin:
         if dx >= threshold:
             drag["active"] = True
         if drag.get("active"):
-            windows = strip.get("windows") or []
-            index = _preview_strip_index(
-                x, len(windows), strip.get("cell_width", 1.0), strip.get("margin", 4)
-            )
+            index = _preview_strip_at(strip, x)[1]
             if index is not None:
                 drag["target"] = index
         return bool(drag.get("active"))
@@ -464,10 +466,7 @@ class PreviewMixin:
         strip = getattr(self, "_preview_strip", None)
         if button != 1 or not drag or not strip or drag.get("key") != strip.get("key"):
             return False
-        windows = strip.get("windows") or []
-        index = _preview_strip_index(
-            x, len(windows), strip.get("cell_width", 1.0), strip.get("margin", 4)
-        )
+        windows, index = _preview_strip_at(strip, x)
         if drag.get("active") and index is not None:
             source = drag.get("source", 0)
             if source != index:
