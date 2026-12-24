@@ -63,15 +63,6 @@ run_verify() {
     echo "deploy-reload.sh: verify-config.sh failed; aborting" >&2
     return 1
   fi
-  echo "== qtile check =="
-  if command -v qtile >/dev/null 2>&1; then
-    if ! qtile check -c "$REPO/config.py"; then
-      echo "deploy-reload.sh: qtile check failed; aborting" >&2
-      return 1
-    fi
-  else
-    echo "SKIP: qtile not installed; cannot run qtile check"
-  fi
   return 0
 }
 

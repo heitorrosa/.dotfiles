@@ -47,6 +47,8 @@ fi
 if command -v bash >/dev/null 2>&1; then
   for rel in scripts/visual-smoke.sh scripts/desktop-shortcuts.sh \
              scripts/deploy.sh scripts/deploy-reload.sh scripts/verify-config.sh \
+             scripts/capture.sh scripts/install-optional.sh scripts/run-checks.sh \
+             scripts/setup-qtile-extras.sh scripts/wallpaper-theme.sh \
              configs/rofi/scripts/quick-actions.sh configs/rofi/scripts/files.sh \
              configs/rofi/scripts/powertoys-run.sh; do
     f="$REPO_ROOT/$rel"
@@ -75,8 +77,11 @@ else
   echo "FAIL: rofi modes missing quick-actions"
   fails=$((fails + 1))
 fi
-if [ -f "$rofi_conf" ] && grep -Eq '^[[:space:]]*combi-modes[[:space:]]*:[[:space:]]*"[^"]*powertoys-run' "$rofi_conf"; then
-  if grep -Eq '^[[:space:]]*modes[[:space:]]*:[[:space:]]*"[^"]*powertoys-run' "$rofi_conf"; then
+if [ -f "$rofi_conf" ]; then
+  if ! grep -Eq '^[[:space:]]*combi-modes[[:space:]]*:[[:space:]]*"[^"]*powertoys-run' "$rofi_conf"; then
+    echo "FAIL: rofi combi-modes missing powertoys-run"
+    fails=$((fails + 1))
+  elif grep -Eq '^[[:space:]]*modes[[:space:]]*:[[:space:]]*"[^"]*powertoys-run' "$rofi_conf"; then
     echo "PASS: rofi powertoys-run combi submode is enabled in modes"
   else
     echo "FAIL: rofi combi-modes names powertoys-run but modes does not enable it"
@@ -109,6 +114,25 @@ else
       echo "FAIL: deploy.sh source missing from repo: $rel"
       fails=$((fails + 1))
     fi
+  done
+  seen_targets=$'\n'
+  for rel in "${deploy_targets[@]}"; do
+    case "$rel" in
+      ""|/*|..|../*|*/..|*/../*)
+        echo "FAIL: deploy.sh target is not a safe relative path: $rel"
+        fails=$((fails + 1))
+        continue
+        ;;
+    esac
+    case "$seen_targets" in
+      *$'\n'"$rel"$'\n'*)
+        echo "FAIL: deploy.sh duplicate target: $rel"
+        fails=$((fails + 1))
+        continue
+        ;;
+    esac
+    seen_targets+="$rel"$'\n'
+    echo "PASS: deploy.sh target safe: $rel"
   done
   # Every deployable artifact must be mapped. configs/dmrc is a manual template
   # (never deployed) and configs/wireplumber is mapped file-by-file.
@@ -162,44 +186,51 @@ targets=()
 [ -f "$CONFIG" ] && targets+=("$CONFIG")
 [ -d "$REPO_ROOT/configs" ] && targets+=("$REPO_ROOT/configs")
 
-if [ "${#targets[@]}" -gt 0 ]; then
+scan_forbidden() {
+  local tool="" rc=0 out=""
   if command -v rg >/dev/null 2>&1; then
-    out=""
-    rg_rc=0
-    out="$(rg -n -i -e "$PATTERN" "${targets[@]}" 2>/dev/null)" || rg_rc=$?
-    if [ "$rg_rc" -eq 1 ]; then
-      echo "PASS: no forbidden XFCE references in config tree"
-    elif [ "$rg_rc" -eq 0 ]; then
-      echo "FAIL: forbidden XFCE references found:"
-      printf '%s\n' "$out"
-      fails=$((fails + 1))
-    else
-      echo "FAIL: rg error (exit $rg_rc)"
-      fails=$((fails + 1))
-    fi
+    tool=rg
+    out="$(rg -n -i -e "$PATTERN" "${targets[@]}" 2>/dev/null)" || rc=$?
   elif command -v grep >/dev/null 2>&1; then
-    out=""
-    grep_rc=0
-    out="$(grep -RIniE "$PATTERN" "${targets[@]}" 2>/dev/null)" || grep_rc=$?
-    if [ "$grep_rc" -eq 1 ]; then
-      echo "PASS: no forbidden XFCE references in config tree"
-    elif [ "$grep_rc" -eq 0 ]; then
-      echo "FAIL: forbidden XFCE references found:"
-      printf '%s\n' "$out"
-      fails=$((fails + 1))
-    else
-      echo "FAIL: grep error (exit $grep_rc)"
-      fails=$((fails + 1))
-    fi
+    tool=grep
+    out="$(grep -RIniE "$PATTERN" "${targets[@]}" 2>/dev/null)" || rc=$?
   else
     echo "FAIL: neither rg nor grep found; cannot scan for forbidden references"
     fails=$((fails + 1))
+    return
   fi
+  if [ "$rc" -eq 1 ]; then
+    echo "PASS: no forbidden XFCE references in config tree"
+  elif [ "$rc" -eq 0 ]; then
+    echo "FAIL: forbidden XFCE references found:"
+    printf '%s\n' "$out"
+    fails=$((fails + 1))
+  else
+    echo "FAIL: $tool error (exit $rc)"
+    fails=$((fails + 1))
+  fi
+}
+if [ "${#targets[@]}" -gt 0 ]; then
+  scan_forbidden
 else
   echo "SKIP: no config tree to scan"
 fi
 
 # 4. Config validators (use installed tools; fail clearly on bad input)
+run_py_validator() {
+  local rel="$1" label="$2" pass_msg="$3" fail_msg="$4" py="$5"
+  local path="$REPO_ROOT/$rel"
+  if [ ! -f "$path" ]; then
+    echo "SKIP: $rel not present"
+  elif ! command -v python3 >/dev/null 2>&1; then
+    echo "SKIP: python3 not found; cannot validate $label"
+  elif python3 -c "$py" "$path"; then
+    echo "PASS: $pass_msg"
+  else
+    echo "FAIL: $fail_msg"
+    fails=$((fails + 1))
+  fi
+}
 # kitty
 kitty_conf="$REPO_ROOT/configs/kitty/kitty.conf"
 if [ ! -f "$kitty_conf" ]; then
@@ -297,13 +328,7 @@ else
 fi
 
 # gtk settings.ini (INI parse; no GTK display needed)
-gtk_conf="$REPO_ROOT/configs/gtk-3.0/settings.ini"
-if [ ! -f "$gtk_conf" ]; then
-  echo "SKIP: configs/gtk-3.0/settings.ini not present"
-elif ! command -v python3 >/dev/null 2>&1; then
-  echo "SKIP: python3 not found; cannot validate gtk settings.ini"
-else
-  if python3 -c 'import configparser, sys
+gtk_ini_check='import configparser, sys
 parser = configparser.ConfigParser(interpolation=None)
 try:
     with open(sys.argv[1], encoding="utf-8") as fh:
@@ -314,22 +339,19 @@ except configparser.Error as exc:
 if not parser.has_section("Settings"):
     print("gtk settings error: missing [Settings] section", file=sys.stderr)
     raise SystemExit(1)
-' "$gtk_conf"; then
-    echo "PASS: gtk configs/gtk-3.0/settings.ini parses"
-  else
-    echo "FAIL: gtk configs/gtk-3.0/settings.ini invalid"
-    fails=$((fails + 1))
-  fi
-fi
+'
+run_py_validator "configs/gtk-3.0/settings.ini" "gtk settings.ini" \
+  "gtk configs/gtk-3.0/settings.ini parses" "gtk configs/gtk-3.0/settings.ini invalid" \
+  "$gtk_ini_check"
+# gtk-4.0 settings.ini parity (same INI structure as gtk-3.0)
+run_py_validator "configs/gtk-4.0/settings.ini" "gtk settings.ini" \
+  "gtk configs/gtk-4.0/settings.ini parses" "gtk configs/gtk-4.0/settings.ini invalid" \
+  "$gtk_ini_check"
 
 # gtk.css (static brace/comment sanity; no GTK display needed)
-gtk_css="$REPO_ROOT/configs/gtk-3.0/gtk.css"
-if [ ! -f "$gtk_css" ]; then
-  echo "SKIP: configs/gtk-3.0/gtk.css not present"
-elif ! command -v python3 >/dev/null 2>&1; then
-  echo "SKIP: python3 not found; cannot validate gtk.css"
-else
-  if python3 -c 'import sys
+run_py_validator "configs/gtk-3.0/gtk.css" "gtk.css" \
+  "gtk configs/gtk-3.0/gtk.css braces balanced" "gtk configs/gtk-3.0/gtk.css invalid" \
+  'import sys
 text = open(sys.argv[1], encoding="utf-8").read()
 if not text.strip():
     print("gtk css error: empty file", file=sys.stderr)
@@ -360,22 +382,12 @@ while i < len(text):
 if in_comment or depth != 0:
     print("gtk css error: unbalanced braces or comment", file=sys.stderr)
     raise SystemExit(1)
-' "$gtk_css"; then
-    echo "PASS: gtk configs/gtk-3.0/gtk.css braces balanced"
-  else
-    echo "FAIL: gtk configs/gtk-3.0/gtk.css invalid"
-    fails=$((fails + 1))
-  fi
-fi
+'
 
 # gtk bookmarks (each non-comment line is "URI label")
-gtk_bookmarks="$REPO_ROOT/configs/gtk-3.0/bookmarks"
-if [ ! -f "$gtk_bookmarks" ]; then
-  echo "SKIP: configs/gtk-3.0/bookmarks not present"
-elif ! command -v python3 >/dev/null 2>&1; then
-  echo "SKIP: python3 not found; cannot validate gtk bookmarks"
-else
-  if python3 -c 'import sys
+run_py_validator "configs/gtk-3.0/bookmarks" "gtk bookmarks" \
+  "gtk configs/gtk-3.0/bookmarks valid" "gtk configs/gtk-3.0/bookmarks invalid" \
+  'import sys
 lines = [ln.strip() for ln in open(sys.argv[1], encoding="utf-8")
          if ln.strip() and not ln.lstrip().startswith("#")]
 if not lines:
@@ -389,22 +401,12 @@ for ln in lines:
     if not (uri.startswith("file://") or uri.startswith("/") or "://" in uri) or not label.strip():
         print(f"gtk bookmarks error: invalid entry: {ln}", file=sys.stderr)
         raise SystemExit(1)
-' "$gtk_bookmarks"; then
-    echo "PASS: gtk configs/gtk-3.0/bookmarks valid"
-  else
-    echo "FAIL: gtk configs/gtk-3.0/bookmarks invalid"
-    fails=$((fails + 1))
-  fi
-fi
+'
 
 # lxqt.conf (INI parse; lock_command must stay unset until verified)
-lxqt_conf="$REPO_ROOT/configs/lxqt/lxqt.conf"
-if [ ! -f "$lxqt_conf" ]; then
-  echo "SKIP: configs/lxqt/lxqt.conf not present"
-elif ! command -v python3 >/dev/null 2>&1; then
-  echo "SKIP: python3 not found; cannot validate lxqt.conf"
-else
-  if python3 -c 'import configparser, sys
+run_py_validator "configs/lxqt/lxqt.conf" "lxqt.conf" \
+  "lxqt configs/lxqt/lxqt.conf parses" "lxqt configs/lxqt/lxqt.conf invalid" \
+  'import configparser, sys
 parser = configparser.ConfigParser(interpolation=None)
 try:
     with open(sys.argv[1], encoding="utf-8") as fh:
@@ -420,22 +422,13 @@ locker = parser.get("Screensaver", "lock_command", fallback="").strip()
 if locker:
     print("lxqt.conf error: [Screensaver] lock_command must stay unset until a verified locker is chosen", file=sys.stderr)
     raise SystemExit(1)
-' "$lxqt_conf"; then
-    echo "PASS: lxqt configs/lxqt/lxqt.conf parses"
-  else
-    echo "FAIL: lxqt configs/lxqt/lxqt.conf invalid"
-    fails=$((fails + 1))
-  fi
-fi
+'
 
 # fontconfig fonts.conf (XML parse; sans-serif -> Inter, monospace -> JetBrainsMono Nerd Font)
-fc_conf="$REPO_ROOT/configs/fontconfig/fonts.conf"
-if [ ! -f "$fc_conf" ]; then
-  echo "SKIP: configs/fontconfig/fonts.conf not present"
-elif ! command -v python3 >/dev/null 2>&1; then
-  echo "SKIP: python3 not found; cannot validate fonts.conf"
-else
-  if python3 -c 'import sys
+run_py_validator "configs/fontconfig/fonts.conf" "fonts.conf" \
+  "fontconfig configs/fontconfig/fonts.conf parses (sans-serif -> Inter, monospace -> JetBrainsMono Nerd Font)" \
+  "fontconfig configs/fontconfig/fonts.conf invalid" \
+  'import sys
 import xml.etree.ElementTree as ET
 root = ET.parse(sys.argv[1]).getroot()
 if root.tag != "fontconfig":
@@ -454,13 +447,7 @@ if not sans or sans[0] != "Inter":
 if not mono or mono[0] != "JetBrainsMono Nerd Font":
     print("fonts.conf error: monospace must prefer JetBrainsMono Nerd Font, got %r" % (mono,), file=sys.stderr)
     raise SystemExit(1)
-' "$fc_conf"; then
-    echo "PASS: fontconfig configs/fontconfig/fonts.conf parses (sans-serif -> Inter, monospace -> JetBrainsMono Nerd Font)"
-  else
-    echo "FAIL: fontconfig configs/fontconfig/fonts.conf invalid"
-    fails=$((fails + 1))
-  fi
-fi
+'
 
 # 5. Companion files (expected repo layout; missing files are reported)
 required_companions=(
