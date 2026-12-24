@@ -249,6 +249,14 @@ def _run_cmd(cmd):
         return None
 
 
+def _run_ok(cmd):
+    """Run a command and return its CompletedProcess only when it succeeded."""
+    res = _run_cmd(cmd)
+    if res is None or res.returncode != 0:
+        return None
+    return res
+
+
 def _which(name):
     try:
         return shutil.which(name)
@@ -267,27 +275,23 @@ def apply_volume_delta(delta):
         return True
 
     pactl = _which("pactl")
-    if pactl:
-        res = _run_cmd(
-            [pactl, "set-sink-volume", "@DEFAULT_SINK@", _fmt_delta(delta)]
-        )
-        if res is not None and res.returncode == 0:
-            return True
+    if pactl and _run_ok(
+        [pactl, "set-sink-volume", "@DEFAULT_SINK@", _fmt_delta(delta)]
+    ) is not None:
+        return True
 
     wpctl = _which("wpctl")
-    if wpctl:
-        res = _run_cmd(
-            [
-                wpctl,
-                "set-volume",
-                "-l",
-                "1.0",
-                "@DEFAULT_AUDIO_SINK@",
-                _wpctl_delta_arg(delta),
-            ]
-        )
-        if res is not None and res.returncode == 0:
-            return True
+    if wpctl and _run_ok(
+        [
+            wpctl,
+            "set-volume",
+            "-l",
+            "1.0",
+            "@DEFAULT_AUDIO_SINK@",
+            _wpctl_delta_arg(delta),
+        ]
+    ) is not None:
+        return True
     return False
 
 
@@ -295,16 +299,14 @@ def _pactl_volume_state():
     pactl = _which("pactl")
     if not pactl:
         return None
-    vol = _run_cmd([pactl, "get-sink-volume", "@DEFAULT_SINK@"])
-    if vol is None or vol.returncode != 0:
+    vol = _run_ok([pactl, "get-sink-volume", "@DEFAULT_SINK@"])
+    if vol is None:
         return None
     percent = parse_pactl_volume(vol.stdout)
     if percent is None:
         return None
-    muted = False
-    mute = _run_cmd([pactl, "get-sink-mute", "@DEFAULT_SINK@"])
-    if mute is not None and mute.returncode == 0:
-        muted = parse_pactl_mute(mute.stdout)
+    mute = _run_ok([pactl, "get-sink-mute", "@DEFAULT_SINK@"])
+    muted = parse_pactl_mute(mute.stdout) if mute is not None else False
     return VolumeState(percent, muted)
 
 
@@ -312,8 +314,8 @@ def _wpctl_volume_state():
     wpctl = _which("wpctl")
     if not wpctl:
         return None
-    res = _run_cmd([wpctl, "get-volume", "@DEFAULT_AUDIO_SINK@"])
-    if res is None or res.returncode != 0:
+    res = _run_ok([wpctl, "get-volume", "@DEFAULT_AUDIO_SINK@"])
+    if res is None:
         return None
     percent, muted = parse_wpctl_volume(res.stdout)
     if percent is None:
@@ -346,9 +348,8 @@ def _read_int_file(path):
         return None
 
 
-def pick_backlight_device(root=None):
-    """Return a usable backlight device name under root, or None."""
-    root = BACKLIGHT_ROOT if root is None else root
+def _backlight_names(root):
+    """Candidate device names in preferred order; None if root is unreadable."""
     try:
         names = sorted(
             name
@@ -359,32 +360,59 @@ def pick_backlight_device(root=None):
         return None
     ordered = [name for name in _PREFERRED_BACKLIGHT if name in names]
     ordered += [name for name in names if name not in ordered]
-    for name in ordered:
+    return ordered
+
+
+def _pick_backlight(root):
+    """(name, max_brightness) for the first usable device, or (None, None)."""
+    for name in _backlight_names(root) or ():
         maximum = _read_int_file(os.path.join(root, name, "max_brightness"))
         if maximum is not None and maximum > 0:
-            return name
-    return None
+            return name, maximum
+    return None, None
 
 
-def get_brightness_state(root=None, device=None):
-    """Return current ``BrightnessState(percent, device)`` from sysfs."""
+def pick_backlight_device(root=None):
+    """Return a usable backlight device name under root, or None."""
     root = BACKLIGHT_ROOT if root is None else root
-    name = device or pick_backlight_device(root)
-    if not name:
-        return BrightnessState(None, None)
+    return _pick_backlight(root)[0]
+
+
+def _brightness_snapshot(root, device=None):
+    """(name, dev_dir, raw, maximum) for one device, or all None if unusable."""
+    if device:
+        name, maximum = device, None
+    else:
+        name, maximum = _pick_backlight(root)
+        if not name:
+            return None, None, None, None
     dev_dir = os.path.join(root, name)
     if not os.path.isdir(dev_dir):
-        return BrightnessState(None, None)
+        return None, None, None, None
     raw = _read_int_file(os.path.join(dev_dir, "brightness"))
     if raw is None:
         raw = _read_int_file(os.path.join(dev_dir, "actual_brightness"))
-    maximum = _read_int_file(os.path.join(dev_dir, "max_brightness"))
+    if maximum is None:
+        maximum = _read_int_file(os.path.join(dev_dir, "max_brightness"))
+    return name, dev_dir, raw, maximum
+
+
+def _brightness_state(name, raw, maximum):
     percent = (
         parse_brightness_percent(raw, maximum)
         if raw is not None and maximum is not None
         else None
     )
     return BrightnessState(percent, name)
+
+
+def get_brightness_state(root=None, device=None):
+    """Return current ``BrightnessState(percent, device)`` from sysfs."""
+    root = BACKLIGHT_ROOT if root is None else root
+    name, _dev_dir, raw, maximum = _brightness_snapshot(root, device)
+    if not name:
+        return BrightnessState(None, None)
+    return _brightness_state(name, raw, maximum)
 
 
 def _brightnessctl_set(device, target, maximum):
@@ -399,8 +427,7 @@ def _brightnessctl_set(device, target, maximum):
         [brightnessctl, "-q", "set", f"{percent}%"],
     ]
     for cmd in commands:
-        res = _run_cmd(cmd)
-        if res is not None and res.returncode == 0:
+        if _run_ok(cmd) is not None:
             return True
     return False
 
@@ -409,39 +436,32 @@ def apply_brightness_delta(delta, root=None, device=None):
     """Adjust brightness by percentage points and return the new state."""
     delta = _coerce_delta(delta)
     root = BACKLIGHT_ROOT if root is None else root
-    name = device or pick_backlight_device(root)
+    name, dev_dir, raw, maximum = _brightness_snapshot(root, device)
     if not name:
         return BrightnessState(None, None)
-    dev_dir = os.path.join(root, name)
-    if not os.path.isdir(dev_dir):
-        return BrightnessState(None, None)
-    raw = _read_int_file(os.path.join(dev_dir, "brightness"))
-    if raw is None:
-        raw = _read_int_file(os.path.join(dev_dir, "actual_brightness"))
-    maximum = _read_int_file(os.path.join(dev_dir, "max_brightness"))
     if raw is None or maximum is None or maximum <= 0:
         return BrightnessState(None, name)
 
-    if delta != 0:
-        target = compute_brightness_target(raw, maximum, delta)
-        if target is None:
-            return get_brightness_state(root=root, device=name)
-        wrote = False
-        try:
-            with open(
-                os.path.join(dev_dir, "brightness"), "w", encoding="ascii"
-            ) as handle:
-                handle.write(str(target))
-            wrote = True
-        except OSError as exc:
-            logger.debug(
-                "osd: sysfs brightness write failed (%s); trying brightnessctl",
-                exc,
-            )
-        if not wrote:
-            wrote = _brightnessctl_set(name, target, maximum)
-        if not wrote:
-            logger.debug("osd: brightness fallback unavailable for %s", name)
+    if delta == 0:
+        return _brightness_state(name, raw, maximum)
+    target = compute_brightness_target(raw, maximum, delta)
+    if target is None:
+        return get_brightness_state(root=root, device=name)
+    try:
+        with open(
+            os.path.join(dev_dir, "brightness"), "w", encoding="ascii"
+        ) as handle:
+            handle.write(str(target))
+    except OSError as exc:
+        logger.debug(
+            "osd: sysfs brightness write failed (%s); trying brightnessctl",
+            exc,
+        )
+    else:
+        return _brightness_state(name, target, maximum)
+    if _brightnessctl_set(name, target, maximum):
+        return get_brightness_state(root=root, device=name)
+    logger.debug("osd: brightness fallback unavailable for %s", name)
     return get_brightness_state(root=root, device=name)
 
 

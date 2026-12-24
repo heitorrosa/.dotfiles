@@ -235,6 +235,18 @@ def _tray_chevron_points(size):
     return [(size * 0.36, mid - half), (size * 0.58, mid), (size * 0.36, mid + half)]
 
 
+_TRAY_ORDER_UNSET = object()
+
+
+def _tray_order_signature(path):
+    """Cheap order-file fingerprint: (mtime_ns, size, inode), None if absent."""
+    try:
+        stat = os.stat(Path(path).expanduser())
+    except Exception:
+        return None
+    return (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+
+
 def _tray_load_order(path):
     """Order ids from the JSON file; a missing or broken file is ignored."""
     try:
@@ -559,6 +571,7 @@ class TrayStatusNotifier(TrayStatusNotifierBase):
         self.order_path = str(config.pop("order_path", TRAY_ORDER_PATH))
         self.max_visible = int(config.pop("max_visible", 0) or 0)
         self._tray_order = _tray_load_order(self.order_path)
+        self._tray_order_stamp = _TRAY_ORDER_UNSET
         self._tray_picked = None
         self._tray_popup = None
         super().__init__(**config)
@@ -575,10 +588,14 @@ class TrayStatusNotifier(TrayStatusNotifierBase):
         The order file is shared by every bar's tray, so it is re-read instead
         of trusting the copy loaded at init: a reorder on one screen shows on
         the other and a stale tray cannot overwrite it on its next place.
+        Skip the read while (mtime_ns, size, inode) matches the last load.
         """
-        saved = _tray_load_order(self.order_path)
-        if saved:
-            self._tray_order = saved
+        stamp = _tray_order_signature(self.order_path)
+        if stamp != getattr(self, "_tray_order_stamp", _TRAY_ORDER_UNSET):
+            saved = _tray_load_order(self.order_path)
+            self._tray_order_stamp = stamp
+            if saved:
+                self._tray_order = saved
         return _tray_apply_order(self._tray_items(), self._tray_order)
 
     def _tray_layout(self):
@@ -605,6 +622,7 @@ class TrayStatusNotifier(TrayStatusNotifierBase):
         self._tray_order = _tray_prune_order(self._tray_order, self._tray_items())
         self._tray_picked = None
         _tray_save_order(self.order_path, self._tray_order)
+        self._tray_order_stamp = _TRAY_ORDER_UNSET
         self.draw()
 
     def _tray_cancel_pick(self):

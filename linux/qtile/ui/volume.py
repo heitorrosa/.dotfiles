@@ -32,6 +32,7 @@ VOLUME_ROW_HEIGHT = 26
 VOLUME_MAX_DEVICE_ROWS = 5
 VOLUME_MAX_STREAM_ROWS = 6
 VOLUME_POLL_INTERVAL = 1.0
+PACTL_TIMEOUT = 0.2
 
 # Default row palette; config.py passes its rice palette explicitly.
 PALETTE = {
@@ -110,6 +111,17 @@ def parse_wpctl_volume(text):
 # Default sink via pactl
 
 
+def _run_pactl_raw(*args):
+    """Run pactl with the shared short timeout; raises like subprocess.run."""
+    return subprocess.run(
+        ["pactl", *args],
+        capture_output=True,
+        text=True,
+        timeout=PACTL_TIMEOUT,
+        check=False,
+    )
+
+
 def run_pactl(*args):
     """Run one pactl command; stdout on success, None when unavailable.
 
@@ -117,13 +129,7 @@ def run_pactl(*args):
     hung pipewire must not freeze the WM for seconds.
     """
     try:
-        result = subprocess.run(
-            ["pactl", *args],
-            capture_output=True,
-            text=True,
-            timeout=0.2,
-            check=False,
-        )
+        result = _run_pactl_raw(*args)
     except Exception:
         logger.debug("pactl %s failed", " ".join(args), exc_info=True)
         return None
@@ -133,14 +139,17 @@ def run_pactl(*args):
     return result.stdout or ""
 
 
+def query_pactl_volume_mute(run=None):
+    """(volume, muted) from a pactl runner; None fields when unknown."""
+    run = run or run_pactl
+    volume = parse_pactl_volume(run("get-sink-volume", "@DEFAULT_SINK@"))
+    muted = parse_pactl_mute(run("get-sink-mute", "@DEFAULT_SINK@"))
+    return volume, muted
+
+
 def query_volume_state(widget=None):
     """Current default-sink volume/mute, falling back to the widget state."""
-    volume = parse_pactl_volume(
-        run_pactl("get-sink-volume", "@DEFAULT_SINK@")
-    )
-    muted = parse_pactl_mute(
-        run_pactl("get-sink-mute", "@DEFAULT_SINK@")
-    )
+    volume, muted = query_pactl_volume_mute()
     if volume is None and widget is not None:
         volume = clamp_percent(getattr(widget, "_volume", None))
     if muted is None and widget is not None:
@@ -628,7 +637,7 @@ class VolumeIconMixin:
     def _pactl(self, *args):
         cmd = ["pactl", *args]
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=1.0, check=False)
+            res = _run_pactl_raw(*args)
         except Exception as exc:
             if not self._pactl_warned:
                 self._pactl_warned = True
@@ -644,15 +653,13 @@ class VolumeIconMixin:
         return res
 
     def _query_volume_state(self):
-        volume = None
-        muted = None
-        res = self._pactl("get-sink-volume", "@DEFAULT_SINK@")
-        if res is not None and res.returncode == 0:
-            volume = parse_pactl_volume(res.stdout or "")
-        res = self._pactl("get-sink-mute", "@DEFAULT_SINK@")
-        if res is not None and res.returncode == 0:
-            muted = parse_pactl_mute(res.stdout or "")
-        return volume, muted
+        def _run(*args):
+            res = self._pactl(*args)
+            if res is None or res.returncode != 0:
+                return None
+            return res.stdout or ""
+
+        return query_pactl_volume_mute(_run)
 
     def _initial_volume_query(self):
         if getattr(self, "finalized", False) or not self.volume_enabled:
