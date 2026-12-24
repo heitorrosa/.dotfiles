@@ -282,11 +282,18 @@ def _gtk_settings_problems(label, settings):
     ]
 
 
-def gtk_theme_problems(css_path=None, settings_path=None, lxqt_path=None):
+def gtk_theme_problems(
+    css_path=None, settings_path=None, lxqt_path=None, gtk4_settings_path=None
+):
     problems = []
     cpath = Path(css_path) if css_path else REPO / "configs/gtk-3.0/gtk.css"
     spath = Path(settings_path) if settings_path else REPO / "configs/gtk-3.0/settings.ini"
     lpath = Path(lxqt_path) if lxqt_path else REPO / "configs/lxqt/lxqt.conf"
+    g4path = (
+        Path(gtk4_settings_path)
+        if gtk4_settings_path
+        else REPO / "configs/gtk-4.0/settings.ini"
+    )
     css = _read_source(cpath)
     if css is None or not css.strip():
         return [f"missing/empty gtk.css: {cpath}"]
@@ -306,6 +313,11 @@ def gtk_theme_problems(css_path=None, settings_path=None, lxqt_path=None):
         problems.append(f"cannot read gtk settings.ini: {spath}")
     else:
         problems.extend(_gtk_settings_problems("gtk settings.ini", settings))
+    settings4 = _read_source(g4path)
+    if settings4 is None:
+        problems.append(f"cannot read gtk-4.0 settings.ini: {g4path}")
+    else:
+        problems.extend(_gtk_settings_problems("gtk-4.0 settings.ini", settings4))
     lxqt = _read_source(lpath)
     if lxqt is None:
         problems.append(f"cannot read lxqt.conf: {lpath}")
