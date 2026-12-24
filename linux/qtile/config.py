@@ -87,9 +87,7 @@ from ui.bar import (
     VolumeDockWidget,
     _rounded_rect_shape_rows,
     _show_desktop_strip,
-    extension_defaults,
     screens,
-    widget_defaults,
 )
 from ui.flyout import Flyout
 from ui.desktop import (
@@ -137,77 +135,38 @@ from ui.volume import (
     volume_stream_rows,
 )
 
-from ui.tray import (
-    TRAY_HIDE_PATTERNS,
-    TrayStatusNotifier,
-    _tray_item_hidden,
-)
 from ui.battery import (
-    BATTERY_NAME,
     BATTERY_PROGRESS_CELLS,
-    BATTERY_ROW_HEIGHT,
     BatteryFlyout,
-    POWER_SUPPLY_ROOT,
     SysBattery,
-    _apply_power_mode,
-    _battery_device_line,
-    _battery_device_names,
-    _battery_device_state,
     _battery_glyph,
-    _battery_percent,
-    _battery_popup_data,
     _battery_popup_lines,
     _battery_present,
     _battery_progress_bar,
     _battery_progress_cells,
-    _battery_seconds_left,
-    _battery_status,
     _battery_status_line,
     _battery_summary,
-    _detect_battery_name,
     _format_battery_duration,
-    _format_battery_status,
     _parse_platform_profile,
     _parse_powerprofiles_list,
-    _power_mode_label,
     _power_mode_state,
-    _read_text_file,
     _set_power_mode,
-    _show_battery_popup,
-    _sysfs_int,
-    _sysfs_text,
 )
 from ui.network import (
-    NETWORK_EDITOR_PACKAGE,
-    NETWORK_MAX_DEVICE_ROWS,
-    NETWORK_PACKAGE,
-    NETWORK_POLL_INTERVAL,
-    NETWORK_POPUP_WIDTH,
-    NETWORK_ROW_HEIGHT,
-    NetworkFlyout,
     SysNetwork,
-    _apply_network_action,
-    _connection_editor_available,
     _device_connected,
     _network_address_line,
-    _network_device_line,
     _network_flyout_signature,
     _network_popup_lines,
     _network_primary_device,
-    _network_state_label,
-    _nmcli_available,
     _nmcli_split,
     _open_connection_editor,
     _parse_nmcli_addresses,
     _parse_nmcli_device_status,
     _parse_nmcli_wifi_list,
     _query_network_flyout_state,
-    _rebuild_network_popup,
-    _run_nmcli,
     _set_device_connected,
     _set_wifi_radio,
-    _show_network_popup,
-    _update_network_flyout,
     _wifi_action_label,
 )
 
@@ -322,6 +281,15 @@ ACCENT_WALLPAPER = ACCENT
 for _role, _value in WALLPAPER_PALETTE.items():
     globals()["WALLPAPER_" + _role] = _value
 del _role, _value
+
+_POPUP_ITEM_STYLE = dict(
+    font=FONT,
+    fontsize=11,
+    foreground=FG,
+    foreground_highlighted=BAR_BG,
+    highlight=ACCENT,
+    highlight_method="block",
+)
 
 # Motion: global multiplier for every widget tween duration; 0 jumps to the
 # end state (ANIMATION.md §1 "Scalable and skippable").
@@ -1301,14 +1269,6 @@ def _show_task_context_menu(qtile, win, widget=None):
                     fn()
                 except Exception:
                     pass
-        item_style = dict(
-            font=FONT,
-            fontsize=11,
-            foreground=FG,
-            foreground_highlighted=BAR_BG,
-            highlight=ACCENT,
-            highlight_method="block",
-        )
         above_label = "Unkeep above" if _is_kept_above(win) else "Keep above"
         entries = [
             ("Minimize", lambda w=win: _window_toggle_minimize(w)),
@@ -1323,7 +1283,7 @@ def _show_task_context_menu(qtile, win, widget=None):
                 items.append(PopupMenuItem(
                     text=text,
                     mouse_callbacks={"Button1": callback},
-                    **item_style,
+                    **_POPUP_ITEM_STYLE,
                 ))
             except Exception:
                 try:
@@ -1374,12 +1334,7 @@ def _show_task_context_menu(qtile, win, widget=None):
             sw = float(getattr(screen, "width", 0) or 0)
             sh = float(getattr(screen, "height", 0) or 0)
             bar = SimpleNamespace(x=sx, y=sy + sh, width=sw, height=0, screen=screen)
-        anchor_x = px
-        if anchor_x is None:
-            bar_x = float(getattr(bar, "x", 0) or 0)
-            bar_w = float(getattr(bar, "width", 0) or 0)
-            anchor_x = bar_x + bar_w / 2.0
-        menu_x, menu_y = _task_menu_position(bar, qtile, anchor_x, menu_w, menu_h)
+        menu_x, menu_y = _task_menu_position(bar, qtile, px, menu_w, menu_h)
         _task_menu_popup = menu
         try:
             menu.show(x=menu_x, y=menu_y, relative_to=1)
@@ -1462,8 +1417,6 @@ def _win_togroup(qtile, name):
         screen = getattr(getattr(win, "group", None), "screen", None)
     index = _screen_index(qtile, screen) if screen is not None else 0
     target_name = _pair_group_name(base, index)
-    if target_name not in WORKSPACE_BASES and not target_name.endswith("b"):
-        target_name = base
     try:
         try:
             win.togroup(target_name, switch_group=False)
@@ -1630,37 +1583,36 @@ def _alt_tab_rofi_fallback():
         logger.exception("Alt+Tab rofi fallback failed")
 
 
-def _alt_tab_next(qtile):
+def _alt_tab_dispatch(message, action):
     if switcher is None:
         _alt_tab_rofi_fallback()
         return
     try:
-        switcher.next(qtile, mru=_mru)
+        action()
     except Exception:
-        logger.exception("Alt+Tab next failed; falling back to rofi window")
+        logger.exception(message)
         _alt_tab_rofi_fallback()
+
+
+def _alt_tab_next(qtile):
+    _alt_tab_dispatch(
+        "Alt+Tab next failed; falling back to rofi window",
+        lambda: switcher.next(qtile, mru=_mru),
+    )
 
 
 def _alt_tab_previous(qtile):
-    if switcher is None:
-        _alt_tab_rofi_fallback()
-        return
-    try:
-        switcher.previous(qtile, mru=_mru)
-    except Exception:
-        logger.exception("Alt+Tab previous failed; falling back to rofi window")
-        _alt_tab_rofi_fallback()
+    _alt_tab_dispatch(
+        "Alt+Tab previous failed; falling back to rofi window",
+        lambda: switcher.previous(qtile, mru=_mru),
+    )
 
 
 def _alt_tab_next_pair(qtile):
-    if switcher is None:
-        _alt_tab_rofi_fallback()
-        return
-    try:
-        switcher.next(qtile, mru=_mru, all_monitors=True)
-    except Exception:
-        logger.exception("Win+Alt+Tab all-monitor switcher failed; falling back to rofi")
-        _alt_tab_rofi_fallback()
+    _alt_tab_dispatch(
+        "Win+Alt+Tab all-monitor switcher failed; falling back to rofi",
+        lambda: switcher.next(qtile, mru=_mru, all_monitors=True),
+    )
 
 
 def _task_view(qtile):
@@ -1719,41 +1671,33 @@ def _show_power_menu(qtile):
             except Exception:
                 pass
         _power_menu = None
-        item_style = dict(
-            font=FONT,
-            fontsize=11,
-            foreground=FG,
-            foreground_highlighted=BAR_BG,
-            highlight=ACCENT,
-            highlight_method="block",
-        )
         items = [
             PopupMenuItem(
                 text="Lock",
                 mouse_callbacks={
                     "Button1": lazy.spawn("light-locker-command -l")
                 },
-                **item_style,
+                **_POPUP_ITEM_STYLE,
             ),
             PopupMenuItem(
                 text="Suspend",
                 mouse_callbacks={"Button1": lazy.spawn("systemctl suspend")},
-                **item_style,
+                **_POPUP_ITEM_STYLE,
             ),
             PopupMenuItem(
                 text="Reboot",
                 mouse_callbacks={"Button1": lazy.spawn("systemctl reboot")},
-                **item_style,
+                **_POPUP_ITEM_STYLE,
             ),
             PopupMenuItem(
                 text="Power off",
                 mouse_callbacks={"Button1": lazy.spawn("systemctl poweroff")},
-                **item_style,
+                **_POPUP_ITEM_STYLE,
             ),
             PopupMenuItem(
                 text="Log out",
                 mouse_callbacks={"Button1": lazy.shutdown()},
-                **item_style,
+                **_POPUP_ITEM_STYLE,
             ),
         ]
         _power_menu = PopupMenu.generate(
