@@ -17,6 +17,8 @@ import sys
 import tempfile
 import time
 
+from .geometry import _get as _safe_getattr
+
 try:
     from qtile_extras.popup.toolkit import PopupGridLayout, PopupImage, PopupText
 except Exception:  # pragma: no cover - optional dependency
@@ -39,13 +41,6 @@ def configure(palette=None, loaded=None):
     PALETTE.update(palette)
 _PREVIEW_SYNC_BUDGET = 0.15
 _PREVIEW_PREWARM_SLICE = 0.03
-
-
-def _safe_getattr(obj, name, default=None):
-    try:
-        return getattr(obj, name, default)
-    except Exception:
-        return default
 
 
 def _preview_strip_index(x, count, cell_width, margin=4):

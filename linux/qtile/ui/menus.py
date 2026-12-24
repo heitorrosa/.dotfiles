@@ -10,8 +10,7 @@ from __future__ import annotations
 import logging
 
 from .flyout import close_qtile_popup, show_qtile_popup
-from .geometry import menu_position
-from .previews import _safe_getattr
+from .geometry import _get as _safe_getattr, menu_position
 
 try:
     from qtile_extras.popup.menu import PopupMenu, PopupMenuItem
