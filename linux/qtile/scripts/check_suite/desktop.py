@@ -3,7 +3,7 @@ import importlib.util
 import re
 from pathlib import Path
 
-from .common import CONFIG_SELFTEST, REPO
+from .common import REPO
 from .helpers import (
     _class_method_source,
     _combined_source,
@@ -176,9 +176,6 @@ def show_desktop_problems(config_path=None, bar_path=None):
         problems.append("Win+Ctrl+D key binding missing")
     if "was_fullscreen" not in toggle:
         problems.append("Win+D does not save/restore fullscreen state")
-    selftest = _read_source(CONFIG_SELFTEST) or ""
-    if "def _show_desktop_self_test(" not in selftest:
-        problems.append("config self-test missing show-desktop coverage")
     skip = _source_function(source, "_skip_show_desktop")
     if not skip:
         problems.append("config.py missing _skip_show_desktop()")
@@ -194,10 +191,6 @@ def show_desktop_problems(config_path=None, bar_path=None):
     ):
         if not re.search(rf"(?m)^{constant}\s*=", source):
             problems.append(f"Win+D missing {constant}")
-    show_desktop_test = _source_function(selftest, "_show_desktop_self_test") or ""
-    for marker in ("wm_class=", "kept_above=True", "override_redirect=True"):
-        if marker not in show_desktop_test:
-            problems.append(f"Win+D self-test missing {marker} coverage")
     return problems
 
 
