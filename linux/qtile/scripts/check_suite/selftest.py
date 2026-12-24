@@ -1267,6 +1267,136 @@ Device: /org/freedesktop/UPower/devices/battery_BAT0
             "missing generated accent uses warm default",
             cfg._load_wallpaper_accent(base / "absent-colors.py") == "#d2b48c",
         )
+        fixture_roles = {
+            "BG": "#112233",
+            "FG": "#223344",
+            "FG_DIM": "#334455",
+            "FG_MUTED": "#445566",
+            "ACCENT": "#556677",
+            "SEL": "#667788",
+            "HOVER": "#778899",
+            "HAIR": "#8899aa",
+            "BORDER": "#99aabb",
+            "CURSOR": "#aabbcc",
+        }
+        fixture_colors = [
+            f'WALLPAPER_{role} = "{value}"\n'
+            for role, value in fixture_roles.items()
+        ]
+        fixture_colors.append('ACCENT_WALLPAPER = "#556677"\n')
+        fixture_colors.extend(
+            f'WALLPAPER_COLOR{i} = "#{i:02x}{(i + 1):02x}{(i + 2):02x}"\n'
+            for i in range(16)
+        )
+        fixture_home = base / "fixture-home"
+        fixture_file = fixture_home / ".cache/wallpaper-theme/qtile_colors.py"
+        fixture_file.parent.mkdir(parents=True)
+        fixture_file.write_text("".join(fixture_colors), encoding="utf-8")
+        loaded = cfg._load_wallpaper_palette(fixture_file)
+        expect(
+            "fixture wallpaper theme loads every WALLPAPER_* role",
+            all(loaded[role] == value for role, value in fixture_roles.items())
+            and loaded["COLOR15"] == "#0f1011",
+        )
+        probe = """import config
+expected = {
+    "BAR_BG": "#112233", "FG": "#223344", "FG_DIM": "#334455",
+    "FG_MUTED": "#445566", "ACCENT": "#556677", "SEL": "#667788",
+    "HOVER": "#778899", "HAIR": "#8899aa", "BORDER": "#99aabb",
+    "CURSOR": "#aabbcc",
+}
+assert config.WALLPAPER_THEME_LOADED is True
+for name, value in expected.items():
+    assert getattr(config, name) == value, (name, getattr(config, name), value)
+assert config.PILL_BG == "#112233ee"
+assert config.DANGER == "#d25a4e"
+assert config.ANSI_COLORS[1] == "#010203"
+assert config.WALLPAPER_PALETTE["COLOR15"] == "#0f1011"
+ui_bar = config.ui_bar
+assert ui_bar.BAR_BG == "#112233" and ui_bar.PILL_BG == "#112233ee"
+assert ui_bar.GROUPBOX_CORE["this_current_screen_border"] == "#556677"
+assert ui_bar.GROUPBOX_CORE["foreground"] == "#334455"
+assert ui_bar.TASKLIST["border"] == "#667788"
+ui_bar.build_screens()
+widgets = list(config.screens[0].bottom.widgets)
+groupbox = next(w for w in widgets if isinstance(w, ui_bar.CompactGroupBox))
+tasklist = next(w for w in widgets if isinstance(w, ui_bar.TaskList))
+dock = next(w for w in widgets if isinstance(w, ui_bar.DockWidget))
+assert groupbox.this_current_screen_border == "#556677"
+assert groupbox.urgent_border == "#d25a4e"
+assert groupbox.foreground == "#334455"
+assert tasklist.border == "#667788"
+assert tasklist.urgent_border == "#556677"
+assert dock.pill_background == "#112233ee"
+rebuilt = [item for item in ui_bar.FloatingPillBar.EXTRA_DEFAULTS
+           if item[0] == "pill_background"][0][1]
+assert rebuilt == "#112233ee", rebuilt
+import dock as dock_module
+import osd as osd_module
+import mouse_spotlight as spotlight_module
+import screen_ruler as ruler_module
+import switcher as switcher_module
+import ui.dock_draw as dock_draw
+import ui.previews as previews
+dock_defaults = {name: value for name, value, _desc in dock_module.DockWidget.defaults}
+assert dock_defaults["foreground"] == "#223344"
+assert dock_defaults["foreground_dim"] == "#334455"
+assert dock_defaults["accent"] == "#556677"
+assert dock_defaults["danger"] == "#d25a4e"
+assert dock_defaults["pill_background"] == dock_defaults["controls_background"] == "#112233ee"
+assert dock_defaults["pill_border"] == "#8899aa"
+assert dock_defaults["hover_background"] == "#778899b0"
+assert dock_defaults["active_background"] == dock_defaults["menu_highlight"] == "#667788"
+assert dock_defaults["menu_background"] == "#112233f2"
+assert dock_module.PALETTE["ACCENT"] == "#556677"
+assert switcher_module.BG == "#112233"
+assert switcher_module.BORDER == "#99aabb"
+assert switcher_module.ACCENT == "#556677"
+assert switcher_module.FG == "#223344"
+assert switcher_module.THUMB_BG == "#778899"
+assert switcher_module.CARD_BG_SELECTED == "#667788"
+assert osd_module.BG == "#112233"
+assert osd_module.BORDER == "#99aabb"
+assert osd_module.ACCENT == "#556677"
+assert osd_module.FG == "#223344"
+assert osd_module.TRACK == "#778899"
+assert spotlight_module.SPOTLIGHT_BG == "#112233"
+assert spotlight_module.SPOTLIGHT_RING == "#556677"
+assert ruler_module.BOX_COLOR == "#556677"
+assert ruler_module.FILL_COLOR == "#55667722"
+assert ruler_module.LABEL_BG == "#112233dd"
+assert ruler_module.LABEL_FG == "#223344"
+assert previews.PALETTE["THUMB_BG"] == "#778899"
+assert dock_draw.PALETTE["CONTROLS_BG"] == "#112233ee"
+for module in (config.ui_tray, config.ui_battery, config.ui_network):
+    assert module.PALETTE["FG"] == "#223344"
+    assert module.PALETTE["ACCENT"] == "#556677"
+    assert module.PALETTE["BAR_BG"] == "#112233"
+    assert module.PALETTE["DANGER"] == "#d25a4e"
+    assert module.PALETTE["ANSI_COLORS"][1] == "#010203"
+assert config.ui_volume.PALETTE["fg"] == "#223344"
+assert config.ui_volume.PALETTE["accent"] == "#556677"
+print("ok fixture palette")
+"""
+        env = os.environ.copy()
+        env["HOME"] = str(fixture_home)
+        env["PYTHONPATH"] = str(REPO) + (
+            os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+        )
+        probe_result = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=str(REPO),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        expect(
+            "fixture palette lands in config constants and bar widgets",
+            probe_result.returncode == 0
+            and probe_result.stdout.strip() == "ok fixture palette",
+            probe_result.stderr.strip()[-300:],
+        )
 
         ui_bar = cfg.ui_bar
         old_palette = {name: getattr(ui_bar, name) for name in ui_bar._PALETTE}

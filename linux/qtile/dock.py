@@ -168,6 +168,50 @@ from ui.dock_draw import (
     fit_icon_rect as _fit_icon_rect,
     icon_size,
 )
+
+# Warm dock defaults remain the fallback when no wallpaper theme is loaded.
+PALETTE = {
+    "FONT": "JetBrainsMono Nerd Font",
+    "BG": "#1a1714",
+    "FG": "#f2eee8",
+    "FG_DIM": "#b3aba0",
+    "ACCENT": "#d2b48c",
+    "SEL": "#3a3028",
+    "HOVER": "#2f2822",
+    "HAIR": "#3b332b",
+    "DANGER": "#d25a4e",
+    "COLOR1": "#d25a4e",
+}
+
+
+def configure(palette=None, loaded=None):
+    """Apply the wallpaper palette to DockWidget's fallback defaults."""
+    if not palette:
+        return
+    if loaded is None:
+        loaded = True
+    PALETTE.update(palette)
+    if not loaded or "DockWidget" not in globals():
+        return
+    bg = palette.get("BG", PALETTE["BG"])
+    values = {
+        "font": palette.get("FONT", "JetBrainsMono Nerd Font"),
+        "foreground": palette.get("FG", PALETTE["FG"]),
+        "foreground_dim": palette.get("FG_DIM", PALETTE["FG_DIM"]),
+        "accent": palette.get("ACCENT", PALETTE["ACCENT"]),
+        "danger": PALETTE["DANGER"],
+        "pill_background": bg + "ee",
+        "pill_border": palette.get("HAIR", PALETTE["HAIR"]),
+        "controls_background": bg + "ee",
+        "hover_background": palette.get("HOVER", PALETTE["HOVER"]) + "b0",
+        "active_background": palette.get("SEL", PALETTE["SEL"]),
+        "menu_background": bg + "f2",
+        "menu_highlight": palette.get("SEL", PALETTE["SEL"]),
+    }
+    defaults = DockWidget.defaults
+    for index, (name, value, desc) in enumerate(defaults):
+        if name in values:
+            defaults[index] = (name, values[name], desc)
 from ui.menus import MenuMixin, _menu_geometry_self_test
 from ui.volume import VolumeIconMixin
 from ui.previews import (
@@ -761,6 +805,7 @@ class DockWidget(PreviewMixin, MenuMixin, VolumeIconMixin, base._Widget):
         ("show_labels", False, "Draw item names under icons."),
         ("label_size", 8, "Label font size in pixels."),
         ("show_controls", True, "Show hover minimize/maximize/close controls."),
+        ("controls_background", None, "Hover control circle fill; palette fallback when None."),
         ("control_size", 12, "Diameter of hover window control buttons."),
         ("hover_background", "#2f2822b0", "Highlight behind the hovered item."),
         ("active_background", "#3a3028", "Fill behind the active/focused item."),
@@ -2134,6 +2179,7 @@ class DockWidget(PreviewMixin, MenuMixin, VolumeIconMixin, base._Widget):
             show_labels=self.show_labels,
             label_size=self.label_size,
             muted=self._muted,
+            controls_background=self.controls_background,
         )
 
     def _clear_colour(self):

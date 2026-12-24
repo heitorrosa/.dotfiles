@@ -102,6 +102,22 @@ ACCENT = "#d2b48c"
 FG = "#f2eee8"
 TRACK = "#2f2822"
 FONT = "JetBrainsMono Nerd Font"
+PALETTE = {
+    "BG": BG, "BORDER": BORDER, "ACCENT": ACCENT, "FG": FG, "HOVER": TRACK,
+}
+
+
+def configure(palette=None, loaded=None):
+    global BG, BORDER, ACCENT, FG, TRACK
+    if not palette:
+        return
+    BG = palette.get("BG", BG)
+    BORDER = palette.get("BORDER", BORDER)
+    ACCENT = palette.get("ACCENT", ACCENT)
+    FG = palette.get("FG", FG)
+    TRACK = palette.get("HOVER", TRACK)
+    PALETTE.update(palette)
+    PALETTE.update(BG=BG, BORDER=BORDER, ACCENT=ACCENT, FG=FG, HOVER=TRACK)
 FONTSIZE = 12
 OSD_WIDTH = 240
 OSD_HEIGHT = 76

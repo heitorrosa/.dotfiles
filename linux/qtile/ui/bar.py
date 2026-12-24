@@ -57,6 +57,14 @@ SEL = "#3a3028"
 HOVER = "#2f2822"
 HAIR = "#3b332b"
 BORDER = "#4a4035"
+DANGER = "#d25a4e"
+CURSOR = ACCENT
+ANSI_COLORS = (
+    "#1c1916", "#d25a4e", "#9fbf7a", "#d8bd94",
+    "#7fa6c9", "#b987b5", "#8fb8b0", "#d8d6d2",
+    "#5f574f", "#e07a6e", "#b6d69b", "#e8cba6",
+    "#9bbddb", "#d0a8cd", "#abd1c8", "#f2eee8",
+)
 
 
 # --------------------------------------------------------------- interface
@@ -115,7 +123,8 @@ _CALLBACKS = (
 
 _PALETTE = (
     "FONT", "BAR_BG", "PILL_BG", "TRANSPARENT", "FG", "FG_DIM", "FG_MUTED",
-    "ACCENT", "SEL", "HOVER", "HAIR", "BORDER",
+    "ACCENT", "SEL", "HOVER", "HAIR", "BORDER", "DANGER", "CURSOR",
+    "ANSI_COLORS",
 )
 
 
@@ -1009,7 +1018,7 @@ GROUPBOX_CORE = dict(
     other_current_screen_border=FG_MUTED,
     other_screen_border=FG_MUTED,
     urgent_alert_method="block",
-    urgent_border="#d25a4e",
+    urgent_border=DANGER,
     borderwidth=0,
     padding_x=4,
     padding_y=2,
@@ -1076,10 +1085,11 @@ def _dock_widget():
             foreground=FG,
             foreground_dim=FG_DIM,
             accent=ACCENT,
-            danger="#d25a4e",
+            danger=DANGER,
             background=TRANSPARENT,
             clear_color=TRANSPARENT,
-            pill_background=None,
+            pill_background=PILL_BG,
+            controls_background=PILL_BG,
             pill_border=HAIR,
             pill_border_width=0,
             pill_margin=0,
@@ -1127,10 +1137,11 @@ def _volume_widget():
             foreground=FG,
             foreground_dim=FG_DIM,
             accent=ACCENT,
-            danger="#d25a4e",
+            danger=DANGER,
             background=TRANSPARENT,
             clear_color=TRANSPARENT,
-            pill_background=None,
+            pill_background=PILL_BG,
+            controls_background=PILL_BG,
             pill_border=HAIR,
             pill_border_width=0,
             pill_margin=0,
@@ -1195,6 +1206,7 @@ def _refresh_palette_views():
         this_screen_border=FG_DIM,
         other_current_screen_border=FG_MUTED,
         other_screen_border=FG_MUTED,
+        urgent_border=DANGER,
         background=TRANSPARENT,
     )
     TASKLIST.update(

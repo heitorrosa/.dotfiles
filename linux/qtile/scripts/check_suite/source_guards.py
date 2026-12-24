@@ -495,15 +495,52 @@ def wallpaper_theme_problems(config_path=None, xprofile_path=None):
             problems.append("_repaint_wallpaper does not resolve the theme state")
         if "_spawn(" not in repaint:
             problems.append("_repaint_wallpaper is no longer fire-and-forget")
+        reader = _source_function(cfg, "_read_wallpaper_palette") or ""
+        loader = _source_function(cfg, "_load_wallpaper_palette") or ""
         accent = _source_function(cfg, "_load_wallpaper_accent") or ""
-        if not accent:
-            problems.append("config.py missing _load_wallpaper_accent()")
+        if not reader:
+            problems.append("config.py missing _read_wallpaper_palette()")
         else:
-            for needle in ("wallpaper-theme/qtile_colors.py", "fullmatch"):
-                if needle not in accent:
-                    problems.append(f"_load_wallpaper_accent missing {needle}")
-        if not re.search(r"(?m)^ACCENT\s*=\s*_load_wallpaper_accent\(\)", cfg):
-            problems.append("config.py ACCENT is not loaded from the wallpaper theme")
+            for needle in (
+                "wallpaper-theme/qtile_colors.py",
+                "fullmatch",
+                "WARM_PALETTE",
+                "dict(WARM_PALETTE)",
+            ):
+                if needle not in reader:
+                    problems.append(f"_read_wallpaper_palette missing {needle}")
+            if "^#[0-9a-fA-F]{6}$" not in cfg:
+                problems.append("config.py missing wallpaper hex validation regex")
+        if not loader or "_read_wallpaper_palette" not in loader:
+            problems.append("config.py missing _load_wallpaper_palette() loader")
+        if not accent or "_load_wallpaper_palette" not in accent:
+            problems.append("config.py missing _load_wallpaper_accent() loader")
+        if not re.search(
+            r"(?m)^WALLPAPER_PALETTE(?:\s*,\s*WALLPAPER_THEME_LOADED)?\s*=\s*_read_wallpaper_palette\(\)",
+            cfg,
+        ):
+            problems.append("config.py WALLPAPER_PALETTE is not loaded from the wallpaper theme")
+        if not re.search(r'(?m)^PILL_BG\s*=\s*BAR_BG\s*\+\s*"ee"', cfg):
+            problems.append("config.py PILL_BG is not derived from loaded BAR_BG")
+        if not re.search(r'(?m)^DANGER\s*=\s*"#d25a4e"\s*$', cfg):
+            problems.append("config.py DANGER must be the fixed semantic #d25a4e")
+        for variable, role in (
+            ("BAR_BG", "BG"),
+            ("FG", "FG"),
+            ("FG_DIM", "FG_DIM"),
+            ("FG_MUTED", "FG_MUTED"),
+            ("ACCENT", "ACCENT"),
+            ("SEL", "SEL"),
+            ("HOVER", "HOVER"),
+            ("HAIR", "HAIR"),
+            ("BORDER", "BORDER"),
+            ("CURSOR", "CURSOR"),
+        ):
+            if not re.search(
+                rf'(?m)^{variable}\s*=\s*WALLPAPER_PALETTE\["{role}"\]',
+                cfg,
+            ):
+                problems.append(f"config.py {variable} is not loaded from WALLPAPER_PALETTE")
         if re.search(r"\bexec\s*\(", cfg):
             problems.append("config.py must not execute generated theme text")
     xprofile = _read_source(xpath)

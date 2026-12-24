@@ -115,6 +115,32 @@ ACCENT = "#d2b48c"
 FG = "#f2eee8"
 FG_DIM = "#b3aba0"
 FONT = "JetBrainsMono Nerd Font"
+PALETTE = {
+    "BG": BG, "BORDER": BORDER, "HOVER": THUMB_BG,
+    "SEL": CARD_BG_SELECTED, "ACCENT": ACCENT, "FG": FG, "FG_DIM": FG_DIM,
+}
+
+
+def configure(palette=None, loaded=None):
+    """Apply the config palette while preserving warm defaults without a theme."""
+    global BG, BORDER, THUMB_BG, CARD_BG_SELECTED, ACCENT, FG, FG_DIM
+    if not palette:
+        return
+    if loaded is None:
+        loaded = True
+    BG = palette.get("BG", BG)
+    BORDER = palette.get("BORDER", BORDER)
+    ACCENT = palette.get("ACCENT", ACCENT)
+    FG = palette.get("FG", FG)
+    FG_DIM = palette.get("FG_DIM", FG_DIM)
+    if loaded:
+        THUMB_BG = palette.get("HOVER", THUMB_BG)
+        CARD_BG_SELECTED = palette.get("SEL", CARD_BG_SELECTED)
+    PALETTE.update(palette)
+    PALETTE.update(
+        BG=BG, BORDER=BORDER, ACCENT=ACCENT, FG=FG, FG_DIM=FG_DIM,
+        THUMB_BG=THUMB_BG, CARD_BG_SELECTED=CARD_BG_SELECTED,
+    )
 TITLE_FONTSIZE = 11
 TITLE_MAX_CHARS = 34
 ICON_FONTSIZE = 16

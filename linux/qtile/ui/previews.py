@@ -25,6 +25,18 @@ except Exception:  # pragma: no cover - optional dependency
 logger = logging.getLogger(__name__)
 
 _DEFAULT_GLYPH = "\uf15b"
+PALETTE = {"THUMB_BG": "#241f1b"}
+
+
+def configure(palette=None, loaded=None):
+    """Apply the wallpaper palette; keep the warm thumbnail fallback unthemed."""
+    if not palette:
+        return
+    if loaded is None:
+        loaded = True
+    if loaded:
+        PALETTE["THUMB_BG"] = palette.get("HOVER", PALETTE["THUMB_BG"])
+    PALETTE.update(palette)
 _PREVIEW_SYNC_BUDGET = 0.15
 _PREVIEW_PREWARM_SLICE = 0.03
 
@@ -506,7 +518,7 @@ class PreviewMixin:
                 "col": index,
                 "row_span": 1,
                 "col_span": 1,
-                "background": "#241f1b",
+                "background": PALETTE["THUMB_BG"],
                 "can_focus": False,
             }
             control = None
