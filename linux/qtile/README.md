@@ -36,7 +36,7 @@ Documentation source-of-truth for the chosen lean X11 setup: **Qtile 0.37.1 X11 
 
 ## Repo layout
 
-This tree is the source of truth; `scripts/deploy.sh` copies the 92 mapped config and helper-script files into place (`bash scripts/deploy.sh` dry-run prints `92 file(s) planned`) (dry-run by default, `--apply` copies with backups under `~/.config/qtile-backups/<timestamp>`). See [scripts/README.md](scripts/README.md).
+This tree is the source of truth; `scripts/deploy.sh` copies the mapped config and helper-script files into place (dry-run by default; `--apply` copies with backups under `~/.config/qtile-backups/<timestamp>`). Current deploy counts and re-derive commands: [canonical tree counts](docs/REFERENCE.md#9-canonical-tree-counts). See [scripts/README.md](scripts/README.md).
 
 | Repo path | Target home path |
 |---|---|
