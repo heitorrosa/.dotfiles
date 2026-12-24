@@ -17,6 +17,8 @@ import sys
 import tempfile
 import time
 
+from .geometry import _get as _safe_getattr, menu_position
+
 try:
     from qtile_extras.popup.toolkit import PopupGridLayout, PopupImage, PopupText
 except Exception:  # pragma: no cover - optional dependency
@@ -39,13 +41,6 @@ def configure(palette=None, loaded=None):
     PALETTE.update(palette)
 _PREVIEW_SYNC_BUDGET = 0.15
 _PREVIEW_PREWARM_SLICE = 0.03
-
-
-def _safe_getattr(obj, name, default=None):
-    try:
-        return getattr(obj, name, default)
-    except Exception:
-        return default
 
 
 def _preview_strip_index(x, count, cell_width, margin=4):
@@ -367,26 +362,21 @@ class PreviewMixin:
     def _preview_position(self, slot, width, height):
         bar = getattr(self, "bar", None)
         qtile = getattr(self, "qtile", None)
-        bar_x = float(_safe_getattr(bar, "x", 0) or 0)
-        bar_y = float(_safe_getattr(bar, "y", 0) or 0)
-        bar_h = float(_safe_getattr(bar, "height", 0) or 0)
         ox = float(getattr(self, "offsetx", 0) or 0)
         oy = float(getattr(self, "offsety", 0) or 0)
         current_screen = _safe_getattr(qtile, "current_screen", None)
         bar_screen = _safe_getattr(bar, "screen", None)
         screen = bar_screen if bar_screen is not None else current_screen
-        sx = float(_safe_getattr(screen, "x", 0) or 0)
-        sy = float(_safe_getattr(screen, "y", 0) or 0)
-        sw = float(_safe_getattr(screen, "width", 0) or 0)
-        sh = float(_safe_getattr(screen, "height", 0) or 0)
-        abs_x = bar_x + ox + float(slot["cx"]) - width / 2.0
-        abs_y = bar_y + oy - height - 6.0
-        if sh > 0 and abs_y < sy:
-            abs_y = bar_y + bar_h + 6.0
-        if sw > 0:
-            abs_x = min(max(abs_x, sx), sx + sw - width)
-        if sh > 0:
-            abs_y = min(max(abs_y, sy), sy + sh - height)
+        abs_x, abs_y = menu_position(
+            bar,
+            qtile,
+            float(slot["cx"]),
+            width,
+            height,
+            offset_x=float(_safe_getattr(bar, "x", 0) or 0) + ox,
+            offset_y=oy,
+            relative=False,
+        )
         # PopupGridLayout.show(relative_to=1) offsets by current_screen, even
         # when bar.screen differs (follow_mouse_focus=False).
         origin = current_screen if current_screen is not None else screen
