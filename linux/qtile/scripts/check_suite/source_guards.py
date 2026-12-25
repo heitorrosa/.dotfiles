@@ -725,8 +725,7 @@ ACP_MIC_INCLUDE = (
 
 
 WIREPLUMBER_PRIORITIES = [
-    "output:hdmi-stereo+input:analog-stereo",
-    "output:analog-stereo+input:analog-stereo",
+    "pro-audio",
 ]
 
 
