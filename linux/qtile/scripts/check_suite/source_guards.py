@@ -713,10 +713,73 @@ WIREPLUMBER_NAMES_SRC = "configs/wireplumber/60-device-names.conf"
 WIREPLUMBER_NAMES_DST = ".config/wireplumber/wireplumber.conf.d/60-device-names.conf"
 
 
-def wireplumber_deploy_problems(deploy_path=None, conf_path=None):
-    """The naming drop-in ships as one file; the user's 50-alsa-audio.conf stays untouched."""
+ACP_MIC_SRC = "configs/alsa-card-profile/mixer/paths/analog-input-mic.conf"
+
+
+ACP_MIC_DST = ".config/alsa-card-profile/mixer/paths/analog-input-mic.conf"
+
+
+ACP_MIC_INCLUDE = (
+    ".include /usr/share/alsa-card-profile/mixer/paths/analog-input-mic.conf.common"
+)
+
+
+WIREPLUMBER_PRIORITIES = [
+    "output:hdmi-stereo+input:analog-stereo",
+    "output:analog-stereo+input:analog-stereo",
+]
+
+
+WIREPLUMBER_SESSION_RULES = {
+    r"~alsa_output\\.pci-0000_00_1f\\.3\\.hdmi-stereo$": "HDMI output",
+    r"~alsa_input\\.pci-0000_00_1f\\.3\\.analog-stereo$": "analog source",
+}
+
+
+def _wireplumber_rule_blocks(conf, section):
+    match = re.search(
+        r"(?ms)^" + re.escape(section) + r"\s*=\s*\[(.*?)^\]", conf
+    )
+    if not match:
+        return []
+    body = match.group(1)
+    blocks = []
+    depth = 0
+    start = None
+    for index, char in enumerate(body):
+        if char == "{":
+            if depth == 0:
+                start = index
+            depth += 1
+        elif char == "}" and depth:
+            depth -= 1
+            if depth == 0 and start is not None:
+                blocks.append(body[start : index + 1])
+                start = None
+    return blocks
+
+
+def _acp_section(source, name):
+    match = re.search(
+        r"(?ms)^\[" + re.escape(name) + r"\]\s*\n(.*?)(?=^\[|\Z)", source
+    )
+    if not match:
+        return {}
+    entries = {}
+    for raw in match.group(1).splitlines():
+        line = raw.strip()
+        if not line or line.startswith((";", "#")) or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        entries[key.strip()] = value.strip()
+    return entries
+
+
+def wireplumber_deploy_problems(deploy_path=None, conf_path=None, acp_path=None):
+    """The naming drop-in and ACP override ship as files; user-owned configs stay untouched."""
     dpath = Path(deploy_path) if deploy_path else REPO / "scripts/deploy.sh"
     cpath = Path(conf_path) if conf_path else REPO / WIREPLUMBER_NAMES_SRC
+    apath = Path(acp_path) if acp_path else REPO / ACP_MIC_SRC
     problems = []
     source = _read_source(dpath)
     if source is None:
@@ -733,6 +796,38 @@ def wireplumber_deploy_problems(deploy_path=None, conf_path=None):
         problems.append("deploy.sh must map the naming drop-in file, not configs/wireplumber/")
     if ".config/wireplumber/wireplumber.conf.d" in targets:
         problems.append("deploy.sh must not map the whole wireplumber.conf.d/ directory")
+    if mapping.get(ACP_MIC_SRC) != ACP_MIC_DST:
+        problems.append(
+            f"deploy.sh {ACP_MIC_SRC} target={mapping.get(ACP_MIC_SRC)!r}"
+            f" != {ACP_MIC_DST!r}"
+        )
+    if "configs/alsa-card-profile" in sources:
+        problems.append("deploy.sh must map the ACP override file, not configs/alsa-card-profile/")
+    if ".config/alsa-card-profile" in targets:
+        problems.append("deploy.sh must not map the whole alsa-card-profile/ directory")
+    acp = _read_source(apath)
+    if acp is None:
+        problems.append(f"cannot read {apath}")
+    else:
+        includes = [
+            line.strip()
+            for line in acp.splitlines()
+            if line.strip().startswith(".include")
+        ]
+        if ACP_MIC_INCLUDE not in includes:
+            problems.append(f"{apath.name} missing absolute include {ACP_MIC_INCLUDE!r}")
+        if ".include analog-input-mic.conf.common" in includes:
+            problems.append(f"{apath.name} still uses the relative analog-input-mic.conf.common include")
+        general = _acp_section(acp, "General")
+        if general.get("description") != "External Microphone":
+            problems.append(f"{apath.name} [General] description != External Microphone")
+        jack = _acp_section(acp, "Jack Mic")
+        if jack.get("required-any") != "any":
+            problems.append(f"{apath.name} [Jack Mic] missing required-any = any")
+        if jack.get("state.plugged") != "yes":
+            problems.append(f"{apath.name} [Jack Mic] missing state.plugged = yes")
+        if jack.get("state.unplugged") != "unknown":
+            problems.append(f"{apath.name} [Jack Mic] missing state.unplugged = unknown")
     conf = _read_source(cpath)
     if conf is None:
         problems.append(f"cannot read {cpath}")
@@ -746,6 +841,27 @@ def wireplumber_deploy_problems(deploy_path=None, conf_path=None):
         descs = re.findall(r'node\.description\s*=\s*"([^"]+)"', conf)
         if len(descs) != len(set(descs)):
             problems.append(f"{cpath.name} has duplicate node.description values")
+        rules = _wireplumber_rule_blocks(conf, "monitor.alsa.rules")
+        for match_value, label in WIREPLUMBER_SESSION_RULES.items():
+            rule = next((block for block in rules if f'"{match_value}"' in block), None)
+            if rule is None:
+                problems.append(f"{cpath.name} missing {label} rule for {match_value}")
+                continue
+            props = re.search(r"update-props\s*=\s*\{([^{}]*)\}", rule)
+            if not props or not re.search(r"\bpriority\.session\s*=\s*3000\b", props.group(1)):
+                problems.append(f"{cpath.name} {label} rule missing priority.session = 3000")
+        priority_rules = _wireplumber_rule_blocks(conf, "device.profile.priority.rules")
+        if len(priority_rules) != 1:
+            problems.append(
+                f"{cpath.name} expected one device.profile.priority.rules entry, got {len(priority_rules)}"
+            )
+        else:
+            priorities = re.search(r"\bpriorities\s*=\s*\[([^\]]*)\]", priority_rules[0])
+            values = re.findall(r'"([^"]+)"', priorities.group(1)) if priorities else []
+            if values != WIREPLUMBER_PRIORITIES:
+                problems.append(
+                    f"{cpath.name} priorities={values!r} != {WIREPLUMBER_PRIORITIES!r}"
+                )
     return problems
 
 

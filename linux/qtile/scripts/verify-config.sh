@@ -135,7 +135,8 @@ else
     echo "PASS: deploy.sh target safe: $rel"
   done
   # Every deployable artifact must be mapped. configs/dmrc is a manual template
-  # (never deployed) and configs/wireplumber is mapped file-by-file.
+  # (never deployed); configs/wireplumber and configs/alsa-card-profile are
+  # mapped file-by-file.
   expected_sources=()
   for f in "$REPO_ROOT"/*.py; do
     [ -e "$f" ] && expected_sources+=("$(basename "$f")")
@@ -147,6 +148,7 @@ else
     case "$rel" in
       configs/dmrc) continue ;;
       configs/wireplumber) expected_sources+=("configs/wireplumber") ;;
+      configs/alsa-card-profile) expected_sources+=("configs/alsa-card-profile/mixer/paths/analog-input-mic.conf") ;;
       *) expected_sources+=("$rel") ;;
     esac
   done

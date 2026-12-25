@@ -42,6 +42,7 @@ Mapping (repo -> $HOME):
   configs/Thunar/              -> ~/.config/Thunar/
   configs/xfconf/xfce-perchannel-xml/ -> ~/.config/xfce4/xfconf/xfce-perchannel-xml/
   configs/wireplumber/60-device-names.conf -> ~/.config/wireplumber/wireplumber.conf.d/60-device-names.conf
+  configs/alsa-card-profile/mixer/paths/analog-input-mic.conf -> ~/.config/alsa-card-profile/mixer/paths/analog-input-mic.conf
 
 After copying (or as a preview in --dry-run), scripts/desktop-shortcuts.sh
 creates the standard desktop shortcuts (file-manager, terminal, app-launcher,
@@ -78,7 +79,8 @@ BACKUP_ROOT="$HOME/.config/qtile-backups/$STAMP"
 # purpose: ~/.dmrc is a manual LightDM template (docs/INSTALL.md §4).
 # configs/wireplumber is mapped file-by-file on purpose: the user's existing
 # 50-alsa-audio.conf in ~/.config/wireplumber/wireplumber.conf.d/ is user-owned
-# and must never be clobbered.
+# and must never be clobbered. configs/alsa-card-profile is likewise mapped as
+# the one local ACP override file, not the whole directory.
 SOURCES=(
   "config.py"
   "dock.py"
@@ -108,6 +110,7 @@ SOURCES=(
   "configs/Thunar"
   "configs/xfconf/xfce-perchannel-xml"
   "configs/wireplumber/60-device-names.conf"
+  "configs/alsa-card-profile/mixer/paths/analog-input-mic.conf"
 )
 TARGETS=(
   ".config/qtile/config.py"
@@ -138,6 +141,7 @@ TARGETS=(
   ".config/Thunar"
   ".config/xfce4/xfconf/xfce-perchannel-xml"
   ".config/wireplumber/wireplumber.conf.d/60-device-names.conf"
+  ".config/alsa-card-profile/mixer/paths/analog-input-mic.conf"
 )
 
 planned=0
