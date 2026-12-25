@@ -66,6 +66,7 @@ from .helpers import _class_defaults, _config_module, _source_function
 from .live import check_screens
 from .logic import effective_hover_scale, pill_layout
 from .source_guards import (
+    ACP_MIC_SRC,
     ICON_THEME_CONSUMERS,
     WIREPLUMBER_NAMES_SRC,
     battery_problems,
@@ -1678,7 +1679,7 @@ exit 0
         )
 
     expect(
-        "deploy.sh maps wireplumber naming drop-in",
+        "deploy.sh maps wireplumber naming drop-in and ACP override",
         wireplumber_deploy_problems() == [],
     )
     with tempfile.TemporaryDirectory() as td:
@@ -1695,6 +1696,18 @@ exit 0
             "deploy.sh missing wireplumber mapping fails",
             any("60-device-names" in p for p in prob),
         )
+        mutated_acp = dep_src.replace(
+            '  "configs/alsa-card-profile/mixer/paths/analog-input-mic.conf"\n', ""
+        ).replace(
+            '  ".config/alsa-card-profile/mixer/paths/analog-input-mic.conf"\n', ""
+        )
+        bad_acp_dep = Path(td) / "deploy-no-acp.sh"
+        bad_acp_dep.write_text(mutated_acp, encoding="utf-8")
+        prob = wireplumber_deploy_problems(bad_acp_dep)
+        expect(
+            "deploy.sh missing ACP override mapping fails",
+            any("analog-input-mic.conf" in p for p in prob),
+        )
         bad_conf = Path(td) / "60-device-names.conf"
         bad_conf.write_text(
             (REPO / WIREPLUMBER_NAMES_SRC)
@@ -1706,6 +1719,99 @@ exit 0
         expect(
             "non-wildcard wireplumber match fails",
             any("not a wildcard" in p for p in prob),
+        )
+        conf_src = (REPO / WIREPLUMBER_NAMES_SRC).read_text(encoding="utf-8")
+        bad_conf.write_text(
+            conf_src.replace(
+                '"output:hdmi-stereo+input:analog-stereo", '
+                '"output:analog-stereo+input:analog-stereo"',
+                '"output:analog-stereo+input:analog-stereo", '
+                '"output:hdmi-stereo+input:analog-stereo"',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        prob = wireplumber_deploy_problems(conf_path=bad_conf)
+        expect(
+            "analog-first wireplumber priorities fail",
+            any("priorities" in p for p in prob),
+        )
+        bad_conf.write_text(
+            conf_src.replace(
+                'node.description = "HDMI Out 0" priority.session = 3000',
+                'node.description = "HDMI Out 0"',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        prob = wireplumber_deploy_problems(conf_path=bad_conf)
+        expect(
+            "HDMI output missing priority.session fails",
+            any("priority.session" in p for p in prob),
+        )
+        bad_conf.write_text(
+            conf_src.replace(
+                'node.description = "ALC298 Microphones" priority.session = 3000',
+                'node.description = "ALC298 Microphones"',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        prob = wireplumber_deploy_problems(conf_path=bad_conf)
+        expect(
+            "analog input missing priority.session fails",
+            any("priority.session" in p for p in prob),
+        )
+        acp_src = (REPO / ACP_MIC_SRC).read_text(encoding="utf-8")
+        bad_acp = Path(td) / "analog-input-mic.conf"
+        bad_acp.write_text(
+            acp_src.replace(
+                ".include /usr/share/alsa-card-profile/mixer/paths/"
+                "analog-input-mic.conf.common",
+                ".include analog-input-mic.conf.common",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        prob = wireplumber_deploy_problems(acp_path=bad_acp)
+        expect(
+            "relative ACP include fails",
+            any("absolute include" in p for p in prob),
+        )
+        bad_acp.write_text(
+            acp_src.replace(
+                "state.plugged = yes\nstate.unplugged = unknown\n",
+                "state.plugged = yes\n",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        prob = wireplumber_deploy_problems(acp_path=bad_acp)
+        expect(
+            "ACP [Jack Mic] missing state.unplugged fails",
+            any("state.unplugged" in p for p in prob),
+        )
+        bad_acp.write_text(
+            acp_src.replace(
+                "state.plugged = yes\nstate.unplugged = unknown\n",
+                "state.unplugged = unknown\n",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        prob = wireplumber_deploy_problems(acp_path=bad_acp)
+        expect(
+            "ACP [Jack Mic] missing state.plugged fails",
+            any("state.plugged" in p for p in prob),
+        )
+        bad_acp.write_text(
+            acp_src.replace("description = External Microphone\n", "", 1),
+            encoding="utf-8",
+        )
+        prob = wireplumber_deploy_problems(acp_path=bad_acp)
+        expect(
+            "ACP missing External Microphone description fails",
+            any("External Microphone" in p for p in prob),
         )
 
     expect(
