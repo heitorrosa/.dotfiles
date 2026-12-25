@@ -861,6 +861,11 @@ def _autostart():
         _spawn(["/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1"])
     _spawn(["xsettingsd"])
     _apply_interface_scheme()
+    # Tray apps must spawn after Qtile's StatusNotifier host exists; from
+    # ~/.xprofile they start before Qtile and Qt6 falls back to XEmbed.
+    for app in ("nm-tray", "flameshot"):
+        if shutil.which(app):
+            _spawn([app])
     if shutil.which("lxqt-config-input"):
         _spawn(["lxqt-config-input", "--load-touchpad"])
 
