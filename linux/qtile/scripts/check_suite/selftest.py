@@ -1723,17 +1723,16 @@ exit 0
         conf_src = (REPO / WIREPLUMBER_NAMES_SRC).read_text(encoding="utf-8")
         bad_conf.write_text(
             conf_src.replace(
-                '"output:hdmi-stereo+input:analog-stereo", '
-                '"output:analog-stereo+input:analog-stereo"',
-                '"output:analog-stereo+input:analog-stereo", '
-                '"output:hdmi-stereo+input:analog-stereo"',
+                '[ "pro-audio" ]',
+                '[ "output:hdmi-stereo+input:analog-stereo", '
+                '"output:analog-stereo+input:analog-stereo" ]',
                 1,
             ),
             encoding="utf-8",
         )
         prob = wireplumber_deploy_problems(conf_path=bad_conf)
         expect(
-            "analog-first wireplumber priorities fail",
+            "standard-profile-first wireplumber priorities fail",
             any("priorities" in p for p in prob),
         )
         bad_conf.write_text(
