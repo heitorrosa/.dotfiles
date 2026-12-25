@@ -2,12 +2,15 @@
 thunar file manager handling, MRU Alt+Tab, Win+D and standalone startup.
 """
 
+import asyncio
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 
 from libqtile import bar, hook, layout
@@ -837,6 +840,103 @@ def _spawn(argv):
         logger.exception("autostart failed: %s", argv)
 
 
+_TRAY_APPS = ("nm-tray", "flameshot")
+_STATUS_NOTIFIER_WATCHERS = (
+    "org.kde.StatusNotifierWatcher",
+    "org.freedesktop.StatusNotifierWatcher",
+)
+_TRAY_WATCHER_TIMEOUT = 5.0
+_STATUS_NOTIFIER_PROBE_TIMEOUT = 1.0
+
+
+def _status_notifier_watcher_name():
+    """Return a live StatusNotifierWatcher bus name, or None."""
+    from dbus_fast import Message, MessageType
+    from dbus_fast.aio import MessageBus
+
+    async def probe():
+        bus = await MessageBus().connect()
+        try:
+            for name in _STATUS_NOTIFIER_WATCHERS:
+                reply = await bus.call(Message(
+                    destination="org.freedesktop.DBus",
+                    path="/org/freedesktop/DBus",
+                    interface="org.freedesktop.DBus",
+                    member="NameHasOwner",
+                    signature="s",
+                    body=[name],
+                ))
+                if (reply.message_type == MessageType.METHOD_RETURN
+                        and reply.body and reply.body[0]):
+                    return name
+            return None
+        finally:
+            bus.disconnect()
+
+    return asyncio.run(
+        asyncio.wait_for(probe(), _STATUS_NOTIFIER_PROBE_TIMEOUT)
+    )
+
+
+def _wait_for_status_notifier_watcher(
+    timeout, interval=0.1, probe=None, clock=time.monotonic, sleep=time.sleep
+):
+    """Poll until a StatusNotifierWatcher name is owned or timeout expires."""
+    probe = probe or _status_notifier_watcher_name
+    deadline = clock() + timeout
+    error = None
+    while True:
+        try:
+            name = probe()
+            error = None
+        except Exception as exc:
+            name, error = None, exc
+        if name:
+            return name, None
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return None, error
+        sleep(min(interval, remaining))
+
+
+def _spawn_tray_apps_when_ready(
+    apps=None, timeout=_TRAY_WATCHER_TIMEOUT, probe=None, spawn=None, warn=None
+):
+    """Daemon-thread worker: wait for the SNI watcher, then spawn tray apps."""
+    apps = list(_TRAY_APPS if apps is None else apps)
+    if not apps:
+        return
+    spawn = spawn or _spawn
+    warn = warn or logger.warning
+    watcher, error = _wait_for_status_notifier_watcher(timeout, probe=probe)
+    if watcher:
+        logger.info("StatusNotifier watcher %s is up; starting %s",
+                    watcher, ", ".join(apps))
+    elif error is not None:
+        warn("StatusNotifier watcher probe failed (%s); starting %s anyway",
+             error, ", ".join(apps))
+    else:
+        warn("StatusNotifier watcher did not appear within %.1fs; "
+             "starting %s anyway", timeout, ", ".join(apps))
+    for app in apps:
+        spawn([app])
+
+
+def _start_tray_apps():
+    """Start installed tray apps off the config thread once SNI is ready."""
+    apps = [app for app in _TRAY_APPS if shutil.which(app)]
+    if not apps:
+        return None
+    thread = threading.Thread(
+        target=_spawn_tray_apps_when_ready,
+        args=(apps,),
+        name="qtile-tray-autostart",
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
 def _apply_interface_scheme():
     """T88: keep the GTK stack dark across reboots.
 
@@ -861,6 +961,9 @@ def _autostart():
         _spawn(["/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1"])
     _spawn(["xsettingsd"])
     _apply_interface_scheme()
+    # Tray apps wait off-thread for Qtile's StatusNotifier host to expose its
+    # watcher name; startup_once runs before the widget's deferred host.start.
+    _start_tray_apps()
     if shutil.which("lxqt-config-input"):
         _spawn(["lxqt-config-input", "--load-touchpad"])
 
@@ -2654,7 +2757,7 @@ keys = [
     Key([], "XF86MonBrightnessUp", lazy.function(_osd_brightness, 5)),
     Key([], "XF86MonBrightnessDown", lazy.function(_osd_brightness, -5)),
     # Screenshot: Print opens the flameshot capture GUI; the tray daemon
-    # starts from ~/.xprofile.
+    # starts from startup_once after the StatusNotifier watcher appears.
     Key([], "Print", lazy.spawn("flameshot gui")),
 
     # Config lifecycle.
@@ -2671,6 +2774,91 @@ mouse = [
 ]
 
 
+def _autostart_selftest():
+    """Offline checks: tray apps wait (bounded) for the SNI watcher."""
+    state = {"calls": 0}
+
+    def probe():
+        state["calls"] += 1
+        if state["calls"] == 3:
+            return "org.kde.StatusNotifierWatcher"
+        return None
+
+    now = [0.0]
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    watcher, error = _wait_for_status_notifier_watcher(
+        1.0, interval=0.1, probe=probe, clock=lambda: now[0], sleep=sleep)
+    assert watcher == "org.kde.StatusNotifierWatcher" and error is None
+    assert state["calls"] == 3 and sleeps == [0.1, 0.1], (state, sleeps)
+
+    now[0] = 0.0
+    sleeps.clear()
+    calls = []
+    watcher, error = _wait_for_status_notifier_watcher(
+        0.15, interval=0.1, probe=lambda: calls.append(1) or None,
+        clock=lambda: now[0], sleep=sleep)
+    assert watcher is None and error is None
+    assert len(calls) == 3 and len(sleeps) == 2, (calls, sleeps)
+    assert abs(sleeps[0] - 0.1) < 1e-9 and abs(sleeps[1] - 0.05) < 1e-9, sleeps
+
+    events = []
+    warnings = []
+    _spawn_tray_apps_when_ready(
+        apps=["nm-tray", "flameshot"],
+        probe=lambda: events.append("probe") or "org.kde.StatusNotifierWatcher",
+        spawn=lambda argv: events.append(("spawn", tuple(argv))),
+        warn=lambda msg, *args: warnings.append(msg % args))
+    assert events == [
+        "probe", ("spawn", ("nm-tray",)), ("spawn", ("flameshot",)),
+    ], events
+    assert not warnings
+
+    events.clear()
+    _spawn_tray_apps_when_ready(
+        apps=["nm-tray"], timeout=0.0,
+        probe=lambda: events.append("probe") or None,
+        spawn=lambda argv: events.append(("spawn", tuple(argv))),
+        warn=lambda msg, *args: warnings.append(msg % args))
+    assert events == ["probe", ("spawn", ("nm-tray",))], events
+    assert len(warnings) == 1 and "anyway" in warnings[0], warnings
+
+    events.clear()
+    warnings.clear()
+
+    def broken_probe():
+        events.append("probe")
+        raise RuntimeError("no bus")
+
+    _spawn_tray_apps_when_ready(
+        apps=["nm-tray"], timeout=0.0, probe=broken_probe,
+        spawn=lambda argv: events.append(("spawn", tuple(argv))),
+        warn=lambda msg, *args: warnings.append(msg % args))
+    assert events == ["probe", ("spawn", ("nm-tray",))], events
+    assert len(warnings) == 1 and "no bus" in warnings[0], warnings
+
+    import inspect
+
+    autostart_src = inspect.getsource(_autostart)
+    assert "_start_tray_apps()" in autostart_src
+    assert 'for app in ("nm-tray", "flameshot")' not in autostart_src
+    starter_src = inspect.getsource(_start_tray_apps)
+    assert "daemon=True" in starter_src
+    assert "_spawn_tray_apps_when_ready" in starter_src
+    xprofile = os.path.join(_CONFIG_DIR, "configs", "xprofile")
+    if os.path.exists(xprofile):
+        with open(xprofile, encoding="utf-8") as fh:
+            xprofile_src = fh.read()
+        assert "nm-tray" not in xprofile_src, "xprofile still owns nm-tray"
+        assert "flameshot" not in xprofile_src, "xprofile still owns flameshot"
+    return True
+
+
 if __name__ == "__main__":
     from tests.config_selftest import main
     main(globals())
+    _autostart_selftest()
